@@ -67,11 +67,37 @@ Operational note:
 - curated/training-oriented backfills should preserve `subject_v1_lr` whenever
   the source stage provides anatomical left/right eye semantics
 
+Adult Danionella schema (added 2026-12-24; design:
+`docs/design/2026-12-24-mask-schema-eyes-rostral-caudal/README.md`):
+
+- `label_schema_id = "subject_v1_eyes_rostral_caudal"`, schema version 1
+- `mask_labels = ["subject_body", "eyes_both", "swim_bladder_rostral",
+  "swim_bladder_caudal"]`
+
+This is a distinct schema, not an extension of the two above:
+
+- `eyes_both` holds both eyes in one channel, with no left/right identity. It
+  is the eye component of this schema. It is deliberately not named
+  `eyes_union`: under the v1 schemas `eyes_union` is raw/model output that
+  refinement splits into `eye_left` / `eye_right`, and that name keeps that
+  meaning and its existing QC policy.
+- `swim_bladder_rostral` and `swim_bladder_caudal` are the two chambers of the
+  adult swim bladder. The schema has no single `swim_bladder` component, and a
+  request for `swim_bladder` on a run of this schema is refused, never mapped to
+  a chamber.
+- The three named schemas are registered in
+  `fisheye.shared.zarr.subject_mask_schema.SUBJECT_MASK_COMPONENT_SCHEMAS`.
+- Writers of this schema today: none in production. The U-Net trainer,
+  U-Net inference and the legacy backfill/merge tools know only the two v1
+  schemas. The training export and the smart finalizer refuse a source run of
+  this schema.
+
 Readers must never infer channel meaning from channel index alone.
 
 ### Component requiredness and completeness
 
-The named `subject_v1_union` and `subject_v1_lr` component schemas currently
+The named `subject_v1_union`, `subject_v1_lr` and
+`subject_v1_eyes_rostral_caudal` component schemas currently
 declare every listed component required. Requiredness is part of the named mask
 schema; validators must not assign it from component-name heuristics. A future
 schema that permits optional components must use a distinct schema identity or
@@ -413,7 +439,8 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
 `workflows/chains/scripts/sam3_mask_seed_infer.py`, and validated by
 `fisheye.segmentation.subject_mask_seed_validation.validate_subject_mask_seed_run`.
 
-- `method = "promptable_subject_mask_seed_v3"`,
+- `method = "promptable_subject_mask_seed_v4"` (v3 runs, written before
+  2026-12-24, are still valid; see the last version note below),
   `run_semantics = "promptable_subject_mask_seed"`,
   `label_schema_id = "subject_v1_lr"`, `available_channels` all true,
   `stage_selector_eligible = false` (a seed is a candidate, never mask
@@ -433,6 +460,13 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   false and its reason stored (`seed_validity_contract.reason_labels`). An
   empty seed is not a valid "absent". `metrics/detection_count` keeps the
   model's raw counts, before the containment rule.
+- A row whose crop pixels have no named pixel format (a full-frame fallback
+  row of an acquisition crop run, or a crop-video row whose own evidence
+  contradicts its code; `seed_crop_source.row_naming`) seeds
+  nothing: all four components have zero mask and probabilities, `seed_valid`
+  false and reason 13, `crop_pixels_not_named`, whatever the model detected
+  there. That reason takes precedence over every other one. No other row
+  carries it.
 - v2 replaced v1 on 2026-12-22 by adding the containment rule and the
   no-body rule; v1 runs were written only to scratch copies. v3 replaced v2
   on 2026-12-23 (v2 runs were scratch only): a row whose eye sides would come
@@ -441,6 +475,71 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   rows, the bladder reference on 0 of about 3,800), and the eye rule refuses
   ambiguous geometry (`eyes_overlap`, `heading_too_short`,
   `eyes_not_across_heading`, `heading_not_away_from_body`).
+- v4 (2026-12-24) changes no seeding rule. A v4 run also records
+  `seed_crop_source`, and the validator requires it. v3 runs exist in the 16
+  November 2026 stores without that record: the validator still accepts them
+  exactly as written (their evidence digest is unchanged), every reader that
+  recognises a seed run does so by the method prefix
+  `promptable_subject_mask_seed_`, and nothing requires them to be rewritten.
+  A v3 run cannot satisfy a task that sealed a crop source.
+- Still v4 (2026-12-24 and 2026-12-25, before any v4 run was written to a
+  store): the row rule above, reason code 13, `seed_crop_source.row_naming`,
+  the normalised compression record and `crop_run_publication`.
+- `seed_crop_source` (v4; design
+  `docs/design/2026-12-24-seed-crop-compression/README.md`), schema
+  `palette.subject_mask_seed_crop_source.v2`, exactly these fields:
+  - `schema`, `crop_run`;
+  - `pixel_contract` (the name) and `pixel_contract_source` (`authoritative`,
+    `declared_roi_pixel_contract` or `declared_roi_pixel_contract_name`);
+  - `crop_source_compression`: the compared record, `status`, `kind`, `rule`
+    and `qp` only. `qp` is the constant QP of a `constant_qp` record and null
+    for every other kind. Lossless is
+    `{"status": "recorded", "kind": "lossless", "rule": "palette.orange_crop_lossless.v1", "qp": null}`;
+    constant QP 29 is
+    `{"status": "recorded", "kind": "constant_qp", "rule": "palette.orange_crop_cqp_gop1.v1", "qp": 29}`;
+    a declared-contract run that records no compression is
+    `{"status": "not_recorded", "kind": "unknown", "rule": null, "qp": null}`.
+    The record is the same whichever attribute of the crop run recorded the
+    compression (`source_crop_compression` or `acquisition_encoder_contract`).
+    The crop summary's SHA-256 is not part of it;
+  - `crop_source_compression_detail`: `codec`, `profile_name`, `tuning`, `qp`
+    and `resolved_gop_length` as `crop_consumer.crop_run_row_pixel_sources`
+    returned them when the run was written. Information only: the values
+    depend on which attribute recorded the compression (null where that
+    attribute does not hold a field; the lossless encoder's `qp` is 0 here),
+    and nothing compares them. The key must be present with exactly these
+    fields;
+  - `row_naming`: `row_count`, `named_row_count`, `unnamed_row_count`,
+    `unnamed_row_reasons` (the reader's reasons with their counts:
+    `sampled_images_full_fallback`, `row_evidence_conflict`, or one run-level
+    reason), `named_rows_sha256` (the SHA-256 of the per-crop-row bool
+    array's shape and bytes) and `named_by` (`authoritative` when the reader
+    named the rows, the declared source when a declared contract covers the
+    whole run);
+  - `crop_run_publication`:
+    `training_crop_materialization_binding_validated` when the crop run is of
+    the acquisition-hybrid provider (`training_materialization_provider`
+    `sampled_acquisition_crop_video_hybrid`) and passed
+    `training_crop_materialization.bind_training_crop_materialization` when
+    the seed was written, `not_validated_not_acquisition_hybrid_provider` for
+    every other crop run (the validator is not run on those);
+  - `model_trained_on_compression` (`not_recorded_by_model_registration`: a
+    model registration records crop sizes and contract names, no
+    compression), `compression_note` (empty for lossless crops, otherwise one
+    sentence saying what the crops are) and `compared_to_sealed_task`.
+
+  The writer runs the crop publication validator, then reads the crop run,
+  and refuses when the contract name, the compression record or the row
+  naming is not the sealed task's. The validator does the same reading (the
+  publication validator included), requires the record, without
+  `crop_source_compression_detail`, to equal what the crop run gives now
+  and, when the task's values are given, the sealed ones, and requires
+  reason 13 on exactly the rows the row naming leaves unnamed. All unnamed
+  rows carry the one reason code 13 whatever the reader's reason for them;
+  the per-reason counts are in `row_naming.unnamed_row_reasons`. Records of
+  the two earlier shapes (schema `.v1` of PR #667 alone, and a `.v2` with
+  eight compression fields) were never written to a store; the validator
+  refuses them with the differing fields named.
 - Eyes are named by `subject_eye_instances_mask_heading_assignment_v2`
   (`attrs.eye_assignment`; per row `metrics/eye_assignment_reference`,
   `metrics/eye_assignment_body_fallback`, `metrics/eye_keypoint_check`). After

@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from fisheye.shared.subject_mask_seed_validity import MARKED_ABSENT_COMPONENTS
+
 from .record import SELECTION_RECORD_SCHEMA_ID, validate_selection_record
 from .task_split import split_rows_into_parts, split_task
 
@@ -20,6 +22,8 @@ def mask_task_manifest(
     assignees: list[str] | None = None,
     empty_seed_rows: Sequence[int] | None = None,
     empty_seed_priority: int = 70,
+    rows_left_out: Sequence[int] | None = None,
+    rows_left_out_reason: str | None = None,
 ) -> dict[str, Any]:
     """Return ``{"tasks": [...]}`` for ``labeling_work import-tasks``.
 
@@ -38,6 +42,11 @@ def mask_task_manifest(
     ``empty_seed_priority``, and the other rows keep the ordinary task, so the
     labeler meets the rows that need drawing first. The two tasks share no row
     and together hold the whole selection. Not combined with ``parts``.
+
+    ``rows_left_out`` are rows of the selection that go into no task (store row
+    numbers), for ``rows_left_out_reason``: rows whose crop pixels have no
+    named format are not offered to a labeler, because a mask drawn on them
+    could not be exported. Every task's note names them.
     """
 
     record = validate_selection_record(record)
@@ -50,6 +59,23 @@ def mask_task_manifest(
             "edit it in place; copy the selected rows into a review store instead."
         )
     rows = [int(row["source_row"]) for row in record["rows"]]
+    left_out = sorted({int(row) for row in rows_left_out or ()})
+    unknown_left_out = [row for row in left_out if row not in set(rows)]
+    if unknown_left_out:
+        raise ValueError(f"Rows left out are not in the selection: {unknown_left_out[:10]}")
+    if left_out:
+        if not rows_left_out_reason:
+            raise ValueError("rows_left_out needs rows_left_out_reason.")
+        if parts != 1 or (assignees is not None and len(assignees) > 1):
+            raise ValueError("Rows are not left out together with a split into parts.")
+        rows = [row for row in rows if row not in set(left_out)]
+        if not rows:
+            raise ValueError("Every selected row is left out; there is no task to make.")
+    left_out_note = (
+        f"Not in this task: {len(left_out)} selected row(s) {left_out[:20]}"
+        f"{' ...' if len(left_out) > 20 else ''}, {rows_left_out_reason}."
+        if left_out else None
+    )
     digest = str(record["selection_digest"])
     # Tasks are filed under the name labeling uses for the recording; a record
     # written before ``recording_name`` existed has only ``recording_id``.
@@ -85,6 +111,8 @@ def mask_task_manifest(
         "priority": int(priority),
         "scope": scope,
     }
+    if left_out_note:
+        task["notes"] = left_out_note
     if assignees is not None and parts != len(assignees):
         parts = len(assignees)
     if empty_seed_rows is not None:
@@ -101,10 +129,15 @@ def mask_task_manifest(
             draw["title"] = f"Draw missing {component} · {len(missing)} rows · {recording_id}"
             draw["priority"] = int(empty_seed_priority)
             draw["notes"] = (
-                f"The model left {component} empty on these rows. Draw it, or save without "
-                "drawing if the part cannot be seen; a row saved without drawing is not "
+                f"The model left {component} empty on these rows. Draw it, or mark it absent "
+                "if the part cannot be seen; a row neither drawn nor marked absent is not "
                 "used as a label."
+                if component in MARKED_ABSENT_COMPONENTS else
+                f"The model left {component} empty on these rows. Draw it; a row that is "
+                "not drawn is not used as a label."
             )
+            if left_out_note:
+                draw["notes"] = f"{draw['notes']} {left_out_note}"
             draw["scope"] = {**scope, "target_roi_indices": missing}
             tasks = [draw]
             if rest:
@@ -117,8 +150,9 @@ def mask_task_manifest(
                 for item in tasks:
                     item["assignee_user"] = str(assignees[0])
             return {"tasks": tasks}
+    selected = [int(row["source_row"]) for row in record["rows"]]
     groups = [
-        [rows[position] for position in group]
+        [selected[position] for position in group if selected[position] not in set(left_out)]
         for group in split_rows_into_parts(record["rows"], parts)
     ]
     return {"tasks": split_task(task, groups, assignees=assignees)}

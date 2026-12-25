@@ -1223,9 +1223,18 @@ def _subject_mask_tail_border_status(runtime, *, store, roi_idx: int, mask: np.n
     name = str(runtime.refined.run_name)
     for prefix in ("mask_tail_edit_", "recovered_masks_edit_"):
         if name.startswith(prefix):
-            seed_name = "head_tail11_fins_seed_" + name.removeprefix(prefix)
+            version = name.removeprefix(prefix)
             seeds = runtime.root.get("keypoints_runs")
-            if seeds is not None and seed_name in seeds:
+            # One version holds one layout: the 19-point seed, or the 15-point one.
+            seed_name = next(
+                (
+                    candidate
+                    for candidate in (f"head_tail11_fins_seed_{version}", f"head_tail11_seed_{version}")
+                    if seeds is not None and candidate in seeds
+                ),
+                None,
+            )
+            if seed_name is not None:
                 seed = seeds[seed_name]
                 if (
                     seed.attrs.get("source_bindings") == runtime.refined.group.attrs.get("source_bindings")

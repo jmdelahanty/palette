@@ -241,6 +241,10 @@ SUBJECT_MASK_SHARD_PARENT = "subject_mask_shard_runs"
 _REFINED_SUBJECT_MASKS_STATUS_SOURCE = "runtime_smart_finalize_subject_masks"
 _RAW_EYE_UNION_COMPONENT = "eyes_union"
 _EYE_COMPONENTS = ("eye_left", "eye_right")
+# subject_v1_eyes_rostral_caudal: components this finalizer does not produce.
+_EYES_ROSTRAL_CAUDAL_SCHEMA_ID = "subject_v1_eyes_rostral_caudal"
+_EYES_BOTH_COMPONENT = "eyes_both"
+_SWIM_BLADDER_CHAMBER_COMPONENTS = ("swim_bladder_rostral", "swim_bladder_caudal")
 _COMPONENT_CONTOUR_COMPONENTS = ("subject_body", "swim_bladder")
 _FINALIZABLE_RAW_COMPONENTS = ("subject_body", "swim_bladder", _RAW_EYE_UNION_COMPONENT)
 _METRIC_LEVELS = ("cheap", "full")
@@ -1933,7 +1937,9 @@ def _component_metric_qc_policy(component_name: str) -> _ComponentMetricQcPolicy
             min_largest_component_fraction=0.90,
             min_solidity=0.20,
         )
-    if component_name == "swim_bladder":
+    if component_name == "swim_bladder" or component_name in _SWIM_BLADDER_CHAMBER_COMPONENTS:
+        # Each chamber of subject_v1_eyes_rostral_caudal is one blob, gated with
+        # the values of the single v1 swim bladder.
         return _ComponentMetricQcPolicy(
             component_name=component_name,
             min_area_px=4.0,
@@ -1949,6 +1955,20 @@ def _component_metric_qc_policy(component_name: str) -> _ComponentMetricQcPolicy
             max_component_count=1,
             max_hole_count=0,
             min_largest_component_fraction=0.90,
+            min_solidity=0.20,
+        )
+    if component_name == _EYES_BOTH_COMPONENT:
+        # Both eyes in one channel: the single-eye gates, with two pieces
+        # allowed. largest_component_fraction is the largest piece's pixels
+        # over the whole mask's pixels, so two eyes give 0.5 (equal) or more
+        # (unequal); the floor sits just under 0.5. Solidity is measured on the
+        # largest piece's contour only (one eye), so the single-eye floor holds.
+        return _ComponentMetricQcPolicy(
+            component_name=component_name,
+            min_area_px=4.0,
+            max_component_count=2,
+            max_hole_count=0,
+            min_largest_component_fraction=0.45,
             min_solidity=0.20,
         )
     return _ComponentMetricQcPolicy(component_name=component_name)
@@ -3000,10 +3020,37 @@ def _record_eye_assignment_phase_seconds(
             chunk_timing[f"{key}_seconds"] = elapsed
 
 
+def _refuse_eyes_rostral_caudal_source(source: SourceSubjectMaskRun) -> None:
+    """Refuse a ``subject_v1_eyes_rostral_caudal`` source run.
+
+    This finalizer produces only the v1 components. With no components
+    requested it would finalize ``subject_body`` alone from such a source and
+    drop ``eyes_both`` and both swim-bladder chambers without saying so.
+    """
+
+    attrs = getattr(getattr(source, "group", None), "attrs", None)
+    declared = str(attrs.get("label_schema_id") or "").strip() if attrs is not None else ""
+    labels = tuple(str(label) for label in source.mask_labels)
+    new_names = [
+        name
+        for name in (_EYES_BOTH_COMPONENT, *_SWIM_BLADDER_CHAMBER_COMPONENTS)
+        if name in labels
+    ]
+    if declared == _EYES_ROSTRAL_CAUDAL_SCHEMA_ID or new_names:
+        raise ValueError(
+            f"subject_mask_runs/{source.run_name} uses label schema "
+            f"{_EYES_ROSTRAL_CAUDAL_SCHEMA_ID!r} (labels {list(labels)!r}); the smart "
+            "finalizer supports only the v1 schemas and would drop eyes_both and the "
+            "swim-bladder chambers. Make the editable run with "
+            "prepare_refined_subject_mask_run instead."
+        )
+
+
 def _requested_output_components(
     source: SourceSubjectMaskRun,
     components: Optional[Sequence[str]],
 ) -> tuple[str, ...]:
+    _refuse_eyes_rostral_caudal_source(source)
     if not components:
         output: list[str] = []
         if _has_available_component(source, "subject_body"):

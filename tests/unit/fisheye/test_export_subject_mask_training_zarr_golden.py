@@ -16,6 +16,15 @@ export promises.
 
 The digests were captured on the export code at 67843732a, before the options
 existed, with this digest function.
+
+Since 2026-12-24 every merged export also records what it read from each
+source (``training_export["source_run_digests"]``,
+``fisheye.shared.training_export_source_digest``). The digest function takes
+that one key out of the root attribute ``training_export``, after checking it
+is a well-formed record, and hashes everything else as before. The digests
+below are still the ones captured at 67843732a: apart from that key (and the
+run provenance, whose ``params`` hold a copy of ``training_export``), such an
+export is what it was.
 """
 
 from __future__ import annotations
@@ -29,6 +38,10 @@ import numpy as np
 import pytest
 import zarr
 
+from fisheye.shared.training_export_source_digest import (
+    SOURCE_RUN_DIGESTS_KEY,
+    validate_source_run_digests,
+)
 from fisheye.utils.export_subject_mask_training_zarr import (
     SubjectMergeSourceSpec,
     export_merged_subject_mask_training_zarr_from_sources,
@@ -80,6 +93,14 @@ def _array_record(array: zarr.Array, tmp_text: str) -> tuple[dict[str, Any], byt
     return record, data
 
 
+def _without_source_run_digests(root_attributes: dict[str, Any]) -> dict[str, Any]:
+    """The root attributes without ``training_export["source_run_digests"]``, which must be there and valid."""
+
+    training_export = dict(root_attributes["training_export"])
+    validate_source_run_digests(training_export.pop(SOURCE_RUN_DIGESTS_KEY))
+    return {**root_attributes, "training_export": training_export}
+
+
 def export_tree_digest(out: Path, tmp: Path) -> str:
     """Digest of an export: file paths, then every group's attributes and every array's record and values."""
 
@@ -96,7 +117,10 @@ def export_tree_digest(out: Path, tmp: Path) -> str:
             record, data = _array_record(zarr.open_array(str(node_path), mode="r"), tmp_text)
         else:
             group = zarr.open_group(str(node_path), mode="r", use_consolidated=False)
-            record, data = {"attributes": _normalize(dict(group.attrs), tmp_text)}, b""
+            attributes = dict(group.attrs)
+            if name == "zarr.json":
+                attributes = _without_source_run_digests(attributes)
+            record, data = {"attributes": _normalize(attributes, tmp_text)}, b""
         record["node_type"] = node_type
         digest.update(name.encode() + b"\0" + json.dumps(record, sort_keys=True).encode() + b"\0" + data + b"\0")
     return digest.hexdigest()

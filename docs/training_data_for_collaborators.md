@@ -67,6 +67,7 @@ read the names from the data; never assume a column order.
 | `traditional_v1` / head | 3 | swim_bladder, eye_left, eye_right | 6 merged sets (57,881 rows), plus 2 older sets that call it `pose_skel_traditional_v2` |
 | `pose_skel_traditional_v3` | 10 | traditional_v2 plus mid_tail and four pectoral-fin points | 32 per-recording training zarrs, no merged set yet. 5 runs are `approved` by a reviewer (about 1,000 rows); 22 are `needs_review` seeds with only the five old points copied in |
 | `pose_skel_head_tail11_fins_v2` | 19 | head, tail_base, 9 tail points, tail_tip, fins, snout_tip | 17 training zarrs, no merged set yet (2026-12-23). In 16 of them the tail and snout points are computed from masks, then partly hand-corrected, in 52 versions that cover the same crops several times; 3 versions are `approved` (658 usable rows). One more store holds an approved run of model predictions corrected by a person (133 rows). Per-point `keypoint_origin` says which points a person placed. Read the rules below before using them |
+| `pose_skel_head_tail11_v1` | 15 | the 19 points above without the four pectoral-fin points: head, tail_base, 9 tail points, tail_tip, snout_tip | none yet on 2026-12-24, the day the skeleton was added. Versions seeded from masks from now on are meant to use it (see "Versions computed from masks") |
 | unrecorded | 5 | not stored | model output in 89 recordings (GoodBatBadBat, sleepyfish v2); almost certainly traditional_v2, but the run never recorded it |
 
 `skeletons.csv` has the full list with row counts. The registry's own skeleton
@@ -117,6 +118,13 @@ uses in `lr.origin_codes`; a code means the same thing in every run.
 | 5 | `model_prediction` | predicted by a pose model and not changed by a person |
 | 6 | `manual_not_visible` | a person marked the point not visible; the point is NaN and that is a label |
 
+A usable row can hold NaN points: the ones a person marked not visible. Under
+the rule decided on 2026-12-24 these can be the swim bladder or an eye. Such a
+row is still a label for its placed points, but it has no head triangle:
+`geometry_valid` is false, the triangle metrics are NaN, and `heading` is NaN
+when the heading needs the hidden point. Before computing anything from the
+head points of a usable row, check that those points are not NaN.
+
 ### Versions computed from masks
 
 Most 19-point runs are *mask-derived versions*: their eleven tail landmarks
@@ -155,6 +163,30 @@ For a `raster_index` version, `lr.raster_index_points()` marks the affected
 points; add 0.5 to x and y of those points to bring them into the usual
 convention. The reader shifts nothing itself. On 2026-12-23 all 52 versions
 were `raster_index`.
+
+**The 15-point skeleton.** Decided 2026-12-24: the pectoral fins cannot be
+seen reliably in the current rig, so versions seeded from masks will use
+`pose_skel_head_tail11_v1`, which is the 19-point skeleton without the four
+pectoral-fin points. The landmark names and their order are otherwise the
+same, so `snout_tip` is the 15th point there and the 19th in
+`pose_skel_head_tail11_fins_v2`: read the names, never a column number. The
+existing 19-point versions are not converted. A 15-point version is always
+`continuous_pixel_edge`, and its run names start with `head_tail11_seed_` and
+`head_tail11_edit_` (the 19-point ones with `head_tail11_fins_`). In these
+versions a labeler can mark a point not visible, for example a tail landmark
+that lies outside the crop: that point is NaN with origin 6
+(`manual_not_visible`), and its row can still be usable. Decide what your
+training does with such a point (most pose losses take a per-point
+visibility flag); do not treat it as a missing label.
+
+Two points are never marked on a usable 15-point row (the maintainer's
+decision of 2026-12-24: "I agree", to requiring both): `swim_bladder`, the
+centre of the swim-bladder mask, and `tail_base`, the start of the tail at the
+caudal end of the swim bladder on the body's centreline. Any other point may
+be. A usable row with a marked point also has placed points that span a box
+of at least 8 px by 8 px in crop pixels (their extent plus half of it), so the
+row gives a trainer something to localise. Rows that fail either rule are
+stored not usable and `lr.usable_rows` leaves them out.
 
 ## Mask labels in a recording's training zarr
 
@@ -214,7 +246,7 @@ ts.source(0)            # source recording and frame (see caveats)
 | Task | `image(i)` | `labels(i)` |
 | --- | --- | --- |
 | detect | (640, 640) uint8 | `boxes_cxcywh_norm`: normalised centre-x, centre-y, width, height on that image; 0 rows = a reviewed empty frame |
-| pose | (512, 512) or (192, 192) uint8 crop | `keypoints_xy_roi_px` (K, 2) in crop pixels, `keypoint_names`, `box_only` (a crop with a box and no keypoints) |
+| pose | (512, 512) or (192, 192) uint8 crop | `keypoints_xy_roi_px` (K, 2) in crop pixels (NaN at a point marked not visible), `keypoint_visibility` (K,): 2 = placed, 0 = no position, `keypoint_names`, `box_only` (a crop with a box and no keypoints) |
 | subject_masks | (512, 512) uint8 crop | `masks` (C, H, W) uint8 {0, 1}, `valid_channels` (C,), `channel_names` |
 
 Check `ts.keypoint_names_complete` on pose sets:
@@ -222,6 +254,25 @@ Check `ts.keypoint_names_complete` on pose sets:
 names only 3, and the unnamed columns must not be guessed. For
 masks, a channel with `valid_channels = False` was not labelled for that crop.
 Treat it as unknown, not as background.
+
+A pose point can have no position. Use only the points whose
+`keypoint_visibility` is 2. Where it is 0, `keypoints_xy_roi_px` is not a
+label. There are two cases, stored differently. In a `box_only` row every
+point is 0 and its coordinates are (0, 0). In a row with keypoints, a point
+is 0 when a person marked it not visible in the editor (occluded, or outside
+the crop), and its coordinates are NaN: the point is empty. The row's other
+points are labels, and at least two of them are placed. A row's box
+(`crop_runs/<run>/bbox_norm_coords`) is computed from its placed points
+only, so for a partly hidden fish it is smaller than the fish.
+
+In the Zarr the values are `keypoints_runs/<run>/keypoint_visibility`, uint8,
+shape (rows, K), inside the merged set beside `keypoints_roi`. Sets exported
+before 2026-12-24 do not have this array. They hold no marked points, and
+`TrainingSet` reports 2 for every point of a row with keypoints and 0 for
+every point of a `box_only` row, which is what those sets contain. A point
+with visibility 2 can itself be at (0, 0), so do not infer visibility from
+the coordinates. Code that reads `keypoints_roi` without the array sees NaN
+at a marked point; do not replace it with a number.
 
 From the command line: `python palette_zarr_reader.py summary <zarr>`.
 
