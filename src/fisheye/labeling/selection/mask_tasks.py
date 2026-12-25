@@ -46,7 +46,8 @@ def mask_task_manifest(
     ``rows_left_out`` are rows of the selection that go into no task (store row
     numbers), for ``rows_left_out_reason``: rows whose crop pixels have no
     named format are not offered to a labeler, because a mask drawn on them
-    could not be exported. Every task's note names them.
+    could not be exported. Every task's note names them. With ``parts`` or
+    several ``assignees`` the remaining rows are split.
     """
 
     record = validate_selection_record(record)
@@ -66,8 +67,6 @@ def mask_task_manifest(
     if left_out:
         if not rows_left_out_reason:
             raise ValueError("rows_left_out needs rows_left_out_reason.")
-        if parts != 1 or (assignees is not None and len(assignees) > 1):
-            raise ValueError("Rows are not left out together with a split into parts.")
         rows = [row for row in rows if row not in set(left_out)]
         if not rows:
             raise ValueError("Every selected row is left out; there is no task to make.")
@@ -150,9 +149,10 @@ def mask_task_manifest(
                 for item in tasks:
                     item["assignee_user"] = str(assignees[0])
             return {"tasks": tasks}
-    selected = [int(row["source_row"]) for row in record["rows"]]
+    # The rows that go into tasks are split, so a left-out row costs no part its share.
+    kept = [row for row in record["rows"] if int(row["source_row"]) not in set(left_out)]
     groups = [
-        [selected[position] for position in group if selected[position] not in set(left_out)]
-        for group in split_rows_into_parts(record["rows"], parts)
+        [int(kept[position]["source_row"]) for position in group]
+        for group in split_rows_into_parts(kept, parts)
     ]
     return {"tasks": split_task(task, groups, assignees=assignees)}
