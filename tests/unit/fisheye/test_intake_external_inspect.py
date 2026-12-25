@@ -124,6 +124,46 @@ def test_the_profile_states_what_rob_minimal_writes() -> None:
     assert "CLOCK_REALTIME" not in json.dumps(described)
 
 
+def test_the_profile_states_what_the_producer_does_to_pixels() -> None:
+    """Read from rob_minimal at the profile's commit: src/gpu_video_encoder.cpp:31
+    and :188-193, src/video_capture.cpp:31. The range is not established, and
+    the name a store records is this producer's own, never the lab Orange's."""
+
+    pixels = producer_profile(PROFILE).to_json()["pixels"]
+
+    assert pixels == {
+        "pixel_contract_name": "orange_rob_minimal_abgr_encoder_luma_uint8_v1",
+        "encoder_input_format": "NV_ENC_BUFFER_FORMAT_ABGR",
+        "mono_frame_path": "single_channel_frame_copied_to_four_channels",
+        "colour_frame_path": "bayer_frame_debayered_to_rgba",
+        "frame_path_selected_by": "camera_config.color",
+        "frame_path_kept_in_the_recording": False,
+        "contract_frame_path": "mono_frame_path",
+        "contract_frame_path_evidence": "chroma_planes_neutral_measured_at_import",
+        "luma_conversion": "by_the_hardware_encoder_from_the_four_channel_buffer",
+        "colour_range_set_by_producer": False,
+        "luma_range_mapping": "not_established",
+        "stored_values": "decoded_luma_plane_as_recorded_no_range_change",
+        "source": (
+            "src/gpu_video_encoder.cpp:31 (encoder input), :188-193 (the two frame "
+            "paths); src/video_capture.cpp:31 (camera_config.color)"
+        ),
+    }
+    name = pixels["pixel_contract_name"]
+    assert "full" not in name and "limited" not in name
+    # The lab Orange's labels, which a store of this producer must never carry.
+    stated = json.dumps(pixels)
+    for lab_label in ("orange_mono_pynvvc_luma", "orange.camera.mono8", "0_255", "full_range"):
+        assert lab_label not in stated
+
+
+def test_every_profile_names_a_pixel_contract() -> None:
+    for profile in PRODUCER_PROFILES.values():
+        assert profile.pixels.pixel_contract_name.strip() == profile.pixels.pixel_contract_name
+        assert profile.pixels.pixel_contract_name
+        assert profile.pixels.contract_frame_path in ("mono_frame_path", "colour_frame_path")
+
+
 def test_there_is_no_default_profile_and_no_guessing(tmp_path: Path) -> None:
     with pytest.raises(UnknownProducerProfile, match="orange_rob_minimal_v1"):
         producer_profile("orange")
