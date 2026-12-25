@@ -52,6 +52,10 @@ STAGE_METHOD_FIELDS: Mapping[str, tuple[frozenset[str], frozenset[str]]] = (
                 frozenset({"mask_quality_gate"}),
             ),
             "eye_geometry": (frozenset({"recipe_id"}), frozenset()),
+            "subject_mask_quality": (
+                frozenset({"recipe_id", "recipe_version"}),
+                frozenset(),
+            ),
         }
     )
 )
@@ -611,7 +615,7 @@ class AnalysisWorkflow:
         # Import lazily to keep the contracts module independent of planner types.
         from .dag import topological_order
 
-        topological_order(self)
+        self._validate_subject_mask_quality(topological_order(self))
 
     def _validate_eye_methods(self) -> None:
         """Require the eye nodes and the declared eye methods to agree."""
@@ -681,6 +685,89 @@ class AnalysisWorkflow:
             raise ValueError(
                 "an eye_geometry node requires stage_methods.eye_angles."
                 f"method_version {EYE_ANGLE_METHOD_VERSION_V7!r}; got {version!r}"
+            )
+        if (
+            gate is not None
+            and version not in EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS
+        ):
+            raise ValueError(
+                "stage_methods.eye_angles.mask_quality_gate does not apply to "
+                f"{version!r}"
+            )
+
+    def _validate_subject_mask_quality(self, order: tuple[str, ...]) -> None:
+        """Require a runnable quality stage to be fully declared and to run first.
+
+        A profile that requires the eye-mask gate without this stage still loads;
+        planning refuses its eye angles
+        (:mod:`fisheye.analysis_workflows.stage_method_admission`).
+        """
+
+        node_by_stage = {node.stage_id: node for node in self.nodes}
+        quality_node = node_by_stage.get("subject_mask_quality")
+        if quality_node is None:
+            return
+        if quality_node.kind != "analysis" or not quality_node.runnable:
+            raise ValueError("subject_mask_quality must be a runnable analysis node")
+        masks_node = node_by_stage.get("refined_subject_masks")
+        if masks_node is None or quality_node.depends_on != (masks_node.node_id,):
+            raise ValueError(
+                "subject_mask_quality must depend on exactly the "
+                "refined_subject_masks node"
+            )
+        method = self.stage_methods.get("subject_mask_quality")
+        if method is None:
+            raise ValueError(
+                "a subject_mask_quality node requires "
+                "stage_methods.subject_mask_quality"
+            )
+        # Imported on use, like the eye methods: the registry owns the values.
+        from fisheye.shared.zarr.subject_mask_quality_recipes import (
+            SUBJECT_MASK_QUALITY_RECIPES,
+        )
+
+        recipe = next(
+            (
+                candidate
+                for candidate in SUBJECT_MASK_QUALITY_RECIPES.values()
+                if candidate.profile_id == method["recipe_id"]
+                and str(candidate.profile_version) == method["recipe_version"]
+            ),
+            None,
+        )
+        if recipe is None or recipe.required_extra_inputs:
+            raise ValueError(
+                "stage_methods.subject_mask_quality must name one registered recipe "
+                "that reads only the stored refined masks; got "
+                f"{method['recipe_id']!r} version {method['recipe_version']!r}"
+            )
+        # Importing the run rewrites the recording root.  The runner executes
+        # nodes one at a time in this order, so no other node reads the recording
+        # during the rewrite, and every later node reads the final root.
+        # ``depends_on`` cannot express this: it is a data dependency, and would
+        # make the motion and shape stages need a quality run they never read.
+        earlier = [
+            node_id
+            for node_id in order[: order.index(quality_node.node_id)]
+            if self.node_by_id[node_id].runnable
+        ]
+        if earlier:
+            raise ValueError(
+                "subject_mask_quality rewrites the recording root and must run "
+                "before every other runnable node; list it before "
+                + ", ".join(earlier)
+            )
+        eye_node = node_by_stage.get("eye_angles")
+        if (
+            eye_node is not None
+            and quality_node.node_id in eye_node.depends_on
+            and self.stage_methods.get("eye_angles", {}).get("mask_quality_gate")
+            is None
+        ):
+            raise ValueError(
+                "eye_angles depends on subject_mask_quality, so "
+                "stage_methods.eye_angles.mask_quality_gate must be "
+                f"{MASK_QUALITY_GATE_REQUIRED!r}"
             )
 
     @property

@@ -21,14 +21,15 @@ from fisheye.shared.zarr_io import open_zarr_root
 from .availability import (
     StageAvailability,
     selected_refined_subject_mask_run,
+    subject_mask_quality_manifest_payload,
 )
 from .contracts import AnalysisWorkflow
 
 EYE_MASK_QUALITY_GATE_UNAVAILABLE = (
     "the profile requires the eye-mask quality gate "
-    "(stage_methods.eye_angles.mask_quality_gate), but this Palette version has "
-    "no maintained way to bind an eye-mask quality run to eye angles; refusing "
-    "to compute them ungated"
+    "(stage_methods.eye_angles.mask_quality_gate), but its eye_angles node does "
+    "not depend on a subject_mask_quality stage that would produce the gating "
+    "run; refusing to compute them ungated"
 )
 
 
@@ -68,7 +69,32 @@ def _component_assignment_refusal(
     return None
 
 
+def _gate_reuse_mismatch(
+    run_attrs: Mapping[str, object], planned: str | None
+) -> str | None:
+    """Say why an eye-angle run was not gated by the planned quality run."""
+
+    from fisheye.shared.zarr.subject_mask_quality_verdicts import (
+        QUALITY_STORE_RECORDING_ARCHIVE,
+    )
+
+    contracts = run_attrs.get("eye_angle_source_contracts")
+    gate = contracts.get("mask_quality") if isinstance(contracts, Mapping) else None
+    record = gate.get("quality_run") if isinstance(gate, Mapping) else None
+    if not isinstance(record, Mapping):
+        return "is not gated by an eye-mask quality run"
+    if record.get("quality_store") != QUALITY_STORE_RECORDING_ARCHIVE:
+        return "was gated by a quality run outside this recording"
+    if planned is None or record.get("run_name") != planned:
+        return (
+            f"was gated by mask-quality run {record.get('run_name')!r}, not the "
+            f"planned {planned!r}"
+        )
+    return None
+
+
 def _admit_eye_angles(
+    workflow: AnalysisWorkflow,
     zarr_path: Path,
     status: StageAvailability,
     *,
@@ -87,7 +113,8 @@ def _admit_eye_angles(
         )
         if refusal is not None:
             refusals.append(refusal)
-    if method.get("mask_quality_gate") is not None:
+    gated = method.get("mask_quality_gate") is not None
+    if gated and not _eye_angles_depend_on_quality_stage(workflow):
         refusals.append(EYE_MASK_QUALITY_GATE_UNAVAILABLE)
     if refusals:
         refusal = "; ".join(refusals)
@@ -124,6 +151,17 @@ def _admit_eye_angles(
                     f"{sealed!r}, not the planned {planned!r}"
                 ),
             )
+    if gated:
+        quality = statuses.get("subject_mask_quality")
+        mismatch = _gate_reuse_mismatch(
+            run_attrs, quality.run_name if quality is not None else None
+        )
+        if mismatch is not None:
+            return replace(
+                status,
+                available=False,
+                reason=f"selected run {status.run_name!r} {mismatch}",
+            )
     return status
 
 
@@ -156,6 +194,47 @@ def _admit_eye_geometry(
     )
 
 
+def _eye_angles_depend_on_quality_stage(workflow: AnalysisWorkflow) -> bool:
+    nodes = workflow.node_by_id
+    return any(
+        nodes[dependency].stage_id == "subject_mask_quality"
+        for node in workflow.nodes
+        if node.stage_id == "eye_angles"
+        for dependency in node.depends_on
+    )
+
+
+def _admit_subject_mask_quality(
+    zarr_path: Path,
+    status: StageAvailability,
+    *,
+    method: Mapping[str, str],
+) -> StageAvailability:
+    """Refuse a named quality run that another recipe computed."""
+
+    if not status.available or not status.artifact_path:
+        return status
+    payload = subject_mask_quality_manifest_payload(
+        dict(open_zarr_root(zarr_path, mode="r")[status.artifact_path].attrs)
+    )
+    schema = payload.get("logical_schema")
+    profile = schema.get("profile") if isinstance(schema, Mapping) else None
+    observed = (
+        (profile.get("profile_id"), str(profile.get("profile_version")))
+        if isinstance(profile, Mapping)
+        else (None, None)
+    )
+    declared = (method["recipe_id"], method["recipe_version"])
+    if observed == declared:
+        return status
+    reason = (
+        f"named mask-quality run {status.run_name!r} records recipe "
+        f"{observed[0]!r} version {observed[1]!r}, but the profile declares "
+        f"{declared[0]!r} version {declared[1]!r}"
+    )
+    return replace(status, available=False, reason=reason, refusal=reason)
+
+
 def admit_declared_stage_method(
     workflow: AnalysisWorkflow,
     zarr_path: Path,
@@ -174,10 +253,12 @@ def admit_declared_stage_method(
         return status
     if status.stage_id == "eye_angles":
         return _admit_eye_angles(
-            zarr_path, status, method=method, statuses=statuses
+            workflow, zarr_path, status, method=method, statuses=statuses
         )
     if status.stage_id == "eye_geometry":
         return _admit_eye_geometry(zarr_path, status, method=method)
+    if status.stage_id == "subject_mask_quality":
+        return _admit_subject_mask_quality(zarr_path, status, method=method)
     raise ValueError(f"stage {status.stage_id!r} declares a method nothing admits")
 
 

@@ -3,8 +3,9 @@ schema_version: 3
 workflow_id: core_behavior_v2
 description: >-
   Stimulus-independent core behavior workflow with eye_angle_analysis.v7 eye
-  angles (moment-equivalent ellipses from an eye-geometry run). Every other
-  stage and export matches core_behavior_v1. Core motion, eye, and tail
+  angles (moment-equivalent ellipses from an eye-geometry run), gated by an
+  eye-mask quality run that this workflow computes. Every other stage and
+  export matches core_behavior_v1. Core motion, eye, and tail
   exports preserve every source frame; activity/spatial views use fixed time
   bins. Explicit downstream profiles may derive lower-rate motion views.
 
@@ -19,18 +20,22 @@ temporal_policy:
     resolution: framewise
 
 # Scientific choices fixed by this profile, not by a materializer default.
-# mask_quality_gate: the planner refuses eye_angles until this Palette version
-# can bind an eye-mask quality run; it never runs v7 ungated under this profile.
+# mask_quality_gate: eye angles are gated by the exact run of this workflow's
+# subject_mask_quality stage; v7 never runs ungated under this profile.
 stage_methods:
   eye_angles:
     method_version: eye_angle_analysis.v7
     mask_quality_gate: required
   eye_geometry:
     recipe_id: darkness_weighted_second_moments_in_refined_mask_v1
+  subject_mask_quality:
+    recipe_id: subject_v1_lr_eye_pair_connectivity_observation_local
+    recipe_version: "1"
 
 run_selection:
   refined_keypoints: latest
   refined_subject_masks: latest
+  subject_mask_quality: latest
   tracks: latest
   track_kinematics: latest
   swim_bouts: latest
@@ -65,6 +70,18 @@ nodes:
       Active recording subject-mask bundle authority required by eyes and body
       shape. Eye angles also require its eye masks to have been assigned by
       subject_eyes_union_component_assignment_v1; planning refuses them otherwise.
+
+  # Listed before every other runnable node: importing the run rewrites the
+  # recording root, and the runner executes nodes one at a time in this order.
+  - id: subject_mask_quality
+    kind: analysis
+    stage_id: subject_mask_quality
+    depends_on: [refined_subject_masks]
+    execution_policy: node_local_compute_validate_import_first
+    description: >-
+      Compute, validate and import one selector-ineligible mask-quality run of
+      the exact selected refined masks, as one CPU job per recording. An
+      existing run is reused only when it is named exactly.
 
   - id: eye_geometry
     kind: prerequisite
@@ -123,11 +140,11 @@ nodes:
   - id: eye_angles
     kind: analysis
     stage_id: eye_angles
-    depends_on: [subject_shape, eye_geometry]
+    depends_on: [subject_shape, eye_geometry, subject_mask_quality]
     execution_policy: exact_source_subset_node_local_compute_shard_publish
     description: >-
-      Stage the exact eye-geometry ellipses and the subject-shape body frame
-      locally, compute framewise eye angles without downsampling plus their
+      Stage the exact eye-geometry ellipses, the subject-shape body frame and
+      the gating eye-mask verdicts locally, compute framewise eye angles without downsampling plus their
       stored median, shard the completed output, and publish it atomically with
       source and algorithm provenance.
 

@@ -476,11 +476,14 @@ Schema version 3 adds `stage_methods`: scientific choices a profile makes for a
 stage instead of leaving them to the materializer's default. Versions 1 and 2
 refuse the field and serialize exactly as before. The accepted fields are
 `eye_angles.method_version`, `eye_angles.mask_quality_gate`, and
-`eye_geometry.recipe_id`; their accepted values belong to the eye-angle writer.
+`eye_geometry.recipe_id`, whose accepted values belong to the eye-angle writer,
+and `subject_mask_quality.recipe_id` and `.recipe_version`, which must name a
+registered quality recipe that reads only the stored refined masks.
 
 `profiles/core_behavior_v2.yaml` uses it to compute `eye_angle_analysis.v7`. It
-is `core_behavior_v1` plus an `eye_geometry` prerequisite that `eye_angles`
-depends on. Select it with `--config`; `core_behavior_v1` stays the default.
+is `core_behavior_v1` plus an `eye_geometry` prerequisite and a runnable
+`subject_mask_quality` stage, both of which `eye_angles` depends on. Select it
+with `--config`; `core_behavior_v1` stays the default.
 
 Before anything runs, the planner blocks a v2 `eye_angles` node, and says why,
 when:
@@ -489,17 +492,65 @@ when:
   `subject_eyes_union_component_assignment_v1`. The planner uses the evidence
   reader and policy of the eye-angle writer, which for a published mask bundle
   read the validation receipt its manifest binds;
-- the profile requires the eye-mask quality gate, which this version cannot
-  bind yet. As packaged, v2 therefore plans motion and tail products but never
-  eye angles or the bout kinematics that read them;
+- the profile requires the eye-mask quality gate but `eye_angles` does not
+  depend on a `subject_mask_quality` stage. The packaged v2 profile has one;
 - no eye-geometry run resolves. `analysis/eye_geometry_runs` has no selection
   contract, so only an exact named candidate under
   `selector_ineligible_canary_v1` does, and it must have measured the selected
   masks with the declared recipe.
 
 `--force-stage` does not bypass these refusals. An existing eye-angle run is
-reused only when it has the declared method version and, for v7, read the
-planned eye-geometry run.
+reused only when it has the declared method version, for v7 read the planned
+eye-geometry run, and under a required gate was gated by the planned
+mask-quality run in this recording.
+
+### The mask-quality stage
+
+`subject_mask_quality` computes one `subject_mask_quality_runs/<run>` of the
+exact selected refined masks. It is a CPU stage; budget about 39 minutes on 16
+slots per 2.9 million rows. Like eye angles it renders two commands: a read-only
+plan that writes an admission receipt, then `--apply` bound to that receipt,
+which computes into a standalone store, validates it, imports it into the
+recording and validates it there. The run is always selector-ineligible and no
+selector is written. The eye-angle command receives its exact name as
+`--mask-quality-run`.
+
+The import rewrites the recording root, so nothing may read the recording at
+that moment. Within one workflow this holds because the runner executes nodes
+one at a time in topological order, and a profile loads only if this stage comes
+before every other runnable node. It is deliberately not a `depends_on` of the
+motion and body-shape stages: that would make them unusable and unreusable
+without a quality run they do not read. Nothing prevents a second job from
+reading the same recording, so do not run another job on it while this stage
+runs.
+
+The stage needs a node-local `--scratch-root`, also when no export is
+requested. The LSF wrapper supplies one only together with `--export-root`, so
+pass that too. The standalone store goes to
+`<scratch-root>/subject_mask_quality_staging/<run>` and is lost with the job's
+scratch space.
+
+A run is reused only when it is named exactly with
+`--stage-run subject_mask_quality=<run>`; `latest` never resolves. A named run
+that is incomplete, measured other masks, or used another recipe blocks the
+stage instead of being recomputed. Under `selector_ineligible_canary_v1` a new
+run needs `--force-stage subject_mask_quality`, like every other stage.
+
+The run name is `subject_mask_quality_<execution-id>` unless
+`--output-run subject_mask_quality=<run>` overrides it, so a new execution ID
+gives a new run name, staging root and receipt. There is no automatic retry.
+When the stage fails, its JSON report names a `recording_state`. The report goes
+to stderr, which the LSF wrapper captures in `workflow_stdout.log`:
+
+| `recording_state` | What to do |
+| --- | --- |
+| `unchanged` | Submit again with a new execution ID. The old run name is also still free, but only with a fresh scratch root when `staging_store_exists` is true. |
+| `run_name_already_present`, `run_name_spent` | Submit again with a new execution ID; never reuse that name. |
+| `run_published` | The run is valid. Do not recompute it: submit with a new execution ID and `--stage-run subject_mask_quality=<run>`, without `--force-stage subject_mask_quality`. |
+| `unknown` | Stop and inspect the recording by hand before submitting anything. |
+
+A failed quality stage blocks eye angles and what reads them. The runner still
+executes the independent motion and tail branches of the same job.
 
 ## Adding another workflow
 
