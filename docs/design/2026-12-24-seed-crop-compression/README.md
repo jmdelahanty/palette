@@ -116,7 +116,7 @@ The sealed task value `crop_source_compression`, the seed writer's comparison an
 
 ## Downstream: what is not decided here
 
-- **Labeling tasks.** `fisheye.labeling.selection` (not changed here) plans one component at a time and does not read seed validity when it selects rows. With `--split-empty-seed`, every selected row where `seed_valid | edit_applied` is false for the component goes into the "Draw missing <component>" task (priority 70 by default), whose note says "The model left <component> empty on these rows. Draw it, …". An unnamed row that is selected is such a row for each of the four components, and the note is not true of it: the model's output was discarded because of the pixels, not because the model found nothing. Without `--split-empty-seed` the row is in the ordinary task with an empty mask. If a person draws on it, `edit_applied` becomes true and the existing export rule would supervise it. Whether such rows are offered to annotators is the labeling owner's decision.
+- **Labeling tasks.** The task builder leaves these rows out of every task (section "Labeling tasks leave the unnamed rows out"). Before that change a selected unnamed row went into a "Draw missing" task for each of the four components, and a mask drawn on it would have counted as an edit.
 - **Training exports.** The owner decided rows with unnamed pixels stay out of merged training exports. That exclusion is being built separately; this change does not add it. Until it exists, the only thing keeping an unnamed row out of an export is that nobody has drawn on it.
 
 ## Reality check (read only, 2026-12-25)
@@ -150,7 +150,7 @@ The mask task builder (`fisheye.labeling.selection plan-masks`, with `--refined-
 - Crop runs that are not of the acquisition-hybrid provider are not put through any publication validator.
 - The unapplied-saves check against the labeling store is still not built (unchanged from the sealing command's own note).
 - A model registration still records no compression for its training crops. Recording it is a registry and manifest change, left for a decision.
-- Rows without a named pixel format are not yet kept out of merged training exports or of labeling tasks (see "Downstream").
+- Rows without a named pixel format are not yet kept out of merged training exports (the export owner's change; see "Downstream"). They are kept out of labeling tasks.
 - No constant-QP store has been sealed or seeded with this code; the tests use the real November crop-run attributes with the constant-QP edit of the PR #646 tests, and stores built by the training-store chain's own code.
 
 ## Decision log
