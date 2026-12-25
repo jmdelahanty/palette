@@ -387,10 +387,22 @@ def _mark_edit_applied(edit_applied_arr: Optional[zarr.Array], roi_idx: int) -> 
 # not visible and fewer than two placed points (see
 # ``keypoint_review_backend.placed_points_rule_fails``).
 TOO_FEW_PLACED_POINTS_REASON = "fewer_than_two_placed_points"
+# Reason tags of a saved row of a layout with marked-row rules (the 15-point
+# mask-tail layout) that is not usable because a point the layout requires is
+# marked not visible, or because its placed points are too close together for
+# a training box (see ``keypoint_review_backend.required_points_not_placed``
+# and ``marked_row_box_under_floor``).
+REQUIRED_POINT_NOT_PLACED_REASON = "required_point_not_placed"
+PLACED_POINTS_TOO_CLOSE_REASON = "placed_points_too_close_together"
 
 
 def _build_manual_reason(
-    existing: str, *, geom_ok: bool, too_few_placed: bool = False
+    existing: str,
+    *,
+    geom_ok: bool,
+    too_few_placed: bool = False,
+    required_point_not_placed: bool = False,
+    placed_points_too_close: bool = False,
 ) -> str:
     existing_tags = [tag for tag in existing.split("|") if tag]
     drop_tags = {
@@ -402,6 +414,8 @@ def _build_manual_reason(
         "manual_correction",
         "geometry_issue",
         TOO_FEW_PLACED_POINTS_REASON,
+        REQUIRED_POINT_NOT_PLACED_REASON,
+        PLACED_POINTS_TOO_CLOSE_REASON,
     }
     kept_tags = [tag for tag in existing_tags if tag not in drop_tags]
     tags = kept_tags + ["manual_correction"]
@@ -409,6 +423,10 @@ def _build_manual_reason(
         tags.append("geometry_issue")
     if too_few_placed:
         tags.append(TOO_FEW_PLACED_POINTS_REASON)
+    if required_point_not_placed:
+        tags.append(REQUIRED_POINT_NOT_PLACED_REASON)
+    if placed_points_too_close:
+        tags.append(PLACED_POINTS_TOO_CLOSE_REASON)
     unique: list[str] = []
     seen = set()
     for tag in tags:
