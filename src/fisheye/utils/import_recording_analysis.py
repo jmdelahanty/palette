@@ -563,8 +563,18 @@ def apply_video_metadata(
     plan: RecordingAnalysisPlan,
     *,
     overwrite: bool,
+    container_metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, object]:
+    """Write the source video's metadata and publish its acquisition authority.
+
+    ``container_metadata`` is for a single video only: the container reading
+    the caller already judged the file by, written here in place of a second
+    probe (``probe_video_metadata``). Without it nothing changes.
+    """
+
     if plan.recording_layout == SOURCE_VIDEO_COLLECTION_LAYOUT:
+        if container_metadata is not None:
+            raise ValueError("container_metadata applies to a single source video only")
         return _apply_clipped_video_metadata(plan, overwrite=overwrite)
     root = zarr.open_group(str(plan.zarr_path), mode="r+", use_consolidated=False)
     raw = root.get("raw_video")
@@ -578,6 +588,7 @@ def apply_video_metadata(
     meta = probe_video_metadata(
         plan.cam_video,
         producer_metadata=_producer_video_metadata(plan),
+        container_metadata=container_metadata,
     )
     updates = write_video_metadata(
         root,
