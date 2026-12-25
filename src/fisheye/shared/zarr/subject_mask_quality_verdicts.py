@@ -19,6 +19,12 @@ shown to be the refined member's without re-hashing them.
 The record is consumer evidence, not quality authority: it applies no recipe
 policy (the consumer decides which recipes it admits) and grants no selector
 or review status.
+
+A component-generic record (``palette.subject_mask_quality_component_verdict_record``
+v1, ``build_subject_mask_quality_component_verdict_record``) seals the same
+admission for one named component's ``proposed_component_usable`` column (for
+example ``subject_body``) plus that column's digest; its caller names the
+recipes it admits.  The eye-verdict record above is unchanged.
 """
 
 from __future__ import annotations
@@ -628,8 +634,35 @@ def _is_sha256_text(value: Any) -> bool:
 def _require_strict_record_fields(record: Mapping[str, Any]) -> None:
     """Exact nested grammar and internal consistency of a sealed record."""
 
+    _require_strict_shared_record_fields(record, kind="eye-verdict")
+    counts = record["eye_unusable_row_counts"]
+    row_count = record["row_count"]
+
     def fail(message: str) -> None:
         raise ValueError(f"Subject-mask quality eye-verdict record {message}")
+
+    if not isinstance(counts, Mapping) or set(counts) != {
+        "eye_left",
+        "eye_right",
+        "either_eye",
+        "both_eyes",
+    } or any(type(value) is not int or not 0 <= value <= row_count for value in counts.values()):
+        fail("eye-unusable row counts are not non-negative integers within the row count.")
+    left, right = counts["eye_left"], counts["eye_right"]
+    either, both = counts["either_eye"], counts["both_eyes"]
+    if (
+        either != left + right - both
+        or both > min(left, right)
+        or either < max(left, right)
+    ):
+        fail("eye-unusable row counts are inconsistent.")
+
+
+def _require_strict_shared_record_fields(record: Mapping[str, Any], *, kind: str) -> None:
+    """Nested grammar of the fields every sealed verdict record shares."""
+
+    def fail(message: str) -> None:
+        raise ValueError(f"Subject-mask quality {kind} record {message}")
 
     row_count = record["row_count"]
     labels = record["component_labels"]
@@ -723,22 +756,6 @@ def _require_strict_record_fields(record: Mapping[str, Any]) -> None:
         or comparison["quality_source_digest"] != comparison["refined_manifest_digest"]
     ):
         fail("dense digest comparison claims equality it does not show.")
-    counts = record["eye_unusable_row_counts"]
-    if not isinstance(counts, Mapping) or set(counts) != {
-        "eye_left",
-        "eye_right",
-        "either_eye",
-        "both_eyes",
-    } or any(type(value) is not int or not 0 <= value <= row_count for value in counts.values()):
-        fail("eye-unusable row counts are not non-negative integers within the row count.")
-    left, right = counts["eye_left"], counts["eye_right"]
-    either, both = counts["either_eye"], counts["both_eyes"]
-    if (
-        either != left + right - both
-        or both > min(left, right)
-        or either < max(left, right)
-    ):
-        fail("eye-unusable row counts are inconsistent.")
 
 
 @dataclass(frozen=True)
@@ -796,45 +813,65 @@ class SubjectMaskQualityEyeVerdicts:
     ) -> None:
         """Refuse unless the quality rows are exactly the caller's rows, in order."""
 
-        rows = self.row_count
-        if (
-            int(instance_key.shape[0]) != rows
-            or int(source_acquisition_frame_index.shape[0]) != rows
+        _require_quality_row_identity(
+            self.group,
+            rows=self.row_count,
+            run_path=self.run_path,
+            instance_key=instance_key,
+            source_acquisition_frame_index=source_acquisition_frame_index,
+            block_rows=block_rows,
+        )
+
+
+def _require_quality_row_identity(
+    group: Any,
+    *,
+    rows: int,
+    run_path: str,
+    instance_key: Any,
+    source_acquisition_frame_index: Any,
+    block_rows: int,
+) -> None:
+    """Refuse unless a quality run's rows are exactly the caller's, in order."""
+
+    if (
+        int(instance_key.shape[0]) != rows
+        or int(source_acquisition_frame_index.shape[0]) != rows
+    ):
+        raise ValueError(
+            f"Subject-mask quality run {run_path} has {rows} rows; the "
+            f"consumer has {int(instance_key.shape[0])}."
+        )
+    quality_keys = group["instance_key"]
+    quality_frames = group["source_acquisition_frame_index"]
+    quality_rows = group["source_mask_row_ids"]
+    for start in range(0, rows, int(block_rows)):
+        stop = min(rows, start + int(block_rows))
+        if not np.array_equal(
+            np.asarray(quality_rows[start:stop], dtype=np.int64),
+            np.arange(start, stop, dtype=np.int64),
         ):
             raise ValueError(
-                f"Subject-mask quality run {self.run_path} has {rows} rows; the "
-                f"consumer has {int(instance_key.shape[0])}."
+                f"Subject-mask quality run {run_path} source_mask_row_ids "
+                "do not cover the refined rows once and in order."
             )
-        quality_keys = self.group["instance_key"]
-        quality_frames = self.group["source_acquisition_frame_index"]
-        quality_rows = self.group["source_mask_row_ids"]
-        for start in range(0, rows, int(block_rows)):
-            stop = min(rows, start + int(block_rows))
-            if not np.array_equal(
-                np.asarray(quality_rows[start:stop], dtype=np.int64),
-                np.arange(start, stop, dtype=np.int64),
-            ):
-                raise ValueError(
-                    f"Subject-mask quality run {self.run_path} source_mask_row_ids "
-                    "do not cover the refined rows once and in order."
-                )
-            if not np.array_equal(
-                np.asarray(quality_keys[start:stop], dtype=np.uint64),
-                np.asarray(instance_key[start:stop], dtype=np.uint64),
-            ):
-                raise ValueError(
-                    f"Subject-mask quality run {self.run_path} instance_key differs "
-                    f"from the consumer's rows in rows [{start}, {stop})."
-                )
-            if not np.array_equal(
-                np.asarray(quality_frames[start:stop], dtype=np.int64),
-                np.asarray(source_acquisition_frame_index[start:stop], dtype=np.int64),
-            ):
-                raise ValueError(
-                    f"Subject-mask quality run {self.run_path} "
-                    "source_acquisition_frame_index differs from the consumer's rows "
-                    f"in rows [{start}, {stop})."
-                )
+        if not np.array_equal(
+            np.asarray(quality_keys[start:stop], dtype=np.uint64),
+            np.asarray(instance_key[start:stop], dtype=np.uint64),
+        ):
+            raise ValueError(
+                f"Subject-mask quality run {run_path} instance_key differs "
+                f"from the consumer's rows in rows [{start}, {stop})."
+            )
+        if not np.array_equal(
+            np.asarray(quality_frames[start:stop], dtype=np.int64),
+            np.asarray(source_acquisition_frame_index[start:stop], dtype=np.int64),
+        ):
+            raise ValueError(
+                f"Subject-mask quality run {run_path} "
+                "source_acquisition_frame_index differs from the consumer's rows "
+                f"in rows [{start}, {stop})."
+            )
 
 
 def resolve_subject_mask_quality_eye_verdicts(
@@ -909,7 +946,7 @@ class SubjectMaskQualityRunMissingError(ValueError):
 
 
 def sealed_subject_mask_quality_run_metadata_errors(
-    quality_root: Any, record: Mapping[str, Any]
+    quality_root: Any, record: Mapping[str, Any], *, subject: str = "eye-mask"
 ) -> list[str]:
     """Run-level metadata checks of a sealed record against its live run.
 
@@ -918,28 +955,29 @@ def sealed_subject_mask_quality_run_metadata_errors(
     and ``manifest_sha256``, and the verdict array has the recorded shape and
     a bool dtype.  ``["sealed eye-mask quality run is missing"]`` when the
     group is absent.  ``record`` is a sealed verdict record (grammar checked
-    by the caller).
+    by the caller).  ``subject`` names the record kind in the messages
+    (``"eye-mask"`` for the eye-verdict record).
     """
 
     group = quality_root.get(str(record["run_path"]))
     if not isinstance(group, zarr.Group):
-        return ["sealed eye-mask quality run is missing"]
+        return [f"sealed {subject} quality run is missing"]
     errors: list[str] = []
     manifest = group.attrs.get(SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE)
     if group.attrs.get(RUN_COMPLETION_STATUS_ATTR) != RUN_STATUS_COMPLETE:
-        errors.append("sealed eye-mask quality run is no longer complete")
+        errors.append(f"sealed {subject} quality run is no longer complete")
     if not isinstance(manifest, Mapping) or (
         manifest.get("payload_digest") != record["manifest_payload_digest"]
         or canonical_json_sha256(dict(manifest)) != record["manifest_sha256"]
     ):
-        errors.append("eye-mask quality run manifest changed")
+        errors.append(f"{subject} quality run manifest changed")
     verdicts = group.get(SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY)
     declared = record["arrays"][SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY]
     if verdicts is None or (
         [int(value) for value in verdicts.shape] != declared["shape"]
         or np.dtype(verdicts.dtype) != np.dtype(bool)
     ):
-        errors.append("eye-mask quality verdict array metadata changed")
+        errors.append(f"{subject} quality verdict array metadata changed")
     return errors
 
 
@@ -1015,6 +1053,21 @@ def validate_live_subject_mask_quality_eye_verdict_record(
     """
 
     record = validate_subject_mask_quality_eye_verdict_record(record)
+    return _validate_live_sealed_quality_run(root, record, subject="eye-mask")
+
+
+def _validate_live_sealed_quality_run(
+    root: Any, record: dict[str, Any], *, subject: str
+) -> dict[str, Any]:
+    """Metadata-level live checks shared by the sealed verdict records.
+
+    ``record`` has passed its own grammar check and carries the shared run
+    identity fields (run name and path, quality store, manifest digests,
+    the verdict array declaration, refined and raw sources and the dense
+    digest comparison).  See
+    :func:`validate_live_subject_mask_quality_eye_verdict_record`.
+    """
+
     archive = _local_archive_path(root).expanduser().resolve()
     store = record["quality_store"]
     if store == QUALITY_STORE_RECORDING_ARCHIVE:
@@ -1039,12 +1092,14 @@ def validate_live_subject_mask_quality_eye_verdict_record(
             + ("the recording" if quality_archive == archive else f"quality store {store}")
         )
     quality_root = zarr.open_group(str(quality_archive), mode="r", use_consolidated=False)
-    errors = sealed_subject_mask_quality_run_metadata_errors(quality_root, record)
-    if errors == ["sealed eye-mask quality run is missing"]:
+    errors = sealed_subject_mask_quality_run_metadata_errors(
+        quality_root, record, subject=subject
+    )
+    if errors == [f"sealed {subject} quality run is missing"]:
         raise SubjectMaskQualityRunMissingError(f"{run_path} is not a group")
     group = quality_root[run_path]
     if group.attrs.get("stage_selector_eligible") is not False:
-        errors.append("sealed eye-mask quality run is selector eligible")
+        errors.append(f"sealed {subject} quality run is selector eligible")
     family = quality_root.get(SUBJECT_MASK_QUALITY_RUNS_FAMILY)
     naming = sorted(
         name
@@ -1052,7 +1107,7 @@ def validate_live_subject_mask_quality_eye_verdict_record(
         if isinstance(family, zarr.Group) and family.attrs.get(name) == record["run_name"]
     )
     if naming:
-        errors.append(f"family selector(s) {naming} name the sealed eye-mask quality run")
+        errors.append(f"family selector(s) {naming} name the sealed {subject} quality run")
     recording_root = (
         quality_root
         if quality_archive == archive
@@ -1120,22 +1175,497 @@ def validate_live_subject_mask_quality_eye_verdict_record(
     return record
 
 
+# ---------------------------------------------------------------------------
+# Component-generic verdict record (e.g. subject_body for subject shape)
+# ---------------------------------------------------------------------------
+
+SUBJECT_MASK_QUALITY_COMPONENT_VERDICT_RECORD_SCHEMA_ID = (
+    "palette.subject_mask_quality_component_verdict_record"
+)
+SUBJECT_MASK_QUALITY_COMPONENT_VERDICT_RECORD_SCHEMA_VERSION = 1
+_COMPONENT_RECORD_FIELDS = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "component",
+        "component_column",
+        "run_name",
+        "run_path",
+        "run_completion_status",
+        "manifest_schema_version",
+        "manifest_payload_digest",
+        "manifest_sha256",
+        "profile_id",
+        "profile_version",
+        "profile_digest",
+        "policy_digest",
+        "refined_source",
+        "raw_source",
+        "row_count",
+        "component_labels",
+        "arrays",
+        "verdict_column",
+        "component_unusable_row_count",
+        "validation",
+        "quality_store",
+        "refined_source_arrays_verified",
+        "refined_dense_digest_comparison",
+        "record_sha256",
+    }
+)
+# Fields the component record copies, unchanged, from the eye-verdict
+# admission it is built on (the same publication validator, refined and raw
+# member checks and dense digest comparison).
+_SHARED_ADMISSION_FIELDS = (
+    "run_name",
+    "run_path",
+    "run_completion_status",
+    "manifest_schema_version",
+    "manifest_payload_digest",
+    "manifest_sha256",
+    "profile_id",
+    "profile_version",
+    "profile_digest",
+    "policy_digest",
+    "refined_source",
+    "raw_source",
+    "row_count",
+    "component_labels",
+    "arrays",
+    "validation",
+    "quality_store",
+    "refined_source_arrays_verified",
+    "refined_dense_digest_comparison",
+)
+
+SubjectMaskQualityRecipeIdentity = tuple[str, int, str]
+
+
+def _admitted_recipe_set(admitted_recipes: Any) -> frozenset[SubjectMaskQualityRecipeIdentity]:
+    """The caller's admitted (profile_id, profile_version, policy_digest) set."""
+
+    if isinstance(admitted_recipes, (str, bytes, Mapping)) or admitted_recipes is None:
+        raise ValueError(
+            "admitted_recipes must be a set of (profile_id, profile_version, "
+            "policy_digest) triples."
+        )
+    entries = []
+    for entry in admitted_recipes:
+        if (
+            not isinstance(entry, tuple)
+            or len(entry) != 3
+            or type(entry[0]) is not str
+            or not entry[0]
+            or type(entry[1]) is not int
+            or entry[1] < 1
+            or not _is_sha256_text(entry[2])
+        ):
+            raise ValueError(
+                f"admitted recipe {entry!r} is not one (profile_id, profile_version, "
+                "policy_digest) triple."
+            )
+        entries.append(entry)
+    if not entries:
+        raise ValueError("admitted_recipes names no recipe.")
+    return frozenset(entries)
+
+
+def _require_admitted_recipe(
+    record: Mapping[str, Any],
+    admitted: frozenset[SubjectMaskQualityRecipeIdentity],
+    *,
+    component: str,
+) -> None:
+    recipe = (record["profile_id"], record["profile_version"], record["policy_digest"])
+    if recipe not in admitted:
+        raise ValueError(
+            f"Subject-mask quality run {record['run_path']} was made with recipe "
+            f"{recipe[0]!r} version {recipe[1]} policy digest {recipe[2]}, which the "
+            f"caller does not admit as a {component} verdict "
+            f"(admitted: {sorted(admitted)!r})."
+        )
+
+
+def _verdict_column_sha256(
+    verdicts: Any, column: int, *, block_rows: int
+) -> tuple[str, int]:
+    """(sha256 over the column's C-order bool bytes, its count of False rows)."""
+
+    digest = hashlib.sha256()
+    rows = int(verdicts.shape[0])
+    unusable = 0
+    for start in range(0, rows, int(block_rows)):
+        block = np.asarray(verdicts[start : min(rows, start + int(block_rows))], dtype=bool)
+        values = np.ascontiguousarray(block[:, int(column)])
+        unusable += int(np.count_nonzero(~values))
+        digest.update(values.view(np.uint8))
+    return digest.hexdigest(), unusable
+
+
+def build_subject_mask_quality_component_verdict_record(
+    root: Any,
+    run_name: Any,
+    *,
+    component: Any,
+    admitted_recipes: Any,
+    quality_store: Any = None,
+    block_rows: int = SUBJECT_MASK_QUALITY_EYE_VERDICT_BLOCK_ROWS,
+) -> dict[str, Any]:
+    """Admit one named quality run's verdicts for one component and seal them.
+
+    The admission is the eye-verdict admission
+    (:func:`build_subject_mask_quality_eye_verdict_record`, unchanged: the
+    publication validator, refined and raw member checks, refined
+    row-identity re-hash, dense digest comparison); every subject_v1_lr
+    quality run carries both eye components, so a component registry
+    without them is refused there.  On top, refused: a ``component`` that is
+    not one of the run's component labels, and a run whose
+    (profile_id, profile_version, policy_digest) is not in the caller's
+    ``admitted_recipes`` (the caller decides which recipes define a verdict
+    for its component; this module applies no recipe policy).
+
+    The record seals the run identity, the recipe, the refined (and raw)
+    source, the row identity arrays (``instance_key``,
+    ``source_acquisition_frame_index``, ``source_mask_row_ids``: dtype,
+    shape and sha256), the whole ``proposed_component_usable`` declaration
+    and the sha256 of the requested component's column, computed here from
+    the admitted array.
+    """
+
+    if type(component) is not str or not component:
+        raise ValueError("A subject-mask quality component must be one exact label.")
+    admitted = _admitted_recipe_set(admitted_recipes)
+    admission = build_subject_mask_quality_eye_verdict_record(
+        root, run_name, quality_store=quality_store, block_rows=block_rows
+    )
+    labels = list(admission["component_labels"])
+    if component not in labels:
+        raise ValueError(
+            f"Subject-mask quality run {admission['run_path']} has no component "
+            f"{component!r} (components: {labels!r})."
+        )
+    _require_admitted_recipe(admission, admitted, component=component)
+    column = labels.index(component)
+    quality_root, _path, _identity = _open_quality_store(root, quality_store)
+    group = quality_root[str(admission["run_path"])]
+    column_digest, unusable = _verdict_column_sha256(
+        group[SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY], column, block_rows=int(block_rows)
+    )
+    body = {
+        "schema_id": SUBJECT_MASK_QUALITY_COMPONENT_VERDICT_RECORD_SCHEMA_ID,
+        "schema_version": SUBJECT_MASK_QUALITY_COMPONENT_VERDICT_RECORD_SCHEMA_VERSION,
+        "component": component,
+        "component_column": column,
+        **{field: admission[field] for field in _SHARED_ADMISSION_FIELDS},
+        "verdict_column": {
+            "array": SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY,
+            "component": component,
+            "column": column,
+            "shape": [int(admission["row_count"])],
+            "dtype": "bool",
+            "digest_algorithm": SUBJECT_MASK_QUALITY_ARRAY_DIGEST_ALGORITHM,
+            "sha256": column_digest,
+        },
+        "component_unusable_row_count": unusable,
+    }
+    return {**body, "record_sha256": canonical_json_sha256(body)}
+
+
+def validate_subject_mask_quality_component_verdict_record(
+    value: Any,
+    *,
+    component: Any = None,
+    admitted_recipes: Any = None,
+) -> dict[str, Any]:
+    """Grammar and self-digest of one sealed component record (no archive reads).
+
+    With ``component`` the record must be for that component; with
+    ``admitted_recipes`` its recipe must be one of them.
+    """
+
+    if not isinstance(value, Mapping) or set(value) != _COMPONENT_RECORD_FIELDS:
+        raise ValueError(
+            "Subject-mask quality component-verdict record fields are not exact."
+        )
+    record = dict(value)
+    body = {key: item for key, item in record.items() if key != "record_sha256"}
+    try:
+        digest = canonical_json_sha256(body)
+    except (TypeError, ValueError):
+        digest = None
+    if (
+        record.get("schema_id") != SUBJECT_MASK_QUALITY_COMPONENT_VERDICT_RECORD_SCHEMA_ID
+        or record.get("schema_version")
+        != SUBJECT_MASK_QUALITY_COMPONENT_VERDICT_RECORD_SCHEMA_VERSION
+        or record.get("run_completion_status") != RUN_STATUS_COMPLETE
+        or record.get("validation") != SUBJECT_MASK_QUALITY_EYE_VERDICT_VALIDATION
+        or type(record.get("quality_store")) is not str
+        or not isinstance(record.get("refined_source_arrays_verified"), list)
+        or record.get("record_sha256") != digest
+    ):
+        raise ValueError(
+            "Subject-mask quality component-verdict record is unsupported, stale or "
+            "tampered."
+        )
+    name = exact_subject_mask_quality_run_name(record.get("run_name"))
+    if record.get("run_path") != f"{SUBJECT_MASK_QUALITY_RUNS_FAMILY}/{name}":
+        raise ValueError(
+            "Subject-mask quality component-verdict record run path is not exact."
+        )
+    labels = record.get("component_labels")
+    row_count = record.get("row_count")
+    label = record.get("component")
+    column = record.get("component_column")
+    if (
+        type(row_count) is not int
+        or row_count < 0
+        or not isinstance(labels, list)
+        or type(label) is not str
+        or type(column) is not int
+        or not 0 <= column < len(labels)
+        or labels[column] != label
+    ):
+        raise ValueError(
+            "Subject-mask quality component-verdict record component column is invalid."
+        )
+    arrays = record.get("arrays")
+    if not isinstance(arrays, Mapping) or set(arrays) != set(_RECORDED_ARRAYS):
+        raise ValueError(
+            "Subject-mask quality component-verdict record arrays are not exact."
+        )
+    verdict = arrays[SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY]
+    if verdict.get("shape") != [row_count, len(labels)] or verdict.get("dtype") != "bool":
+        raise ValueError(
+            "Subject-mask quality component-verdict record verdict shape is invalid."
+        )
+    expected_column = {
+        "array": SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY,
+        "component": label,
+        "column": column,
+        "shape": [row_count],
+        "dtype": "bool",
+        "digest_algorithm": SUBJECT_MASK_QUALITY_ARRAY_DIGEST_ALGORITHM,
+    }
+    column_entry = record.get("verdict_column")
+    if (
+        not isinstance(column_entry, Mapping)
+        or set(column_entry) != {*expected_column, "sha256"}
+        or {key: column_entry[key] for key in expected_column} != expected_column
+        or not _is_sha256_text(column_entry["sha256"])
+    ):
+        raise ValueError(
+            "Subject-mask quality component-verdict record verdict column is not exact."
+        )
+    unusable = record.get("component_unusable_row_count")
+    if type(unusable) is not int or not 0 <= unusable <= row_count:
+        raise ValueError(
+            "Subject-mask quality component-verdict record unusable row count is invalid."
+        )
+    _require_strict_shared_record_fields(record, kind="component-verdict")
+    if component is not None and label != component:
+        raise ValueError(
+            f"Subject-mask quality component-verdict record is for component "
+            f"{label!r}, not {component!r}."
+        )
+    if admitted_recipes is not None:
+        _require_admitted_recipe(
+            record, _admitted_recipe_set(admitted_recipes), component=label
+        )
+    return record
+
+
+@dataclass(frozen=True)
+class SubjectMaskQualityComponentVerdicts:
+    """An admitted quality run's verdict reader for one component."""
+
+    group: Any
+    record: Mapping[str, Any]
+
+    @property
+    def component(self) -> str:
+        return str(self.record["component"])
+
+    @property
+    def column(self) -> int:
+        return int(self.record["component_column"])
+
+    @property
+    def run_path(self) -> str:
+        return str(self.record["run_path"])
+
+    @property
+    def row_count(self) -> int:
+        return int(self.record["row_count"])
+
+    @property
+    def verdict_array(self) -> Any:
+        return self.group[SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY]
+
+    def usable(self, start_row: int, stop_row: int) -> np.ndarray:
+        """Rows ``[start_row, stop_row)`` of the component's verdict, owned bool."""
+
+        if not 0 <= int(start_row) <= int(stop_row) <= self.row_count:
+            raise ValueError("Subject-mask quality verdict rows are out of bounds.")
+        block = np.asarray(self.verdict_array[int(start_row) : int(stop_row)], dtype=bool)
+        return np.ascontiguousarray(block[:, self.column])
+
+    def verdict_column_sha256(
+        self, *, block_rows: int = SUBJECT_MASK_QUALITY_EYE_VERDICT_BLOCK_ROWS
+    ) -> str:
+        return _verdict_column_sha256(
+            self.verdict_array, self.column, block_rows=int(block_rows)
+        )[0]
+
+    def require_verdict_column_digest(
+        self, *, block_rows: int = SUBJECT_MASK_QUALITY_EYE_VERDICT_BLOCK_ROWS
+    ) -> None:
+        """Refuse unless the stored column still has the sealed digest."""
+
+        if self.verdict_column_sha256(block_rows=block_rows) != (
+            self.record["verdict_column"]["sha256"]
+        ):
+            raise ValueError(
+                f"Subject-mask quality run {self.run_path} {self.component} verdict "
+                "column differs from its sealed digest."
+            )
+
+    def require_row_identity(
+        self,
+        *,
+        instance_key: Any,
+        source_acquisition_frame_index: Any,
+        block_rows: int = SUBJECT_MASK_QUALITY_EYE_VERDICT_BLOCK_ROWS,
+    ) -> None:
+        """Refuse unless the quality rows are exactly the caller's rows, in order."""
+
+        _require_quality_row_identity(
+            self.group,
+            rows=self.row_count,
+            run_path=self.run_path,
+            instance_key=instance_key,
+            source_acquisition_frame_index=source_acquisition_frame_index,
+            block_rows=block_rows,
+        )
+
+
+def resolve_subject_mask_quality_component_verdicts(
+    root: Any,
+    run_name: Any,
+    *,
+    component: Any,
+    admitted_recipes: Any,
+    sealed_record: Optional[Mapping[str, Any]] = None,
+    validate_live: bool = True,
+    quality_store: Any = None,
+) -> SubjectMaskQualityComponentVerdicts:
+    """Admit (live) or re-open (sealed) one named quality run's component verdicts.
+
+    Same contract as :func:`resolve_subject_mask_quality_eye_verdicts`:
+    ``validate_live=True`` builds the record with the full admission and a
+    supplied ``sealed_record`` must equal it exactly; ``validate_live=False``
+    requires ``sealed_record`` and checks its grammar, component, admitted
+    recipe, run name and the verdict array's shape and dtype only (the caller
+    binds the payload it reads, e.g. with
+    :meth:`SubjectMaskQualityComponentVerdicts.require_verdict_column_digest`).
+    """
+
+    name = exact_subject_mask_quality_run_name(run_name)
+    quality_root, _path, store_identity = _open_quality_store(root, quality_store)
+    if validate_live:
+        record = build_subject_mask_quality_component_verdict_record(
+            root,
+            name,
+            component=component,
+            admitted_recipes=admitted_recipes,
+            quality_store=quality_store,
+        )
+        if sealed_record is not None and dict(sealed_record) != record:
+            raise ValueError(
+                f"Subject-mask quality run {SUBJECT_MASK_QUALITY_RUNS_FAMILY}/{name} "
+                "differs from its sealed component-verdict record."
+            )
+    else:
+        if sealed_record is None:
+            raise ValueError(
+                "A sealed component-verdict record is required without live validation."
+            )
+        record = validate_subject_mask_quality_component_verdict_record(
+            sealed_record, component=component, admitted_recipes=admitted_recipes
+        )
+        if record["run_name"] != name or (
+            quality_store is not None and record["quality_store"] != store_identity
+        ):
+            raise ValueError(
+                "Sealed component-verdict record names another quality run or store."
+            )
+        if quality_store is None:
+            path = _local_archive_path(root) / str(record["run_path"])
+            if not path.is_dir():
+                raise ValueError(f"Subject-mask quality run {record['run_path']} is absent.")
+            quality_root = zarr.open_group(
+                str(_local_archive_path(root)), mode="r", use_consolidated=False
+            )
+    group = quality_root.get(str(record["run_path"]))
+    if not isinstance(group, zarr.Group):
+        raise ValueError(f"Subject-mask quality run {record['run_path']} is absent.")
+    verdicts = SubjectMaskQualityComponentVerdicts(group=group, record=record)
+    array = verdicts.verdict_array
+    if tuple(int(value) for value in array.shape) != tuple(
+        record["arrays"][SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY]["shape"]
+    ) or np.dtype(array.dtype) != np.dtype(bool):
+        raise ValueError(
+            f"Subject-mask quality {record['run_path']}/"
+            f"{SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY} shape or dtype differs from "
+            "its sealed record."
+        )
+    return verdicts
+
+
+def validate_live_subject_mask_quality_component_verdict_record(
+    root: Any,
+    record: Mapping[str, Any],
+    *,
+    admitted_recipes: Any,
+) -> dict[str, Any]:
+    """Require the quality run a sealed component record names to be that run.
+
+    The metadata-level checks of
+    :func:`validate_live_subject_mask_quality_eye_verdict_record` (same
+    refusals; ``SubjectMaskQualityRunMissingError`` for a missing store or
+    run), after the record's grammar, self-digest and admitted recipe.  Not
+    checked: array bytes (the full admission, or
+    ``require_verdict_column_digest``, re-hashes them).  Returns the record.
+    """
+
+    record = validate_subject_mask_quality_component_verdict_record(
+        record, admitted_recipes=admitted_recipes
+    )
+    return _validate_live_sealed_quality_run(root, record, subject="subject-mask")
+
+
 __all__ = [
     "QUALITY_STORE_RECORDING_ARCHIVE",
     "REFINED_DENSE_DIGEST_EQUAL",
+    "SUBJECT_MASK_QUALITY_COMPONENT_VERDICT_RECORD_SCHEMA_ID",
+    "SUBJECT_MASK_QUALITY_COMPONENT_VERDICT_RECORD_SCHEMA_VERSION",
     "SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY",
     "SUBJECT_MASK_QUALITY_EYE_VERDICT_COMPONENTS",
     "SUBJECT_MASK_QUALITY_EYE_VERDICT_RECORD_SCHEMA_ID",
     "SUBJECT_MASK_QUALITY_EYE_VERDICT_RECORD_SCHEMA_VERSION",
     "SUBJECT_MASK_QUALITY_ROW_IDENTITY_ARRAYS",
     "SUBJECT_MASK_QUALITY_RUNS_FAMILY",
+    "SubjectMaskQualityComponentVerdicts",
     "SubjectMaskQualityEyeVerdicts",
     "SubjectMaskQualityRunMissingError",
+    "build_subject_mask_quality_component_verdict_record",
     "build_subject_mask_quality_eye_verdict_record",
     "exact_subject_mask_quality_run_name",
+    "resolve_subject_mask_quality_component_verdicts",
     "resolve_subject_mask_quality_store_path",
     "resolve_subject_mask_quality_eye_verdicts",
     "sealed_subject_mask_quality_run_metadata_errors",
+    "validate_live_subject_mask_quality_component_verdict_record",
     "validate_live_subject_mask_quality_eye_verdict_record",
+    "validate_subject_mask_quality_component_verdict_record",
     "validate_subject_mask_quality_eye_verdict_record",
 ]

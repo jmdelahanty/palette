@@ -29,6 +29,13 @@ from fisheye.shared.zarr.subject_mask_quality_producer import (
     compute_subject_mask_quality_block,
     quality_profile_for_policy,
 )
+from fisheye.shared.zarr.subject_mask_quality_body_containment import (
+    SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_PROFILE_ID,
+    SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_PROFILE_VERSION,
+    SubjectV1LrBodyContainmentQualityPolicy,
+    body_containment_quality_profile_for_policy,
+    compute_subject_mask_body_containment_quality_block,
+)
 from fisheye.shared.zarr.subject_mask_quality_eye_pair_connectivity import (
     SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_PROFILE_ID,
     SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_PROFILE_VERSION,
@@ -113,6 +120,16 @@ SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_RECIPE = SubjectMaskQualityRecipe(
     compute_block=compute_subject_mask_eye_pair_connectivity_quality_block,
 )
 
+# Wraps the eye-pair connectivity recipe and adds a subject_body verdict read
+# from the stored masks alone; persists through the same non-raw-bound grammar.
+SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_RECIPE = SubjectMaskQualityRecipe(
+    profile_id=SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_PROFILE_ID,
+    profile_version=SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_PROFILE_VERSION,
+    policy_type=SubjectV1LrBodyContainmentQualityPolicy,
+    profile_for_policy=body_containment_quality_profile_for_policy,
+    compute_block=compute_subject_mask_body_containment_quality_block,
+)
+
 # The recipe every persisted producer uses when none is selected.  Changing it
 # would change the bytes of every default quality run.
 SUBJECT_MASK_QUALITY_DEFAULT_RECIPE_KEY: SubjectMaskQualityRecipeKey = (
@@ -128,6 +145,7 @@ SUBJECT_MASK_QUALITY_RECIPES: Mapping[
             SUBJECT_V1_LR_QUALITY_RECIPE,
             SUBJECT_V1_LR_RAW_AGREEMENT_QUALITY_RECIPE,
             SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_RECIPE,
+            SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_RECIPE,
         )
     }
 )
@@ -280,6 +298,7 @@ __all__ = [
     "SUBJECT_MASK_QUALITY_EXTRA_INPUT_RAW_CHANNELS",
     "SUBJECT_MASK_QUALITY_PERSISTED_EXTRA_INPUTS",
     "SUBJECT_MASK_QUALITY_RECIPES",
+    "SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_RECIPE",
     "SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_RECIPE",
     "SUBJECT_V1_LR_QUALITY_RECIPE",
     "SUBJECT_V1_LR_RAW_AGREEMENT_QUALITY_RECIPE",

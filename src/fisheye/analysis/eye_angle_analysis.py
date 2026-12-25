@@ -404,6 +404,14 @@ EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES = frozenset(
             1,
             "00f38496bb11f31ec84eb2df45781c260ef0a698459332abf12f279c5bffc345",
         ),
+        # Wraps the connectivity recipe; its eye verdicts are that recipe's
+        # (its added rule changes only subject_body), so one quality run can
+        # serve this gate and a subject_body gate.
+        (
+            "subject_v1_lr_eye_pair_connectivity_body_containment_observation_local",
+            1,
+            "03a71a15048b83168422feaeb6372e8d970ea2b661060ddb6931c4f7f139d155",
+        ),
     }
 )
 # Sealed refined-member digests the gate compares the quality run's binding
