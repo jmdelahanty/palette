@@ -15,6 +15,7 @@ fallback rows made by the fixtures of the pixel-naming tests.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -27,12 +28,15 @@ from fisheye.shared.training_selection_digest import EXPORT_SOURCE_DIGESTS_KEY
 from fisheye.shared.training_zarr_helpers import ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY
 from fisheye.shared.zarr.crop_consumer import CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE
 from fisheye.utils import check_training_export_source_digests as check
+from fisheye.utils import export_keypoint_training_zarr as keypoint_export
 from fisheye.utils import export_subject_mask_training_zarr as mask_export
 from tests.unit.fisheye import _promptable_seed_fixtures as fx
+from tests.unit.fisheye.test_export_keypoint_training_zarr import THREE_POINT_SKELETON, _write_source_pose_zarr
 from tests.unit.fisheye.test_export_subject_mask_seed_validity import _approve_all, _editable
 from tests.unit.fisheye.test_row_validity_excludes_unnamed_crop_rows import _draw, _hybrid_seeded
 from tests.unit.fisheye.test_subject_mask_marked_absent import _unseeded_editable
 from tests.unit.fisheye.test_subject_mask_seed_row_naming import NAMED, ROWS, UNNAMED, _hybrid_store, _sealed, _seed
+from tests.unit.fisheye.training_acquisition_crop_store_fixture import build_acquisition_crop_training_store
 
 CROP = f"crop_runs/{fx.CROP_RUN}"
 RUN = "refined_seed_001"
@@ -87,6 +91,15 @@ def _mask_export(store: Path, out: Path, *, run: str = RUN, **options) -> Path:
         subject_run=run, subject_label_schema="subject_v1_lr", **options)
     assert mask_export.validate_merged_subject_mask_training_zarr(out, expected_label_schema_id="subject_v1_lr")
     return out
+
+
+def _arrays(group: zarr.Group, prefix: str = "") -> list[tuple[str, zarr.Array]]:
+    """Every array under ``group``, by path."""
+
+    found = [(f"{prefix}{name}", group[name]) for name in sorted(group.array_keys())]
+    for name in sorted(group.group_keys()):
+        found.extend(_arrays(group[name], f"{prefix}{name}/"))
+    return found
 
 
 def _training_export(out: Path) -> dict:
@@ -346,3 +359,265 @@ def test_a_run_whose_rows_are_not_its_crop_rows_in_order_is_refused_when_rows_ar
     with pytest.raises(ValueError, match="cannot be matched to the crop images it copies"):
         _mask_export(store, tmp_path / "out.zarr")
 
+
+
+# --- the keypoint export ---------------------------------------------------------------
+
+KP_RUN = "keypoints_runs/kp_pose_001"
+KP_SKELETON = THREE_POINT_SKELETON
+
+
+def _keypoint_source(tmp_path: Path, monkeypatch, *, success, fallback_frame_count: int = 2):
+    """Keypoint labels on a crop run made by the acquisition-hybrid writer, its first rows fallback rows."""
+
+    built = build_acquisition_crop_training_store(
+        tmp_path, monkeypatch, lossy_qp=29, fallback_frame_count=fallback_frame_count)
+    root = _open(built.store, "r+")
+    crop = root[f"crop_runs/{built.crop_run}"]
+    rows = int(crop["roi_images"].shape[0])
+    run = root.require_group("keypoints_runs").create_group("kp_pose_001")
+    run.attrs.update({
+        "source_crop_run": built.crop_run, "method": "traditional_pose", "skeleton_id": "pose_skel_shared",
+        "kpt_shape": [3, 2],
+        "pose_schema": {"name": "pose_skel_shared_schema", "skeleton_id": "pose_skel_shared",
+                        "kpt_shape": [3, 2], "edges": KP_SKELETON},
+        "keypoint_skeleton": KP_SKELETON, "keypoint_labels": ["kpt_0", "kpt_1", "kpt_2"],
+    })
+    rng = np.random.default_rng(11)
+    run.create_array("keypoints_roi", data=rng.uniform(10, 300, size=(rows, 3, 2)).astype(np.float32))
+    run.create_array("detection_success", data=np.asarray(success, dtype=np.bool_))
+    manifest = {
+        "input_format": "gray", "source_type": "refined", "set_id": "pose_named_rows_v001",
+        "pose_schema": {"kpt_shape": [3, 3], "skeleton": KP_SKELETON},
+        "datasets": [{
+            "name": "hybrid", "dataset_id": "hybrid_ds", "recording_id": "recording_hybrid",
+            "leakage_group": {"id": "recording:recording_hybrid", "source": "recording_fallback"},
+            "zarr_path": str(built.store), "input_format": "gray", "source_crop_run": built.crop_run,
+            "keypoint_run": "kp_pose_001", "source_type_resolved": "refined",
+        }],
+    }
+    return built, manifest
+
+
+def _keypoint_export(tmp_path: Path, manifest: dict, *, name: str = "merged.zarr", **overrides):
+    manifest_path = tmp_path / f"{name}.manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    out = tmp_path / name
+    arguments = dict(
+        manifest_payload=manifest, manifest_path=manifest_path, out_zarr=out, merged_dataset_id=None,
+        overwrite=True, train_ratio=0.5, val_ratio=0.5, test_ratio=0.0, seed=42, copy_batch_size=2,
+        row_gate_policy="raw_success", invocation={},
+    )
+    arguments.update(overrides)
+    result = keypoint_export._export_merged(**arguments)
+    return out, result
+
+
+def test_keypoints_on_a_fallback_row_are_not_exported(tmp_path: Path, monkeypatch) -> None:
+    # The row gate selects all three rows; rows 0 and 1 are full-frame fallback rows.
+    built, manifest = _keypoint_source(tmp_path, monkeypatch, success=[True, True, True])
+    crop = f"crop_runs/{built.crop_run}"
+    source = _open(built.store)
+    assert np.asarray(source[f"{crop}/pixel_source_codes"][:]).tolist() == [1, 1, 0]
+    out, result = _keypoint_export(tmp_path, manifest)
+    export = _open(out)
+    assert result.total_samples == 1
+    assert np.asarray(export["source_index/source_roi_idx"][:]).tolist() == [2]
+    run = result.run_name
+    np.testing.assert_array_equal(export[f"crop_runs/{run}/roi_images"][:], source[f"{crop}/roi_images"][2:3])
+    np.testing.assert_array_equal(
+        export[f"keypoints_runs/{run}/keypoints_roi"][:], source[f"{KP_RUN}/keypoints_roi"][2:3])
+    # Every array of the export has one entry per exported row or one per source: here, one.
+    arrays = [(name, array) for name, array in _arrays(export) if not name.startswith("splits/")]
+    assert len(arrays) > 10 and all(array.ndim >= 1 and int(array.shape[0]) == 1 for _name, array in arrays), [
+        (name, array.shape) for name, array in arrays if array.ndim < 1 or int(array.shape[0]) != 1]
+    names = {name for name, _array in arrays}
+    assert {f"crop_runs/{run}/roi_images", f"crop_runs/{run}/bbox_norm_coords",
+            f"keypoints_runs/{run}/keypoints_roi", f"keypoints_runs/{run}/detection_success",
+            f"keypoints_runs/{run}/keypoint_visibility", "source_index/source_dataset_idx",
+            "source_index/source_frame_idx", "source_index/source_roi_idx"} <= names
+    assert sum(int(export[f"splits/{name}"].shape[0]) for name in ("train_indices", "val_indices")) == 1
+    training_export = _training_export(out)
+    assert training_export[ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY] == [{
+        "source_index": 0, "source_crop_run": built.crop_run, "rule": CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE,
+        "crop_row_count": 3, "excluded_row_count": 2, "excluded_row_reasons": {FALLBACK: 2},
+        "excluded_rows": [0, 1], "left_out_row_count": 2, "left_out_rows": [0, 1],
+    }]
+    assert training_export["row_gate"]["per_policy_counts"] == {"raw_success": 1}
+    (spec,) = result.source_specs
+    assert (spec.sample_count, spec.row_gate_selected, spec.row_gate_total) == (1, 1, 3)
+    assert spec.rows_left_out == training_export[ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY][0]
+    # What the set says of the pixels (the merged manifest's per-source contract): the name the
+    # export gives any materialized training crop run without a whole-run contract. Every row
+    # exported is in fact a row named orange_mono_pynvvc_luma_uint8_v1; the set does not say so yet.
+    assert spec.roi_pixel_contract_name == "palette_training_crop_materialization_gray_uint8_v1"
+    assert _statuses(out) == ["unchanged"]
+
+
+def test_a_hybrid_crop_run_without_a_stamped_contract_is_resolved_by_its_name(tmp_path: Path, monkeypatch) -> None:
+    """The export opens each run at its own path, where the group has no name of its own.
+
+    Such a run (one written before the writer stamped ``roi_pixel_contract``, or any run with
+    fallback rows) was refused with "Crop run_id must be one exact nonempty group name".
+    """
+
+    built, manifest = _keypoint_source(tmp_path, monkeypatch, success=[True, True, True], fallback_frame_count=0)
+    crop = _open(built.store, "r+")[f"crop_runs/{built.crop_run}"]
+    assert crop.attrs["roi_pixel_contract_name"] == "orange_mono_pynvvc_luma_uint8_v1"
+    del crop.attrs["roi_pixel_contract_name"]
+    del crop.attrs["roi_pixel_contract"]
+    _out, result = _keypoint_export(tmp_path, manifest)
+    (spec,) = result.source_specs
+    assert result.total_samples == 3 and spec.rows_left_out is None
+    assert spec.roi_pixel_contract_name == "orange_mono_pynvvc_luma_uint8_v1"
+
+
+def test_the_keypoint_export_counts_only_the_rows_the_row_gate_had_selected_as_left_out(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # The row gate drops row 1 itself; of the two excluded rows only row 0 would have been exported.
+    built, manifest = _keypoint_source(tmp_path, monkeypatch, success=[True, False, True])
+    out, _result = _keypoint_export(tmp_path, manifest)
+    assert np.asarray(_open(out)["source_index/source_roi_idx"][:]).tolist() == [2]
+    (record,) = _training_export(out)[ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY]
+    assert (record["excluded_rows"], record["left_out_rows"], record["left_out_row_count"]) == ([0, 1], [0], 1)
+
+
+def test_a_keypoint_source_whose_selected_rows_are_all_fallback_rows_contributes_no_row(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """As for any source the row gate leaves empty: it stays listed, with its record, and gives no row."""
+
+    (tmp_path / "hybrid").mkdir()
+    built, manifest = _keypoint_source(tmp_path / "hybrid", monkeypatch, success=[True, True, False])
+    plain = tmp_path / "plain.zarr"
+    _write_source_pose_zarr(plain, skeleton_id="pose_skel_shared", roi_hw=(384, 384))
+    manifest["datasets"].append({
+        "name": "plain", "dataset_id": "plain_ds", "recording_id": "recording_plain",
+        "leakage_group": {"id": "recording:recording_plain", "source": "recording_fallback"},
+        "zarr_path": str(plain), "input_format": "gray", "source_crop_run": "crop_pose_001",
+        "keypoint_run": "kp_pose_001", "source_type_resolved": "refined",
+    })
+    out, result = _keypoint_export(tmp_path, manifest)
+    export = _open(out)
+    assert np.asarray(export["source_index/source_dataset_idx"][:]).tolist() == [1, 1, 1]
+    assert [spec.sample_count for spec in result.source_specs] == [0, 3]
+    training_export = _training_export(out)
+    (record,) = training_export[ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY]
+    assert (record["source_index"], record["left_out_rows"]) == (0, [0, 1])
+    first, second = training_export[sd.SOURCE_RUN_DIGESTS_KEY]["sources"]
+    assert first["dataset_id"] == "hybrid_ds" and first["images"]["arrays"][0]["shape"][0] == 0
+    # The plain source asked its crop run one thing, which it already recorded with the pixel contract.
+    assert not [path for path in (entry["path"] for entry in second["labels"]["arrays"])
+                if path.endswith("pixel_source_codes")]
+    assert _statuses(out) == ["unchanged", "unchanged"]
+    # Alone, such a source gives an export with no row, as a source the row gate empties does today.
+    manifest["datasets"] = manifest["datasets"][:1]
+    alone, result = _keypoint_export(tmp_path, manifest, name="alone.zarr")
+    assert result.total_samples == 0 and int(_open(alone)["source_index/source_roi_idx"].shape[0]) == 0
+
+
+def test_a_hybrid_keypoint_source_without_fallback_rows_exports_every_selected_row(
+    tmp_path: Path, monkeypatch
+) -> None:
+    built, manifest = _keypoint_source(tmp_path, monkeypatch, success=[True, False, True], fallback_frame_count=0)
+    out, _result = _keypoint_export(tmp_path, manifest)
+    assert np.asarray(_open(out)["source_index/source_roi_idx"][:]).tolist() == [0, 2]
+    assert ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY not in _training_export(out)
+    # Its record holds what the rule read to find that no row is excluded, so a row that later
+    # becomes a fallback row shows.
+    (record,) = _training_export(out)[sd.SOURCE_RUN_DIGESTS_KEY]["sources"]
+    crop = f"crop_runs/{built.crop_run}"
+    assert f"{crop}/pixel_source_codes" in [entry["path"] for entry in record["labels"]["arrays"]]
+    assert _statuses(out) == ["unchanged"]
+    _open(built.store, "r+")[f"{crop}/pixel_source_codes"][0] = 1
+    assert _statuses(out) == ["labels_changed"]
+
+
+def test_the_keypoint_source_record_holds_what_decided_the_rows_and_the_check_sees_each_change(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    built, manifest = _keypoint_source(tmp_path, monkeypatch, success=[True, True, True])
+    crop = f"crop_runs/{built.crop_run}"
+    out, _result = _keypoint_export(tmp_path, manifest)
+    (record,) = _training_export(out)[sd.SOURCE_RUN_DIGESTS_KEY]["sources"]
+    arrays = {entry["path"]: entry for entry in record["labels"]["arrays"]}
+    # The per-row evidence decided the rows: it is digested whole, like the success array.
+    for name in ("pixel_source_codes", "fallback_reason_codes", "source_crop_meta_row_indices",
+                 "source_crop_video_frame_indices", "source_crop_local_frame_ids"):
+        assert (arrays[f"{crop}/{name}"]["rows"], arrays[f"{crop}/{name}"]["shape"]) == ("all", [3]), name
+    assert arrays[f"{KP_RUN}/keypoints_roi"]["rows"] == "selected"
+    assert arrays[f"{KP_RUN}/keypoints_roi"]["shape"][0] == 1
+    for part in sd.PARTS:
+        names = {entry["name"] for entry in record[part]["attributes"] if entry["path"] == crop}
+        assert {"training_materialization_provider", "source_pixels", "acquisition_encoder_contract",
+                "pixel_source_code_map", "pixel_verification", "run_manifest",
+                "source_crop_compression"} <= names, part
+    assert check.main(["--export", str(out)]) == 0
+    capsys.readouterr()
+
+    def changed(edit) -> list[str]:
+        group = _open(built.store, "r+")[crop]
+        saved = {name: np.asarray(group[name][:]) for name in group.array_keys() if group[name].ndim == 1}
+        attrs = dict(group.attrs)
+        edit(group)
+        try:
+            exit_code = check.main(["--export", str(out)])
+            printed = capsys.readouterr().out
+            assert exit_code != 0 and "unchanged" not in printed.splitlines()[-1], printed
+            return _statuses(out)
+        finally:
+            for name, values in saved.items():
+                group[name][:] = values
+            group.attrs.clear()
+            group.attrs.update(attrs)
+
+    def becomes_fallback(group) -> None:  # the one exported row would now be left out
+        group["pixel_source_codes"][2] = 1
+
+    def becomes_crop_video(group) -> None:  # a row left out would now be exported
+        group["pixel_source_codes"][0] = 0
+        group["fallback_reason_codes"][0] = 0
+        for name in ("source_crop_meta_row_indices", "source_crop_video_frame_indices",
+                     "source_crop_local_frame_ids"):
+            group[name][0] = 0
+
+    def contradicts_its_code(group) -> None:
+        group["fallback_reason_codes"][2] = 2
+
+    for edit in (becomes_fallback, becomes_crop_video, contradicts_its_code):
+        assert changed(edit) == ["labels_changed"], edit.__name__
+    assert changed(lambda group: group.attrs.__delitem__("pixel_verification")) == ["labels_and_images_changed"]
+    assert _statuses(out) == ["unchanged"]
+
+
+def test_a_keypoint_source_whose_crop_run_cannot_be_named_by_row_is_asked_one_thing(tmp_path: Path) -> None:
+    """Its record and its export are what they were: the provider attribute was already recorded."""
+
+    plain = tmp_path / "plain.zarr"
+    _write_source_pose_zarr(plain, skeleton_id="pose_skel_shared")
+    manifest = {
+        "input_format": "gray", "source_type": "refined", "set_id": "pose_plain_v001",
+        "pose_schema": {"kpt_shape": [3, 3], "skeleton": KP_SKELETON},
+        "datasets": [{
+            "name": "plain", "dataset_id": "plain_ds", "recording_id": "recording_plain",
+            "leakage_group": {"id": "recording:recording_plain", "source": "recording_fallback"},
+            "zarr_path": str(plain), "input_format": "gray", "source_crop_run": "crop_pose_001",
+            "keypoint_run": "kp_pose_001",
+        }],
+    }
+    manifest["pose_schema"]["skeleton"] = THREE_POINT_SKELETON
+    out, _result = _keypoint_export(tmp_path, manifest)
+    (record,) = _training_export(out)[sd.SOURCE_RUN_DIGESTS_KEY]["sources"]
+    crop = "crop_runs/crop_pose_001"
+    assert [(e["name"], e["present"]) for e in record["images"]["attributes"] if e["path"] == crop] == [
+        ("roi_pixel_contract", True), ("roi_pixel_contract_name", False), ("roi_pixel_provider", False),
+        ("source_pixels", False), ("training_crop_materialization_binding", False),
+        ("training_materialization_provider", False),
+    ]
+    assert not [e for e in record["labels"]["attributes"]
+                if e["path"] == crop and e["name"] != "detection_source_type"]
+    assert f"{crop}/pixel_source_codes" not in record["labels"]["absent"]
+    # The crop run becomes one that can be named by row: the attribute that says so was recorded.
+    _open(plain, "r+")[crop].attrs["training_materialization_provider"] = "sampled_acquisition_crop_video_hybrid"
+    assert _statuses(out) == ["images_changed"]
