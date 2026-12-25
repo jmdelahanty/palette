@@ -590,9 +590,14 @@ def _marked_absent_matrix(
     A mark on a component that cannot be marked is refused: nothing in
     Palette writes one, and it would supervise an empty body.
 
-    ``reads``, when given, is told the array as read, or that it is absent.
+    ``reads``, when given, is told the array as read, or that it is absent,
+    and the run's ``marked_absent_contract`` as it stands. No reader decides
+    anything on that attribute (which components can be marked is this
+    module's ``MARKED_ABSENT_COMPONENTS``); it is noted because it is the
+    run's own statement of how the array is to be read.
     """
 
+    _note_attrs(reads, "", group.attrs, (MARKED_ABSENT_CONTRACT_ATTR,))
     if MARKED_ABSENT_ARRAY not in group:
         if reads is not None:
             reads.note_absent(MARKED_ABSENT_ARRAY)

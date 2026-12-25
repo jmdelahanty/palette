@@ -17,12 +17,15 @@ that was not exported, is covered below.
 from __future__ import annotations
 
 import json
+from collections import Counter, deque
 from pathlib import Path
 
 import numpy as np
 import pytest
 import zarr
+from zarr.core.attributes import Attributes
 
+from fisheye.shared import subject_mask_seed_validity as sv
 from fisheye.shared import training_export_source_digest as sd
 from fisheye.shared.mask_store import (
     MaskStore,
@@ -37,6 +40,7 @@ from fisheye.utils import export_subject_mask_training_zarr as mod
 from tests.unit.fisheye import _promptable_seed_fixtures as fx
 from tests.unit.fisheye import _retrain_export_fixtures as rx
 from tests.unit.fisheye.test_export_subject_mask_seed_validity import _approve_all, _editable, _seeded_store
+from tests.unit.fisheye.test_subject_mask_marked_absent import _digest as _selection_digest, _unseeded_editable
 from tests.unit.fisheye.test_export_subject_mask_training_zarr import (
     _replace_refined_masks_with_rle,
     _write_refined_subject_source,
@@ -185,6 +189,7 @@ def test_a_refined_dense_source_records_one_valid_entry(tmp_path: Path, refined:
         ("", "dataset_id", True),
         (REFINED, "component_review_statuses", True),
         (REFINED, "label_schema_id", True),
+        (REFINED, "marked_absent_contract", False),
         (REFINED, "mask_labels", True),
         (REFINED, "seed_validity", False),
         (REFINED, "source_crop_run", True),
@@ -504,6 +509,8 @@ def test_a_bypassed_gate_is_recorded_and_its_states_decide_nothing(tmp_path: Pat
         (f"{REFINED}/source_refined_row_ids", np.arange(4, dtype=np.int64)),
         (f"{REFINED}/source_detect_row_index", np.arange(4, dtype=np.int32)),
         (f"{REFINED}/seed_valid", np.ones((4, 4), dtype=np.bool_)),
+        # All false: no mark. The record still tells an array that is there from one that is not.
+        (f"{REFINED}/marked_absent", np.zeros((4, 4), dtype=np.bool_)),
         (f"{REFINED}/available_channels", np.ones((4,), dtype=np.bool_)),
         (f"{CROP}/crop_bbox_norm_coords", np.zeros((4, 4), dtype=np.float32)),
         (f"{CROP}/frame_indices", np.arange(4, dtype=np.int64)),
@@ -558,6 +565,202 @@ def test_a_recorded_provenance_that_comes_to_name_a_seed_is_a_label_change(tmp_p
     _open(refined, "r+")[path].attrs["upstream_component_provenance"] = {
         "source_method": "promptable_subject_mask_seed_sam3"}
     assert _statuses(export) == ["labels_changed"]
+
+
+# --- absent marks -----------------------------------------------------------------------
+
+SEEDED_OPTIONS = dict(source_stage_group="refined_subject_masks_runs", subject_run="refined_seed_001",
+                      subject_label_schema="subject_v1_lr")
+MARKS = f"{SEEDED}/marked_absent"
+UNSEEDED = "refined_subject_masks_runs/refined_older"
+
+
+def _mark(store: Path, component: str, rows: list[int], flags: list[bool], *, refined_run: str = "refined_seed_001",
+          subject_run: str = "seed_001") -> None:
+    """Apply ``rows`` of ``component`` with their pixels as they are and these absent flags, as the editor does."""
+
+    root = _open(store, "r+")
+    source, refined = review.prepare_refined_subject_run(root, subject_run=subject_run, refined_run=refined_run)
+    batch = np.stack([np.asarray(refined.group["masks_roi"][int(row)], dtype=np.uint8) for row in rows], axis=0)
+    review._apply_refined_subject_roi_rows(
+        source=source, refined=refined, roi_indices=list(rows), edited_masks_batch=batch,
+        component_names=(component,), update_mode="browser_session_apply", update_method="pytest_apply",
+        derived_update_policy=review.DERIVED_UPDATE_POLICY_AUTHORITY_ONLY, marked_absent=list(flags),
+    )
+
+
+def _unseeded_marked_store(folder: Path, *, marked: bool = True) -> Path:
+    """An approved editable run of a subject run that is not a seed (no seed validity), ``eye_left`` marked on row 2."""
+
+    store = _seeded_store(folder)
+    _editable(store)
+    _unseeded_editable(store)
+    if marked:
+        _mark(store, "eye_left", [2], [True], refined_run="refined_older", subject_run="older_001")
+    _approve_all(store, "refined_older")
+    return store
+
+
+def _stored_contract(store: Path, run: str) -> dict:
+    return dict(_open(store)[run].attrs[sv.MARKED_ABSENT_CONTRACT_ATTR])
+
+
+def test_a_source_without_marks_records_that_it_has_none(tmp_path: Path, seeded: Path) -> None:
+    export = _export(seeded, tmp_path / "out.zarr", **SEEDED_OPTIONS)
+    (source,) = _record(export)["sources"]
+    assert MARKS in source["labels"]["absent"] and MARKS not in _paths(source["labels"])
+    assert _attribute(source["labels"], SEEDED, sv.MARKED_ABSENT_CONTRACT_ATTR) == {
+        "path": SEEDED, "name": sv.MARKED_ABSENT_CONTRACT_ATTR, "present": False, "value": None}
+    assert source["row_validity_rule"] == sv.EXPORT_RULE
+    assert _statuses(export) == ["unchanged"]
+
+
+def test_a_source_with_marks_records_them_and_is_unchanged(tmp_path: Path, seeded: Path) -> None:
+    _mark(seeded, "eye_left", [2], [True])
+    _approve_all(seeded)
+    export = _export(seeded, tmp_path / "out.zarr", **SEEDED_OPTIONS)
+    (source,) = _record(export)["sources"]
+    assert {"path": MARKS, "dtype": "|b1", "shape": [5, 4], "rows": "all", "read": "stored"} in source["labels"]["arrays"]
+    assert MARKS not in source["labels"]["absent"]
+    # The contract as the run stores it; which components it names is the run's affair.
+    contract = _attribute(source["labels"], SEEDED, sv.MARKED_ABSENT_CONTRACT_ATTR)
+    assert contract["present"] is True and contract["value"] == _stored_contract(seeded, SEEDED)
+    assert source["row_validity_rule"] == sv.MARKED_ABSENT_RULE
+    for part in sd.PARTS:
+        assert _digest_from_source(source, part) == source[part]["sha256"]
+    report = _report(export)
+    assert (report["status"], report["exit_code"]) == ("unchanged", 0)
+
+
+def test_a_first_mark_after_the_export_is_a_label_change(tmp_path: Path, seeded: Path) -> None:
+    """The array is created by the first true mark: a path recorded absent that is there now."""
+
+    export = _export(seeded, tmp_path / "out.zarr", **SEEDED_OPTIONS)
+    selection_before = _selection_digest(seeded)
+    _mark(seeded, "eye_left", [2], [True])
+    source = _report(export)["sources"][0]
+    assert source["status"] == "labels_changed" and source["images"]["changed"] is False
+    assert source["labels"]["absent_now_present"] == [f"{MARKS} is now present; it was absent at export"]
+    assert any(line.startswith(f"{SEEDED} {sv.MARKED_ABSENT_CONTRACT_ATTR} was absent, is ")
+               for line in source["labels"]["attribute_differences"])
+    # The arrays the export read are as they were: the mark is in an array it could not read then.
+    assert source["labels"]["array_differences"] == []
+
+    # The mark withdrawn: the array stays, all false. The selection digest, which hashes the marks
+    # only when a selected row holds a true one, is the one from before; this record is a
+    # different one and still says the source is not what was read (there was no array).
+    _mark(seeded, "eye_left", [2], [False])
+    marks = np.asarray(_open(seeded)[MARKS][:])
+    assert marks.shape == (5, 4) and not marks.any()
+    assert _selection_digest(seeded)["tree_sha256"] == selection_before["tree_sha256"]
+    source = _report(export)["sources"][0]
+    assert source["status"] == "labels_changed"
+    assert source["labels"]["absent_now_present"] == [f"{MARKS} is now present; it was absent at export"]
+    assert source["labels"]["array_differences"] == []
+
+
+@pytest.mark.parametrize(
+    ("component", "row", "flag"),
+    [pytest.param("swim_bladder", 3, True, id="a-later-mark"), pytest.param("eye_left", 2, False, id="an-unmark")],
+)
+def test_a_mark_set_or_withdrawn_after_the_export_is_a_label_change(
+    tmp_path: Path, seeded: Path, component: str, row: int, flag: bool
+) -> None:
+    _mark(seeded, "eye_left", [2], [True])
+    _approve_all(seeded)
+    export = _export(seeded, tmp_path / "out.zarr", **SEEDED_OPTIONS)
+    assert _statuses(export) == ["unchanged"]
+    _mark(seeded, component, [row], [flag])
+    source = _report(export)["sources"][0]
+    assert source["status"] == "labels_changed" and source["images"]["changed"] is False
+    assert source["labels"]["array_differences"] == ["the labels values read differ from the digest taken at export"]
+    assert source["labels"]["absent_now_present"] == []
+
+
+def test_a_mark_on_a_run_without_seed_validity_is_a_label_change(tmp_path: Path) -> None:
+    """Such a run is exported whole, marked or not, but a marked cell with pixels refuses it: the marks are read."""
+
+    store = _unseeded_marked_store(tmp_path, marked=False)
+    options = {**SEEDED_OPTIONS, "subject_run": "refined_older"}
+    export = _export(store, tmp_path / "out.zarr", **options)
+    (source,) = _record(export)["sources"]
+    assert source["row_validity_rule"] is None
+    assert f"{UNSEEDED}/marked_absent" in source["labels"]["absent"]
+    assert _attribute(source["labels"], UNSEEDED, sv.MARKED_ABSENT_CONTRACT_ATTR)["present"] is False
+    assert _statuses(export) == ["unchanged"]
+
+    _mark(store, "eye_left", [2], [True], refined_run="refined_older", subject_run="older_001")
+    report = _report(export)["sources"][0]
+    assert report["status"] == "labels_changed"
+    assert report["labels"]["absent_now_present"] == [
+        f"{UNSEEDED}/marked_absent is now present; it was absent at export"]
+
+    # Exported with the mark, it records the array, and a later mark is a change of its values.
+    _approve_all(store, "refined_older")
+    marked_export = _export(store, tmp_path / "marked.zarr", **options)
+    (source,) = _record(marked_export)["sources"]
+    assert f"{UNSEEDED}/marked_absent" in _paths(source["labels"]) and source["row_validity_rule"] is None
+    assert _statuses(marked_export) == ["unchanged"]
+    _mark(store, "swim_bladder", [3], [True], refined_run="refined_older", subject_run="older_001")
+    assert _report(marked_export)["sources"][0]["labels"]["array_differences"] == [
+        "the labels values read differ from the digest taken at export"]
+
+
+def test_a_changed_mark_contract_is_a_label_change(tmp_path: Path, seeded: Path) -> None:
+    """No reader decides on the contract today; it is the run's statement of how its marks are read."""
+
+    _mark(seeded, "eye_left", [2], [True])
+    _approve_all(seeded)
+    export = _export(seeded, tmp_path / "out.zarr", **SEEDED_OPTIONS)
+    run = _open(seeded, "r+")[SEEDED]
+    contract = _stored_contract(seeded, SEEDED)
+    # One markable component fewer, whichever they are for this run.
+    run.attrs[sv.MARKED_ABSENT_CONTRACT_ATTR] = {
+        **contract, "markable_components": list(contract["markable_components"])[:-1]}
+    source = _report(export)["sources"][0]
+    assert source["status"] == "labels_changed" and source["labels"]["array_differences"] == []
+    (difference,) = source["labels"]["attribute_differences"]
+    assert difference.startswith(f"{SEEDED} {sv.MARKED_ABSENT_CONTRACT_ATTR} was ")
+
+
+def test_the_masks_of_marked_cells_are_read_again_and_digested_once(tmp_path: Path, seeded: Path, monkeypatch) -> None:
+    """The refusal of a marked cell with pixels reads those cells; the copy reads every row after it.
+
+    The digest is of the copy's read alone: it is the digest of the masks as
+    one read of the store gives them, with or without the refusal's read.
+    """
+
+    _mark(seeded, "eye_left", [2], [True])
+    _mark(seeded, "swim_bladder", [3], [True])
+    _approve_all(seeded)
+    reads: list[tuple[object, object]] = []
+    read_dense = MaskStore.read_dense
+
+    def logged(self, rows=None, channels=None):
+        reads.append((rows, channels))
+        return read_dense(self, rows=rows, channels=channels)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(MaskStore, "read_dense", logged)
+        export = _export(seeded, tmp_path / "out.zarr", **SEEDED_OPTIONS)
+    labels = [str(label) for label in _open(seeded)[SEEDED].attrs["mask_labels"]]
+    chunk = int(_open(export)["subject_mask_runs/export_run/masks_roi"].chunks[0])
+    assert reads == [
+        ([2], [labels.index("eye_left")]),
+        ([3], [labels.index("swim_bladder")]),
+        *((slice(start, min(5, start + chunk)), None) for start in range(0, 5, chunk)),
+    ]
+    (source,) = _record(export)["sources"]
+    assert source["labels"]["arrays"][0]["shape"] == [5, 4, 64, 64]
+    assert _digest_from_source(source, "labels") == source["labels"]["sha256"]
+
+    # The same store exported without the refusal's read gives the same record of its labels.
+    with monkeypatch.context() as patched:
+        patched.setattr(mod, "refuse_marked_nonempty_masks",
+                        lambda group, *, read_masks, **kwargs: sv.marked_absent_matrix(group, **kwargs))
+        again = _export(seeded, tmp_path / "again.zarr", **SEEDED_OPTIONS)
+    (other,) = _record(again)["sources"]
+    assert other["labels"] == source["labels"]
 
 
 # --- compact sources ------------------------------------------------------------------
@@ -658,6 +861,9 @@ def test_a_refused_bitpacked_surface_is_recorded_when_rle_is_read(tmp_path: Path
 
 
 def test_the_masks_are_read_once_in_the_blocks_the_copy_uses(tmp_path: Path, refined: Path, monkeypatch) -> None:
+    """A source without absent marks. One with marks has its marked cells read once more
+    (``test_the_masks_of_marked_cells_are_read_again_and_digested_once``)."""
+
     blocks: list[slice] = []
     read_dense = MaskStore.read_dense
 
@@ -956,7 +1162,12 @@ class _SourceAccess:
     ``read``: ``(store root, array path)`` of every array whose values are
     read, through any of the ``zarr.Array`` read methods. ``missing``:
     ``(store root, path)`` of every path looked up in a group (``in``,
-    ``get``, ``[]``) that is not there.
+    ``get``, ``[]``) that is not there. ``attributes``: ``(store root, node
+    path, name)`` of every attribute of a group or array that is asked for by
+    name (``attrs[name]``, ``attrs.get(name)``, ``name in attrs``), present
+    or not. ``attributes_whole``: ``(store root, node path)`` of every node
+    whose attributes are read all at once (``dict(attrs)``, ``attrs.items()``,
+    ``attrs.asdict()``): which of them the reader then uses cannot be seen.
     """
 
     _ARRAY_READS = ("__getitem__", "get_basic_selection", "get_orthogonal_selection", "get_mask_selection",
@@ -1005,9 +1216,60 @@ class _SourceAccess:
         monkeypatch.setattr(zarr.Group, "__contains__", traced_contains)
         monkeypatch.setattr(zarr.Group, "get", traced_get)
 
+        self.attributes: set[tuple[str, str, str]] = set()
+        self.attributes_whole: set[tuple[str, str]] = set()
+        # A whole read fetches every name: attrs.items() fetches each while it iterates,
+        # dict(attrs) lists the names first and fetches them next, in the same order.
+        # Those fetches are the whole read, not attributes asked for by name.
+        whole_in_progress: Counter = Counter()
+        fetched_meanwhile: dict[tuple[str, str], set[str]] = {}
+        still_to_fetch: dict[tuple[str, str], deque[str]] = {}
+        attr_getitem, attr_iter, attr_asdict = Attributes.__getitem__, Attributes.__iter__, Attributes.asdict
+
+        def traced_attr_getitem(self, name):
+            node = where(self._obj)
+            pending = still_to_fetch.get(node)
+            if whole_in_progress[node]:
+                fetched_meanwhile.setdefault(node, set()).add(str(name))
+            elif pending and pending[0] == str(name):
+                pending.popleft()
+            else:
+                if pending:
+                    pending.clear()  # the listing was not followed by its fetches
+                access.attributes.add((*node, str(name)))
+            return attr_getitem(self, name)
+
+        def traced_attr_iter(self):
+            node = where(self._obj)
+            access.attributes_whole.add(node)
+            whole_in_progress[node] += 1
+            fetched_meanwhile[node] = set()
+            listed: list[str] = []
+            try:
+                for name in attr_iter(self):
+                    listed.append(str(name))
+                    yield name
+            finally:
+                whole_in_progress[node] -= 1
+                still_to_fetch[node] = deque(name for name in listed if name not in fetched_meanwhile[node])
+
+        def traced_attr_asdict(self):
+            access.attributes_whole.add(where(self._obj))
+            return attr_asdict(self)
+
+        monkeypatch.setattr(Attributes, "__getitem__", traced_attr_getitem)
+        monkeypatch.setattr(Attributes, "__iter__", traced_attr_iter)
+        monkeypatch.setattr(Attributes, "asdict", traced_attr_asdict)
+
     def of(self, store: str) -> tuple[set[str], set[str]]:
         return ({path for root, path in self.read if root == store},
                 {path for root, path in self.missing if root == store})
+
+    def attributes_of(self, store: str) -> tuple[set[tuple[str, str]], set[str]]:
+        """``({(node path, name)}, {node path read whole})`` for one store."""
+
+        return ({(path, name) for root, path, name in self.attributes if root == store},
+                {path for root, path in self.attributes_whole if root == store})
 
 
 def _unrecorded_access(source: dict, read: set[str], missing: set[str]) -> dict[str, list[str]]:
@@ -1042,50 +1304,129 @@ def _unrecorded_access(source: dict, read: set[str], missing: set[str]) -> dict[
     }
 
 
-def _guard_cases(tmp_path: Path) -> dict[str, tuple[list[Path], dict]]:
-    def refined_store(name: str, **options) -> Path:
-        (tmp_path / name).mkdir()
-        return _refined_source(tmp_path / name / "refined.zarr", **options)
+# The attributes ``run_reference`` asks a run for (``fisheye.shared.rowset_fingerprint``).
+_REVISION_ATTRIBUTES = ("edit_revision", "authoring_revision", "rowset_revision")
 
-    def seeded_store(name: str) -> Path:
-        (tmp_path / name).mkdir()
-        store = _seeded_store(tmp_path / name)
+
+def _unrecorded_attribute_access(
+    source: dict, asked: set[tuple[str, str]], whole: set[str]
+) -> dict[str, list]:
+    """Attributes of a source the export asked for that are not among its record's ``attributes``, and the reverse.
+
+    Asked for by name and accounted for elsewhere in the record, so not
+    reported here (each decides nothing about what is exported):
+
+    - a run's ``edit_revision``, ``authoring_revision`` and ``rowset_revision``:
+      they are the run's ``edit_revision`` in ``label_runs`` / ``image_runs``,
+      which the check reports beside the status and never as a change;
+    - the mask run's ``component_review_statuses`` when the approval gate did
+      not run: it is the ``component_review_states`` key of the record. When
+      the gate ran it is among the attributes like any other.
+
+    Read whole (``dict(attrs)``), where the names used cannot be seen, and
+    expected: the mask run and the groups of a compact surface, by the mask
+    store (of the run it uses ``mask_labels``, which is recorded, and
+    ``mask_rle_stale``; of a surface its shape and component names; the check
+    re-reads through the same store, so each shows there); and a component's
+    ``provenance`` group, of which ``source_method`` and
+    ``upstream_component_provenance`` are used and recorded. A whole read of
+    any other node is reported.
+    """
+
+    recorded = {(entry["path"], entry["name"]) for part in sd.PARTS for entry in source[part]["attributes"]
+                if not entry["name"].startswith("@")}
+    mask_run = source["label_runs"][0]["path"]
+    runs = {reference["path"] for key in ("label_runs", "image_runs") for reference in source[key]}
+    elsewhere = {(run, name) for run in runs for name in _REVISION_ATTRIBUTES}
+    if not source["approval_gate_applied"]:
+        elsewhere.add((mask_run, "component_review_statuses"))
+    surfaces = (f"{mask_run}/mask_rle", f"{mask_run}/mask_bitpacked")
+
+    def expected_whole(path: str) -> bool:
+        return (
+            path == mask_run
+            or any(path == surface or path.startswith(f"{surface}/") for surface in surfaces)
+            or (path.startswith(f"{mask_run}/components/") and path.endswith("/provenance"))
+        )
+
+    return {
+        "asked_for_but_not_recorded": sorted(asked - recorded - elsewhere),
+        # A recorded attribute of a node that was read whole was read with the rest.
+        "recorded_but_not_seen_asked_for": sorted(item for item in recorded - asked if item[0] not in whole),
+        "read_whole_and_not_expected": sorted(path for path in whole if not expected_whole(path)),
+    }
+
+
+def _guard_case(tmp_path: Path, case: str) -> tuple[list[Path], dict]:
+    """The source stores and export options of one guard case (only that case is built)."""
+
+    def refined_store(**options) -> Path:
+        return _refined_source(tmp_path / "refined.zarr", **options)
+
+    def seeded_store() -> Path:
+        store = _seeded_store(tmp_path)
         _editable(store)
         _approve_all(store)
         return store
 
     seeded_options = dict(source_stage_group="refined_subject_masks_runs", subject_run="refined_seed_001",
                           subject_label_schema="subject_v1_lr")
-    cases: dict[str, tuple[list[Path], dict]] = {
-        "raw_latest": ([refined_store("raw_latest")], dict(subject_label_schema="subject_v1_lr")),
-        "refined_dense": ([refined_store("refined_dense")], REFINED_OPTIONS),
-        "refined_union": ([refined_store("refined_union")], {**REFINED_OPTIONS,
-                                                             "subject_label_schema": "subject_v1_union"}),
-        "refined_unapproved": ([refined_store("refined_unapproved", review_state="pending")],
-                               {**REFINED_OPTIONS, "allow_unapproved_refined": True}),
-        "seeded_editable": ([seeded_store("seeded_editable")], seeded_options),
-        "seed_run": ([seeded_store("seed_run")], dict(source_stage_group="subject_mask_runs",
-                                                      subject_run="seed_001", subject_label_schema="subject_v1_lr")),
-    }
-    rle = refined_store("rle")
-    _replace_refined_masks_with_rle(rle)
-    cases["rle"] = ([rle], REFINED_OPTIONS)
-    bitpacked = refined_store("bitpacked")
-    _bitpacked_only(bitpacked)
-    cases["bitpacked"] = ([bitpacked], REFINED_OPTIONS)
-    first = _export(seeded_store("export_as_source"), tmp_path / "export_as_source" / "first.zarr", **seeded_options)
-    cases["export_as_source"] = ([first], dict(source_stage_group="subject_mask_runs", subject_run="export_run",
-                                               crop_run="export_run", subject_label_schema="subject_v1_lr"))
-    (tmp_path / "selection").mkdir()
-    cases["selection"] = (list(rx.reviewed_stores(tmp_path / "selection").values()), dict(
+    selection_options = dict(
         source_stage_group="refined_subject_masks_runs", subject_run=rx.REFINED_RUN,
         subject_label_schema="subject_v1_lr", split_strategy="by_recording", test_recordings=["recC"],
-        record_source_selection=True))
-    return cases
+        record_source_selection=True)
+    if case == "raw_latest":
+        return [refined_store()], dict(subject_label_schema="subject_v1_lr")
+    if case == "refined_dense":
+        return [refined_store()], REFINED_OPTIONS
+    if case == "refined_union":
+        return [refined_store()], {**REFINED_OPTIONS, "subject_label_schema": "subject_v1_union"}
+    if case == "refined_unapproved":
+        return [refined_store(review_state="pending")], {**REFINED_OPTIONS, "allow_unapproved_refined": True}
+    if case == "seeded_editable":
+        return [seeded_store()], seeded_options
+    if case == "seed_run":
+        return [seeded_store()], dict(source_stage_group="subject_mask_runs", subject_run="seed_001",
+                                      subject_label_schema="subject_v1_lr")
+    if case == "rle":
+        store = refined_store()
+        _replace_refined_masks_with_rle(store)
+        return [store], REFINED_OPTIONS
+    if case == "bitpacked":
+        store = refined_store()
+        _bitpacked_only(store)
+        return [store], REFINED_OPTIONS
+    if case == "export_as_source":
+        first = _export(seeded_store(), tmp_path / "first.zarr", **seeded_options)
+        return [first], dict(source_stage_group="subject_mask_runs", subject_run="export_run",
+                             crop_run="export_run", subject_label_schema="subject_v1_lr")
+    if case == "seeded_marked":
+        store = seeded_store()
+        _mark(store, "eye_left", [2], [True])
+        _mark(store, "swim_bladder", [3], [True])
+        _approve_all(store)
+        return [store], seeded_options
+    if case == "unseeded_marked":
+        return [_unseeded_marked_store(tmp_path)], {**seeded_options, "subject_run": "refined_older"}
+    if case == "provenance":
+        store = refined_store()
+        group = _open(store, "r+")[REFINED].create_group("components").create_group("eye_left")
+        group.create_group("provenance").attrs["source_method"] = "unet_subject_masks"
+        return [store], REFINED_OPTIONS
+    if case == "selection":
+        return list(rx.reviewed_stores(tmp_path).values()), selection_options
+    if case == "selection_marked":
+        # The selection digest reads the marks too, when a selected row holds one.
+        stores = rx.reviewed_stores(tmp_path)
+        _mark(stores["recB"], "eye_left", [2], [True], refined_run=rx.REFINED_RUN)
+        _approve_all(stores["recB"], rx.REFINED_RUN)
+        return list(stores.values()), selection_options
+    raise AssertionError(case)
 
 
 GUARD_CASES = ["raw_latest", "refined_dense", "refined_union", "refined_unapproved", "seeded_editable", "seed_run",
-               "rle", "bitpacked", "export_as_source", "selection"]
+               "rle", "bitpacked", "export_as_source", "seeded_marked", "unseeded_marked", "provenance", "selection",
+               "selection_marked"]
 # Paths the export looks for in a source run that decide nothing in that case, with why.
 # Anything else it looks for and does not find must be in the record's ``absent``.
 UNDECIDING_LOOKUPS = {
@@ -1104,11 +1445,14 @@ def test_everything_the_export_reads_from_a_source_is_in_its_record(tmp_path: Pa
     must be a recorded array (or part of the recorded mask surface), and
     every path looked for and not found must be recorded ``absent``. So a
     new per-row array read by ``training_row_validity`` or at source
-    resolution, present or not, fails here until it is noted. The reverse
-    is asserted too, so that the guard cannot pass by seeing nothing.
+    resolution, present or not, fails here until it is noted. Every
+    attribute of a source node asked for by name must be among the record's
+    ``attributes`` (or accounted for elsewhere in the record, see
+    ``_unrecorded_attribute_access``). The reverse of each is asserted too,
+    so that the guard cannot pass by seeing nothing.
     """
 
-    stores, options = _guard_cases(tmp_path)[case]
+    stores, options = _guard_case(tmp_path, case)
     out = tmp_path / "guard_out.zarr"
     with monkeypatch.context() as patched:
         access = _SourceAccess(patched)
@@ -1135,6 +1479,10 @@ def test_everything_the_export_reads_from_a_source_is_in_its_record(tmp_path: Pa
             "read_but_not_recorded": [], "recorded_but_not_seen_read": [],
             "looked_for_missing_and_not_recorded": [], "recorded_absent_but_not_seen_looked_for": [],
         }
+        assert _unrecorded_attribute_access(source, *access.attributes_of(source["store_path"])) == {
+            "asked_for_but_not_recorded": [], "recorded_but_not_seen_asked_for": [],
+            "read_whole_and_not_expected": [],
+        }
 
 
 def test_the_guard_sees_an_unrecorded_read_and_an_unrecorded_lookup(tmp_path: Path, refined: Path, monkeypatch) -> None:
@@ -1148,6 +1496,8 @@ def test_the_guard_sees_an_unrecorded_read_and_an_unrecorded_lookup(tmp_path: Pa
         if "not_yet_noted" in group:
             np.asarray(group["not_yet_noted"][:])
         _ = "another_optional_array" in group
+        _ = group.attrs.get("not_yet_noted_rule")  # an attribute the run does not have
+        _ = group.attrs.get("method")  # one it has, asked for after the mask store read them all
         return validity(group, **kwargs)
 
     out = tmp_path / "out.zarr"
@@ -1159,9 +1509,14 @@ def test_the_guard_sees_an_unrecorded_read_and_an_unrecorded_lookup(tmp_path: Pa
     # The record does not show it: a test that pins the recorded arrays passes with or without such a read.
     assert f"{REFINED}/not_yet_noted" not in _paths(source["labels"])
     assert f"{REFINED}/another_optional_array" not in source["labels"]["absent"]
+    assert _attribute(source["labels"], REFINED, "not_yet_noted_rule") is None
     read, missing = access.of(source["store_path"])
     undeciding = {f"{REFINED}/mask_bitpacked", f"{REFINED}/mask_rle"}
     found = _unrecorded_access(source, read, missing - undeciding)
     assert found["read_but_not_recorded"] == [f"{REFINED}/not_yet_noted"]
     assert found["looked_for_missing_and_not_recorded"] == [f"{REFINED}/another_optional_array"]
     assert found["recorded_but_not_seen_read"] == [] and found["recorded_absent_but_not_seen_looked_for"] == []
+    # An attribute asked for by name behind the record's back is named too.
+    attributes = _unrecorded_attribute_access(source, *access.attributes_of(source["store_path"]))
+    assert attributes["asked_for_but_not_recorded"] == [(REFINED, "method"), (REFINED, "not_yet_noted_rule")]
+    assert attributes["recorded_but_not_seen_asked_for"] == [] and attributes["read_whole_and_not_expected"] == []
