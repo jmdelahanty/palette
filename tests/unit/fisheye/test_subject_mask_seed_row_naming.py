@@ -460,6 +460,38 @@ def test_a_sealed_task_with_unnamed_rows_drives_the_chain_and_the_editable_run_h
         refined, stage_group="refined_subject_masks_runs",
         mask_labels=list(refined.attrs["mask_labels"]), rows=ROWS, label="refined_seed_001")
     assert allowed is not None and not np.asarray(allowed)[UNNAMED].any()
+    _the_task_builder_leaves_the_unnamed_rows_out(store, world["tmp_path"] if "tmp_path" in world else None)
+
+
+def _the_task_builder_leaves_the_unnamed_rows_out(store, tmp_path) -> None:
+    """The user's decision (2026-12-25): rows without named crop pixels go into no labeling task."""
+
+    import contextlib
+    import io
+    import tempfile
+    from pathlib import Path
+
+    from fisheye.labeling.selection import __main__ as cli
+
+    out = Path(tmp_path) if tmp_path is not None else Path(tempfile.mkdtemp())
+    unnamed = sorted(int(row) for row in np.atleast_1d(UNNAMED))
+    for component in ("eye_left", "subject_body"):
+        record, tasks = out / f"{component}.selection.json", out / f"{component}.tasks.json"
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            assert cli.main([
+                "plan-masks", "--source", str(store), "--subject-run", "seed_001", "--component", component,
+                "--count", str(ROWS), "--no-swim-bouts", "--refined-run", "refined_seed_001",
+                "--split-empty-seed", "--output", str(record), "--tasks-output", str(tasks),
+            ]) == 0
+        summary = json.loads(buffer.getvalue())
+        assert summary["rows_without_named_crop_pixels"] == unnamed
+        assert not set(summary["empty_seed_rows"]) & set(unnamed)
+        manifest = json.loads(tasks.read_text())
+        in_tasks = sorted(row for task in manifest["tasks"] for row in task["scope"]["target_roi_indices"])
+        assert in_tasks == [row for row in range(ROWS) if row not in unnamed]
+        for task in manifest["tasks"]:
+            assert "no named format" in task["notes"] and str(unnamed) in task["notes"]
 
 
 def test_the_seed_step_refuses_a_crop_run_whose_fallback_rows_changed_after_sealing(world, capsys) -> None:
