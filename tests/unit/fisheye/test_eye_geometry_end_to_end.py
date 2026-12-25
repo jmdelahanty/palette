@@ -77,7 +77,12 @@ from fisheye.shared.hybrid_crop_provider import HYBRID_CROP_RUN_SCHEMA_ID
 from fisheye.shared.mask_geometry import (
     DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID,
     DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1,
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2,
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID,
+    STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE,
+    STORED_POINT_CONVENTION_KEY,
     measure_mask_ellipse_darkness_weighted,
+    raster_index_points_to_pixel_edge,
 )
 from fisheye.shared.mask_store import open_mask_store
 from fisheye.shared.roi_pixel_contract import (
@@ -451,7 +456,14 @@ def _resolved(root: Any, source: Path) -> producer.ResolvedEyeGeometrySource:
     )
 
 
-def _produce(source: Path, output_root: Any, source_root: Any, **reader_options: Any) -> dict[str, Any]:
+def _produce(
+    source: Path,
+    output_root: Any,
+    source_root: Any,
+    *,
+    recipe_id: str = DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID,
+    **reader_options: Any,
+) -> dict[str, Any]:
     resolved = _resolved(source_root, source)
     context = EyeGeometryPixelSourceContext(
         source_zarr_path=resolved.source_zarr_path,
@@ -470,7 +482,7 @@ def _produce(source: Path, output_root: Any, source_root: Any, **reader_options:
             pixel_provider=provider,
             # The test builds the verified pixel reader itself, as apply does.
             pixel_provider_record=contract.build_pixel_provider_record("verified_pixel_reader"),
-            recipe_id=DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID,
+            recipe_id=recipe_id,
             run_name=RUN_NAME,
             compute_rows=4,
             command="pytest eye geometry end to end",
@@ -695,6 +707,70 @@ def test_verified_pixels_through_producer_import_and_v7(tmp_path: Path, monkeypa
     print("v7 plan+apply contract calls:", validations_per_apply)
     assert validations_per_apply["validate_eye_geometry_run"] >= 1
     assert validations_per_apply["trace_pixel_digest_scopes"] == validations_per_apply["validate_eye_geometry_run"]
+
+
+def _produce_and_import(tmp_path: Path, monkeypatch, name: str, recipe_id: str) -> Path:
+    """One synthetic recording (fixed seed) through producer and import."""
+
+    source = tmp_path / name / "rec" / "analysis.zarr"
+    source.parent.mkdir(parents=True)
+    build_recording(monkeypatch, source, digest_from_inference=True)
+    source_root = zarr.open_group(str(source), mode="r", use_consolidated=False)
+    output, out_root = _standalone(tmp_path / name)
+    assert _produce(source, out_root, source_root, recipe_id=recipe_id)["status"] == "complete"
+    assert producer.validate_standalone_eye_geometry_run(source, output, RUN_NAME) == ()
+    assert _import(source, output)["status"] == "imported"
+    for consolidated in (False, True):
+        view = zarr.open_group(str(source), mode="r", use_consolidated=consolidated)
+        assert validate_eye_geometry_run(view, RUN_NAME) == ()
+    return source
+
+
+def test_v2_recipe_through_producer_and_import_is_v1_with_pixel_edge_centres(tmp_path: Path, monkeypatch) -> None:
+    """v2 and v1 runs of the same recording: the stored centres differ by
+    exactly 0.5 px, everything else is equal, and v7 computes byte-identical
+    eye angles from either (it never reads centres)."""
+
+    v1_source = _produce_and_import(tmp_path, monkeypatch, "v1", DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID)
+    v2_source = _produce_and_import(tmp_path, monkeypatch, "v2", DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID)
+
+    v1_run = zarr.open_group(str(v1_source), mode="r")[eye_geometry_run_path(RUN_NAME)]
+    v2_run = zarr.open_group(str(v2_source), mode="r")[eye_geometry_run_path(RUN_NAME)]
+    for path in contract.EYE_GEOMETRY_ARRAY_PATHS:
+        left, right = np.asarray(v1_run[path][...]), np.asarray(v2_run[path][...])
+        if not path.endswith("/ellipse_params"):
+            assert left.dtype == right.dtype and left.tobytes() == right.tobytes(), path
+            continue
+        assert right[:, 2:].tobytes() == left[:, 2:].tobytes(), path
+        finite = np.isfinite(left[:, 0])
+        assert finite.sum() >= ROWS - 2 and np.array_equal(finite, np.isfinite(right[:, 0])), path
+        np.testing.assert_array_equal(right[finite, :2], raster_index_points_to_pixel_edge(left[finite, :2]))
+    identity = dict(v2_run.attrs)["eye_geometry_scientific_identity"]
+    assert identity["recipe"]["recipe_id"] == DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID
+    assert identity["recipe"]["recipe_sha256"] == DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2.digest
+    assert identity["recipe"]["record"][STORED_POINT_CONVENTION_KEY] == STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE
+
+    assert _apply_v7(v1_source, tmp_path / "v1")["status"] == "complete"
+    assert _apply_v7(v2_source, tmp_path / "v2")["status"] == "complete"
+    v1_v7 = zarr.open_group(str(v1_source), mode="r", use_consolidated=False)["analysis/eye_angle_runs/eye_v7"]
+    v2_v7 = zarr.open_group(str(v2_source), mode="r", use_consolidated=False)["analysis/eye_angle_runs/eye_v7"]
+    v1_arrays, v2_arrays = tv7._all_arrays(v1_v7), tv7._all_arrays(v2_v7)
+    assert list(v1_arrays) == list(v2_arrays) and v1_arrays
+    assert np.isfinite(v1_arrays["support/ellipse_major"]).any()  # ellipses reached the angles
+    for name, values in v1_arrays.items():
+        assert v2_arrays[name].dtype == values.dtype and v2_arrays[name].tobytes() == values.tobytes(), name
+    ellipse_source = dict(v2_v7.attrs)["eye_angle_source_contracts"]["ellipse_source"]
+    assert ellipse_source["recipe_id"] == DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID
+    assert ellipse_source["recipe_sha256"] == DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2.digest
+    assert [c["ellipse_source_contract"]["ellipse_recipe_sha256"] for c in ellipse_source["components"]] == [
+        DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2.digest,
+        DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2.digest,
+    ]
+    assert dict(v1_v7.attrs)["eye_angle_source_contracts"]["ellipse_source"]["recipe_sha256"] == (
+        DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1.digest
+    )
+    verified = tv7._verify_v7(v2_source)
+    assert verified.available is True, verified.reason
 
 
 def test_flat_cache_standalone_output_and_one_pixel_change(tmp_path: Path, monkeypatch) -> None:
@@ -1334,6 +1410,26 @@ def test_runtime_verification_accepts_a_current_v7_eye_geometry_source(tmp_path:
     attrs = dict(zarr.open_group(str(source), mode="r")["analysis/eye_angle_runs/eye_v7"].attrs)
     authority = tv7.eye_writer.v7_ellipse_source_authority_from_attrs(attrs)
     assert authority == _sealed_ellipse_source(source)["source_authority"]
+    verified = tv7._verify_v7(source)
+    assert verified.available is True, verified.reason
+
+
+def test_runtime_verification_accepts_a_v7_run_stored_before_v2_was_admitted(tmp_path: Path, monkeypatch) -> None:
+    """A v7 run written while v7 admitted only v1 (its stored source contract
+    lists only the v1 id) is still read and verified as current."""
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            tv7.eye_writer,
+            "EYE_ANGLE_V7_ADMITTED_EYE_GEOMETRY_RECIPE_IDS",
+            frozenset({DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID}),
+        )
+        source = _v7_from_imported_run(tmp_path, monkeypatch)
+    assert DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID in tv7.eye_writer.EYE_ANGLE_V7_ADMITTED_EYE_GEOMETRY_RECIPE_IDS
+    stored = _sealed_ellipse_source(source)
+    assert stored["admission"]["admitted_recipe_ids"] == [DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID]
+    attrs = dict(zarr.open_group(str(source), mode="r")["analysis/eye_angle_runs/eye_v7"].attrs)
+    assert tv7.eye_writer.v7_ellipse_source_authority_from_attrs(attrs) == stored["source_authority"]
     verified = tv7._verify_v7(source)
     assert verified.available is True, verified.reason
 

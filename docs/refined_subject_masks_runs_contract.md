@@ -960,7 +960,8 @@ seed's payload digest). An empty seed is not a reviewed absent: approving a
 component approves every row, including empty seed rows nobody drew. The
 training export (`fisheye.utils.export_subject_mask_training_zarr`)
 therefore supervises a row and component only where
-`seed_valid | edit_applied`; elsewhere `target_valid_channels` is false.
+`seed_valid | edit_applied` (or the row is marked absent, see
+"`marked_absent` semantics" below); elsewhere `target_valid_channels` is false.
 Runs without `seed_valid` export as before. A run whose component provenance
 names a mask seed (directly as `source_method`, or in any nested
 `upstream_component_provenance`) but that carries no `seed_valid` is refused
@@ -977,6 +978,37 @@ seed. `attrs["seed_validity"]` then has `source_stage = "assembly"` and
 `component_sources` naming each component's source run and carried rule.
 Assembly refuses a source made from a seed that carries no validity. An
 assembly with no seed-derived source writes no `seed_valid`, as before.
+
+## `marked_absent` semantics (the explicit absent mark)
+
+Design: `docs/design/2026-12-24-mask-absent-mark/README.md`.
+`edit_applied[n, c]` means "the mask differs from the seed", so a person who
+applies an empty mask on a row whose seed was empty leaves both
+`seed_valid` and `edit_applied` false. To state "this part is absent" an
+editable run may also carry:
+
+    marked_absent                           (N, C) bool, fill false, chunked like edit_applied
+    attrs["marked_absent_contract"]         schema palette.refined_subject_mask_marked_absent.v1
+
+- The array is created by the first true mark and never otherwise. A run
+  without it has no marks and behaves exactly as before the mark existed.
+- Only `eye_left`, `eye_right` and `swim_bladder` can be marked
+  (`MARKED_ABSENT_COMPONENTS`); never `subject_body`.
+- A cell is true only while the row's mask for that component is all zero.
+  The row writers refuse a true flag on a non-empty mask before writing any
+  pixel, and every writer that rewrites a row without flags clears the cell.
+- For a run that carries seed validity the supervision rule is
+  `seed_valid | edit_applied | marked_absent`. For a run without seed
+  validity (unrestricted) a mark changes nothing about validity.
+- The export refuses a run holding a marked cell whose mask has pixels,
+  seeded or not.
+- Assembly carries the marks of components copied from an editable run as
+  the assembled run's own `marked_absent`; they are not folded into the
+  carried `seed_valid`.
+- No digest of the array is stored. The training selection digest covers the
+  selected rows of it when one of them is marked.
+
+The owner of these rules is `fisheye.shared.subject_mask_seed_validity`.
 
 ## Current Consumer Status
 
