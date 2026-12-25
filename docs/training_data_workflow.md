@@ -167,6 +167,18 @@ unnamed rows stay out of merged training exports until their pixels have a named
 format. As of 2026-12-24 that reader exists but seeding and the exports do not
 call it yet.
 
+Which rows that leaves out is one rule,
+`crop_run_rows_excluded_for_unnamed_pixels` (same module, rule id
+`palette.crop_rows_unnamed_in_a_run_named_by_row.v1`): a row is excluded when
+its run names at least one row and this row is not named. A run with no named
+row excludes nothing. Most crop runs made before pixel formats were named have
+no named row, and their labels are used as before; excluding every unnamed row
+would empty their exports. Consumers of reviewed labels (mask row validity, the
+merged exports) are to take the excluded rows from this function and from
+nowhere else, so that a mask or keypoints written to a fallback row later, even
+after approval, are not taken as a training row. As of 2026-12-25 the function
+exists and nothing calls it yet.
+
 Operator steps, all on the workstation:
 
 ```bash
