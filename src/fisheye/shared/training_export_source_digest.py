@@ -65,7 +65,19 @@ An ``attributes`` entry is ``{"path", "name", "present", "value"}``: ``path``
 is the store-relative group or array (``""`` for the root), ``value`` a JSON
 copy of what was read, ``null`` when not present. A ``name`` that starts with
 ``@`` is the node's own metadata, not a zarr attribute: ``@row_count`` is an
-array's first extent and ``@row_shape`` the rest of its shape.
+array's first extent, ``@row_shape`` the rest of its shape, and ``@members``
+the sorted names of a group's child groups (recorded when the exporter listed
+the group to choose among its children, so a child added later shows).
+
+A second store. Label arrays may live in a store other than ``store_path``
+(the keypoint exporter's ``annotation_zarr_path``). The source record then
+carries ``annotation_store_path``, and each array entry, run reference and
+attribute entry read from that store carries ``"store": "annotation"``; an
+absent path looked for in that store is recorded as ``{"path", "store":
+"annotation"}`` in place of the bare path. Without the key an entry is in
+``store_path``. ``path`` is relative to the store the entry names. The key is
+recorded beside the digest, not hashed, and a record with one store never
+carries it.
 
 :func:`recompute_source_part` re-reads a recorded part from a source store
 for ``fisheye.utils.check_training_export_source_digests``.
@@ -99,6 +111,12 @@ READ_MASK_STORE_DENSE = "mask_store_dense"
 READ_STRINGS = "strings_length_prefixed_utf8"
 READ_VALUES = (READ_STORED, READ_MASK_STORE_DENSE, READ_STRINGS)
 COMPONENT_REVIEW_STATES_KEY = "component_review_states"
+STORE_KEY = "store"
+STORE_ANNOTATION = "annotation"
+ANNOTATION_STORE_PATH_KEY = "annotation_store_path"
+# A source entry may carry this list of ``{"path"[, "store"]}``: arrays the
+# export read twice with differing values (the digest is of the first read).
+ARRAYS_REREAD_KEY = "arrays_reread_with_other_values"
 
 _TOP_KEYS = ("schema", "digest_schema_id", "export_tool", "taken", "sources")
 _SOURCE_KEYS = ("source_index", "dataset_id", "store_path", "label_runs", "image_runs", *PARTS)
@@ -106,7 +124,8 @@ _PART_KEYS = ("sha256", "byte_count", "arrays", "selected_rows", "absent", "attr
 _ATTRIBUTE_KEYS = ("path", "name", "present", "value")
 NODE_ROW_COUNT = "@row_count"
 NODE_ROW_SHAPE = "@row_shape"
-_NODE_METADATA_NAMES = (NODE_ROW_COUNT, NODE_ROW_SHAPE)
+NODE_MEMBERS = "@members"
+_NODE_METADATA_NAMES = (NODE_ROW_COUNT, NODE_ROW_SHAPE, NODE_MEMBERS)
 _ARRAY_KEYS = ("path", "dtype", "shape", "rows", "read")
 _SELECTED_ROWS_KEYS = ("export_array", "source_member_array")
 _RUN_REFERENCE_KEYS = ("path", "edit_revision")
@@ -139,6 +158,22 @@ def _byte_size(dtype: np.dtype, shape: Sequence[int]) -> int:
     for extent in shape:
         total *= int(extent)
     return total
+
+
+def _check_store(store: Any, *, where: str) -> str | None:
+    """``None`` (the entry is in ``store_path``) or ``STORE_ANNOTATION``."""
+
+    if store is not None and store != STORE_ANNOTATION:
+        raise SourceDigestError(f"{where}: {STORE_KEY} must be {STORE_ANNOTATION!r} or absent; got {store!r}")
+    return store
+
+
+def _entry_store(entry: Mapping[str, Any], *, where: str) -> str | None:
+    """The store an entry of a record names; refuses an explicit null or another value."""
+
+    if STORE_KEY in entry and entry[STORE_KEY] is None:
+        raise SourceDigestError(f"{where}: {STORE_KEY} must be {STORE_ANNOTATION!r} or absent")
+    return _check_store(entry.get(STORE_KEY), where=where)
 
 
 def _check_array_entry(path: Any, dtype: Any, shape: Any, rows: Any, read: Any) -> tuple[np.dtype, list[int]]:
@@ -244,12 +279,19 @@ class SourceReadLog:
     ``part`` says which part of the record an absence or attribute belongs to.
     Image rows are not noted here; they go through a :class:`SourceRowsHasher`
     as they are copied.
+
+    ``store=STORE_ANNOTATION`` on any of the three says the path is in the
+    source's annotation store; ``None`` is the source store. A helper that
+    knows neither the store nor the store-relative path of the group it reads
+    is handed a :meth:`view`, which adds both.
     """
 
     def __init__(self) -> None:
-        self._arrays: dict[str, np.ndarray] = {}
-        self._absent: dict[str, set[str]] = {part: set() for part in PARTS}
-        self._attributes: dict[str, dict[tuple[str, str], dict[str, Any]]] = {part: {} for part in PARTS}
+        self._arrays: dict[tuple[str | None, str], np.ndarray] = {}
+        self._absent: dict[str, set[tuple[str, str | None]]] = {part: set() for part in PARTS}
+        self._attributes: dict[str, dict[tuple[str, str, str | None], dict[str, Any]]] = {
+            part: {} for part in PARTS
+        }
 
     @staticmethod
     def _part(part: str) -> str:
@@ -257,37 +299,81 @@ class SourceReadLog:
             raise SourceDigestError(f"part must be one of {list(PARTS)}; got {part!r}")
         return part
 
-    def note_array(self, path: Any, stored: Any) -> None:
+    def note_array(self, path: Any, stored: Any, *, store: str | None = None) -> None:
         key = _store_path(path)
-        self._arrays[key] = np.asarray(stored)
+        self._arrays[(_check_store(store, where=key), key)] = np.asarray(stored)
         for absent in self._absent.values():
-            absent.discard(key)
+            absent.discard((key, store))
 
-    def note_absent(self, path: Any, *, part: str = "labels") -> None:
+    def note_absent(self, path: Any, *, part: str = "labels", store: str | None = None) -> None:
         key = _store_path(path)
-        self._absent[self._part(part)].add(key)
-        self._arrays.pop(key, None)
+        self._absent[self._part(part)].add((key, _check_store(store, where=key)))
+        self._arrays.pop((store, key), None)
 
-    def note_attribute(self, path: Any, name: str, present: bool, value: Any, *, part: str = "labels") -> None:
+    def note_attribute(self, path: Any, name: str, present: bool, value: Any, *, part: str = "labels",
+                       store: str | None = None) -> None:
         key = _store_path(path)
-        self._attributes[self._part(part)][(key, str(name))] = {
+        entry = {
             "path": key,
             "name": str(name),
             "present": bool(present),
             "value": _json_copy(value) if present else None,
         }
+        if _check_store(store, where=key) is not None:
+            entry[STORE_KEY] = store
+        self._attributes[self._part(part)][(key, str(name), store)] = entry
 
-    def arrays(self) -> dict[str, np.ndarray]:
-        """The label arrays noted, by store-relative path."""
+    def view(self, *, prefix: Any = "", store: str | None = None) -> "SourceReadView":
+        """This log seen from a group: paths are taken relative to ``prefix``, in ``store``.
 
-        return dict(self._arrays)
+        For a helper that notes ``<group.path>/<name>`` when the group was
+        opened on its own (its ``path`` is then empty), or that does not know
+        which store the group is in.
+        """
 
-    def absent(self, part: str) -> list[str]:
-        return sorted(self._absent[self._part(part)])
+        return SourceReadView(self, prefix=prefix, store=store)
+
+    def arrays(self, store: str | None = None) -> dict[str, np.ndarray]:
+        """The label arrays noted in one store (the source store by default), by store-relative path."""
+
+        _check_store(store, where="arrays")
+        return {path: values for (noted_store, path), values in self._arrays.items() if noted_store == store}
+
+    def release_arrays(self) -> None:
+        """Let go of the arrays noted (once they are hashed); absent paths and attributes stay."""
+
+        self._arrays = {}
+
+    def absent(self, part: str) -> list[Any]:
+        """A part's ``absent`` list: the path, or ``{"path", "store"}`` for one in the annotation store."""
+
+        noted = sorted(self._absent[self._part(part)], key=lambda item: (item[0], item[1] or ""))
+        return [path if store is None else {"path": path, STORE_KEY: store} for path, store in noted]
 
     def attributes(self, part: str) -> list[dict[str, Any]]:
         noted = self._attributes[self._part(part)]
-        return [dict(noted[key]) for key in sorted(noted)]
+        return [dict(noted[key]) for key in sorted(noted, key=lambda item: (item[0], item[1], item[2] or ""))]
+
+
+class SourceReadView:
+    """A :class:`SourceReadLog` seen from one group of one store (:meth:`SourceReadLog.view`)."""
+
+    def __init__(self, log: Any, *, prefix: Any = "", store: str | None = None) -> None:
+        self._log = log
+        self._prefix = _store_path(prefix)
+        self._store = _check_store(store, where="view")
+
+    def _path(self, path: Any) -> str:
+        return "/".join(item for item in (self._prefix, _store_path(path)) if item)
+
+    def note_array(self, path: Any, stored: Any) -> None:
+        self._log.note_array(self._path(path), stored, store=self._store)
+
+    def note_absent(self, path: Any, *, part: str = "labels") -> None:
+        self._log.note_absent(self._path(path), part=part, store=self._store)
+
+    def note_attribute(self, path: Any, name: str, present: bool, value: Any, *, part: str = "labels") -> None:
+        self._log.note_attribute(self._path(path), name, present, value, part=part, store=self._store)
 
 
 class SourceRowsHasher:
@@ -307,17 +393,23 @@ class SourceRowsHasher:
         self._byte_count = 0
         self._open: dict[str, Any] | None = None
 
-    def begin(self, path: str, dtype: Any, shape: Sequence[int], *, rows: str, read: str = READ_STORED) -> None:
-        """Start an array: ``shape`` is the full shape of the values that will be hashed."""
+    def begin(self, path: str, dtype: Any, shape: Sequence[int], *, rows: str, read: str = READ_STORED,
+              store: str | None = None) -> None:
+        """Start an array: ``shape`` is the full shape of the values that will be hashed.
+
+        ``store=STORE_ANNOTATION`` says the array was read from the source's
+        annotation store; it is recorded on the entry and not hashed.
+        """
 
         if self._open is not None:
             raise SourceDigestError(f"{self._open['path']} is still open; end it before beginning {path!r}")
         resolved, extents = _check_array_entry(path, dtype, shape, rows, read)
-        if any(entry["path"] == path for entry in self._arrays):
+        _check_store(store, where=str(path))
+        if any(entry["path"] == path and entry.get(STORE_KEY) == store for entry in self._arrays):
             raise SourceDigestError(f"{path} was already hashed in this part")
         self._digest.update(array_header_bytes(path, resolved, extents))
         self._open = {"path": path, "dtype": resolved, "shape": extents, "rows": rows, "read": read,
-                      "expected": _byte_size(resolved, extents), "hashed": 0}
+                      "store": store, "expected": _byte_size(resolved, extents), "hashed": 0}
 
     def update(self, block: Any) -> None:
         """Hash one row block of the open array, in the declared dtype."""
@@ -359,16 +451,20 @@ class SourceRowsHasher:
                 f"not the declared {current['expected']}"
             )
         self._byte_count += int(current["expected"])
-        self._arrays.append({"path": current["path"], "dtype": current["dtype"].str,
-                             "shape": list(current["shape"]), "rows": current["rows"],
-                             "read": current["read"]})
+        entry = {"path": current["path"], "dtype": current["dtype"].str,
+                 "shape": list(current["shape"]), "rows": current["rows"],
+                 "read": current["read"]}
+        if current["store"] is not None:
+            entry[STORE_KEY] = current["store"]
+        self._arrays.append(entry)
         self._open = None
 
-    def add(self, path: str, values: Any, *, rows: str, read: str = READ_STORED) -> None:
+    def add(self, path: str, values: Any, *, rows: str, read: str = READ_STORED,
+            store: str | None = None) -> None:
         """``begin`` + ``update`` + ``end`` for an array already in memory."""
 
         array = np.asarray(values)
-        self.begin(path, array.dtype, array.shape, rows=rows, read=read)
+        self.begin(path, array.dtype, array.shape, rows=rows, read=read, store=store)
         self.update(array)
         self.end()
 
@@ -381,7 +477,8 @@ class SourceRowsHasher:
                 "arrays": [dict(entry, shape=list(entry["shape"])) for entry in self._arrays]}
 
 
-def run_reference(group: Any, path: str, *, nearer_groups: Sequence[Any] = ()) -> dict[str, Any]:
+def run_reference(group: Any, path: str, *, nearer_groups: Sequence[Any] = (),
+                  store: str | None = None) -> dict[str, Any]:
     """``{"path", "edit_revision"}`` of a run group; ``None`` when it carries no revision attribute.
 
     ``nearer_groups`` are groups inside the run that hold the arrays read (a
@@ -389,25 +486,32 @@ def run_reference(group: Any, path: str, *, nearer_groups: Sequence[Any] = ()) -
     the run's. A declared revision that is not an int does not fail the
     caller: the reference then holds ``"edit_revision": None`` and
     ``"edit_revision_unparsed": repr(<the declared value>)``.
+    ``store=STORE_ANNOTATION`` adds ``"store": "annotation"``: the run is in
+    the source's annotation store.
     """
 
     sources = [*(item.attrs for item in nearer_groups), group.attrs]
+    reference: dict[str, Any] = {"path": str(path)}
     try:
-        return {"path": str(path), "edit_revision": resolve_rowset_edit_revision(*sources)}
+        reference["edit_revision"] = resolve_rowset_edit_revision(*sources)
     except RowsetFingerprintError:
-        return {
-            "path": str(path),
-            "edit_revision": None,
-            _RUN_REFERENCE_UNPARSED_KEY: repr(declared_rowset_edit_revision(*sources)),
-        }
+        reference["edit_revision"] = None
+        reference[_RUN_REFERENCE_UNPARSED_KEY] = repr(declared_rowset_edit_revision(*sources))
+    if _check_store(store, where=str(path)) is not None:
+        reference[STORE_KEY] = store
+    return reference
 
 
-def run_reference_for_arrays(store_root: Any, run_path: str, array_paths: Sequence[str]) -> dict[str, Any]:
+def run_reference_for_arrays(store_root: Any, run_path: str, array_paths: Sequence[str], *,
+                             store: str | None = None) -> dict[str, Any]:
     """:func:`run_reference` of the run at ``run_path`` for the arrays read from it.
 
     The groups inside the run that hold ``array_paths`` (in the order first
     named) are the ``nearer_groups``. An exporter and the check command both
     call this with a part's recorded array paths, so they consult the same attrs.
+    ``store_root`` is the root of the store that holds the run; ``array_paths``
+    are the arrays read from that store; ``store`` is passed to
+    :func:`run_reference`.
     """
 
     run = str(run_path).strip("/")
@@ -421,7 +525,7 @@ def run_reference_for_arrays(store_root: Any, run_path: str, array_paths: Sequen
         group = store_node(store_root, parent)
         if group is not None and not _is_array(group):
             nearer.append(group)
-    return run_reference(store_root[run], run, nearer_groups=nearer)
+    return run_reference(store_root[run], run, nearer_groups=nearer, store=store)
 
 
 def component_review_states(group: Any, labels: Sequence[str] | None = None) -> dict[str, str]:
@@ -476,12 +580,15 @@ def build_source_record(
     images_selected_rows: Mapping[str, Any] | None = None,
     reads: SourceReadLog | None = None,
     extra: Mapping[str, Any] | None = None,
+    annotation_store_path: Any | None = None,
 ) -> dict[str, Any]:
     """One source's record. ``extra`` adds exporter-specific keys beside the common ones.
 
     ``reads`` gives each part its ``absent`` paths and ``attributes``; without
     it both are empty, which claims the exporter looked for nothing else and
-    read no attribute that matters.
+    read no attribute that matters. ``annotation_store_path`` is the second
+    store of a source whose entries carry ``"store": "annotation"``; leave it
+    ``None`` for a one-store source.
     """
 
     record: dict[str, Any] = {
@@ -493,6 +600,8 @@ def build_source_record(
         "labels": _part_record(labels, "labels", labels_selected_rows, reads),
         "images": _part_record(images, "images", images_selected_rows, reads),
     }
+    if annotation_store_path is not None:
+        record[ANNOTATION_STORE_PATH_KEY] = str(annotation_store_path)
     for key, value in (extra or {}).items():
         if key in record:
             raise SourceDigestError(f"extra must not replace {key!r}")
@@ -519,12 +628,13 @@ def _validate_run_references(value: Any, *, where: str, allow_empty: bool) -> No
         raise SourceDigestError(f"{where} must be a list of run references")
     for reference in value:
         if not isinstance(reference, Mapping) or (
-            set(reference) - {_RUN_REFERENCE_UNPARSED_KEY} != set(_RUN_REFERENCE_KEYS)
+            set(reference) - {_RUN_REFERENCE_UNPARSED_KEY, STORE_KEY} != set(_RUN_REFERENCE_KEYS)
         ):
             raise SourceDigestError(
                 f"{where}: a run reference has {list(_RUN_REFERENCE_KEYS)} "
-                f"and at most {_RUN_REFERENCE_UNPARSED_KEY!r} besides"
+                f"and at most {_RUN_REFERENCE_UNPARSED_KEY!r} and {STORE_KEY!r} besides"
             )
+        _entry_store(reference, where=where)
         if not isinstance(reference["path"], str) or not reference["path"].strip():
             raise SourceDigestError(f"{where}: a run reference path is empty")
         if reference["edit_revision"] is not None and not _is_int(reference["edit_revision"]):
@@ -547,16 +657,19 @@ def _validate_part(value: Any, *, where: str) -> None:
     if not isinstance(arrays, list) or not arrays:
         raise SourceDigestError(f"{where} names no arrays")
     total = 0
-    paths: set[str] = set()
+    paths: set[tuple[str, str | None]] = set()
     for entry in arrays:
-        if not isinstance(entry, Mapping) or set(entry) != set(_ARRAY_KEYS):
-            raise SourceDigestError(f"{where}: an array entry has exactly {list(_ARRAY_KEYS)}")
+        if not isinstance(entry, Mapping) or set(entry) - {STORE_KEY} != set(_ARRAY_KEYS):
+            raise SourceDigestError(
+                f"{where}: an array entry has exactly {list(_ARRAY_KEYS)} and at most {STORE_KEY!r} besides"
+            )
         dtype, shape = _check_array_entry(*(entry[key] for key in _ARRAY_KEYS))
         if entry["dtype"] != dtype.str:
             raise SourceDigestError(f"{where}: {entry['path']} dtype must be a numpy dtype.str")
-        if entry["path"] in paths:
+        store = _entry_store(entry, where=f"{where}: {entry['path']}")
+        if (entry["path"], store) in paths:
             raise SourceDigestError(f"{where} names {entry['path']} twice")
-        paths.add(entry["path"])
+        paths.add((entry["path"], store))
         total += _byte_size(dtype, shape)
     if not _is_int(value["byte_count"]) or value["byte_count"] != total:
         raise SourceDigestError(f"{where}: byte_count is not the size of its arrays ({total})")
@@ -569,18 +682,23 @@ def _validate_part(value: Any, *, where: str) -> None:
     elif any(entry["rows"] == ROWS_SELECTED for entry in arrays):
         raise SourceDigestError(f"{where} has selected rows but no selected_rows")
     absent = value["absent"]
-    if (not isinstance(absent, list) or any(not isinstance(item, str) or not item.strip() for item in absent)
-            or absent != sorted(set(absent))):
+    if not isinstance(absent, list):
         raise SourceDigestError(f"{where}: absent must be a sorted list of distinct store-relative paths")
-    if paths & set(absent):
-        raise SourceDigestError(f"{where} names {sorted(paths & set(absent))} both read and absent")
+    absent_keys = [_absent_entry(item, where=where) for item in absent]
+    if absent_keys != sorted(set(absent_keys), key=lambda item: (item[0], item[1] or "")):
+        raise SourceDigestError(f"{where}: absent must be a sorted list of distinct store-relative paths")
+    both = sorted(path for path, store in paths & set(absent_keys))
+    if both:
+        raise SourceDigestError(f"{where} names {both} both read and absent")
     attributes = value["attributes"]
     if not isinstance(attributes, list):
         raise SourceDigestError(f"{where}: attributes must be a list")
-    keys: list[tuple[str, str]] = []
+    keys: list[tuple[str, str, str]] = []
     for entry in attributes:
-        if not isinstance(entry, Mapping) or set(entry) != set(_ATTRIBUTE_KEYS):
-            raise SourceDigestError(f"{where}: an attribute entry has exactly {list(_ATTRIBUTE_KEYS)}")
+        if not isinstance(entry, Mapping) or set(entry) - {STORE_KEY} != set(_ATTRIBUTE_KEYS):
+            raise SourceDigestError(
+                f"{where}: an attribute entry has exactly {list(_ATTRIBUTE_KEYS)} and at most {STORE_KEY!r} besides"
+            )
         name = entry["name"]
         if not isinstance(entry["path"], str) or not isinstance(name, str) or not name:
             raise SourceDigestError(f"{where}: an attribute entry names a path (\"\" for the root) and a name")
@@ -592,9 +710,27 @@ def _validate_part(value: Any, *, where: str) -> None:
             _canonical(entry["value"])
         except (TypeError, ValueError) as exc:
             raise SourceDigestError(f"{where}: {entry['path']} {name}: value is not JSON") from exc
-        keys.append((entry["path"], name))
+        keys.append((entry["path"], name, _entry_store(entry, where=f"{where}: {entry['path']} {name}") or ""))
     if keys != sorted(set(keys)):
         raise SourceDigestError(f"{where}: attributes must be sorted by path and name, each named once")
+
+
+def _absent_entry(item: Any, *, where: str) -> tuple[str, str | None]:
+    """``(path, store)`` of one ``absent`` entry: a path, or ``{"path", "store"}`` in the annotation store."""
+
+    message = (
+        f"{where}: absent must be a sorted list of distinct store-relative paths "
+        f"(or {{'path', {STORE_KEY!r}}} for a path in the annotation store)"
+    )
+    if isinstance(item, str):
+        path, store = item, None
+    elif isinstance(item, Mapping) and set(item) == {"path", STORE_KEY}:
+        path, store = item["path"], _entry_store(item, where=where)
+    else:
+        raise SourceDigestError(message)
+    if not isinstance(path, str) or not path.strip():
+        raise SourceDigestError(message)
+    return path, store
 
 
 def validate_source_run_digests(payload: Any) -> dict[str, Any]:
@@ -633,7 +769,26 @@ def validate_source_run_digests(payload: Any) -> dict[str, Any]:
         _validate_run_references(source["image_runs"], where=f"{where}.image_runs", allow_empty=True)
         for part in PARTS:
             _validate_part(source[part], where=f"{where}.{part}")
+        if ANNOTATION_STORE_PATH_KEY in source:
+            annotation = source[ANNOTATION_STORE_PATH_KEY]
+            if not isinstance(annotation, str) or not annotation.strip():
+                raise SourceDigestError(f"{where}: {ANNOTATION_STORE_PATH_KEY} is empty")
+        elif source_uses_annotation_store(source):
+            raise SourceDigestError(
+                f"{where} has entries read from the annotation store but no {ANNOTATION_STORE_PATH_KEY}"
+            )
     return dict(payload)
+
+
+def source_uses_annotation_store(source: Mapping[str, Any]) -> bool:
+    """True when a run reference, array, absent path or attribute of a source record names the annotation store."""
+
+    entries: list[Any] = [*source["label_runs"], *source["image_runs"]]
+    for part in PARTS:
+        entries.extend(source[part]["arrays"])
+        entries.extend(source[part]["absent"])
+        entries.extend(source[part]["attributes"])
+    return any(isinstance(entry, Mapping) and entry.get(STORE_KEY) == STORE_ANNOTATION for entry in entries)
 
 
 # ---------------------------------------------------------------------------
@@ -677,6 +832,10 @@ def _attribute_now(store_root: Any, path: str, name: str) -> tuple[bool, Any]:
     node = store_root if not path else store_node(store_root, path)
     if node is None:
         return False, None
+    if name == NODE_MEMBERS:
+        if _is_array(node):
+            return False, None
+        return True, sorted(str(child) for child in node.group_keys())
     if name in _NODE_METADATA_NAMES:
         if not _is_array(node):
             return False, None
@@ -702,6 +861,7 @@ def recompute_source_part(
     part: str,
     selected_rows: Sequence[int] | np.ndarray | None = None,
     mask_store_opener: Callable[[Any, str], Any] | None = None,
+    annotation_store_root: Any | None = None,
 ) -> dict[str, Any]:
     """Re-read a recorded part (``record["labels"]`` or ``record["images"]``) from an open source store.
 
@@ -709,7 +869,9 @@ def recompute_source_part(
     ``selected_rows`` holds the source rows, in export order, for arrays
     recorded with ``rows == "selected"``. ``mask_store_opener(run_group,
     source_path)`` replaces ``open_mask_store(..., prefer="dense")`` for
-    ``mask_store_dense`` arrays.
+    ``mask_store_dense`` arrays. ``annotation_store_root`` is the root group
+    of the source's annotation store, opened read-only; arrays, absent paths
+    and attributes recorded with ``"store": "annotation"`` are looked up there.
 
     The part is ``unchanged`` only when all three hold: every recorded array
     re-reads to the recorded digest; no path recorded ``absent`` exists now;
@@ -722,11 +884,22 @@ def recompute_source_part(
     or whose dtype or shape is no longer the recorded one is a change, not an
     error, and then ``sha256`` is ``None``; otherwise ``sha256`` is the digest
     of the values now in the store. ``notes`` holds remarks that are not
-    changes. Raises :class:`SourceDigestError` only for a malformed record or
-    missing ``selected_rows``.
+    changes. Raises :class:`SourceDigestError` only for a malformed record,
+    missing ``selected_rows`` or a missing ``annotation_store_root``.
     """
 
     _validate_part(part_record, where=str(part))
+
+    def root_of(store: Any, what: str) -> Any:
+        if store != STORE_ANNOTATION:
+            return store_root
+        if annotation_store_root is None:
+            raise SourceDigestError(f"{what} is in the annotation store; pass annotation_store_root")
+        return annotation_store_root
+
+    def named(path: str, store: Any) -> str:
+        return path if store != STORE_ANNOTATION else f"{path} (annotation store)"
+
     selection: np.ndarray | None = None
     if selected_rows is not None:
         selection = np.asarray(selected_rows, dtype=np.int64).reshape(-1)
@@ -739,40 +912,42 @@ def recompute_source_part(
         recorded_dtype, recorded_shape = np.dtype(entry["dtype"]), [int(v) for v in entry["shape"]]
         if rows == ROWS_SELECTED and selection is None:
             raise SourceDigestError(f"{path} was read at selected rows; pass selected_rows")
+        store = entry.get(STORE_KEY)
+        root, label = root_of(store, path), named(path, store)
         mask_store = None
         if read == READ_MASK_STORE_DENSE:
             run_path, _, surface = path.rpartition("/")
-            run_group = store_node(store_root, run_path) if run_path else None
+            run_group = store_node(root, run_path) if run_path else None
             if run_group is None or _is_array(run_group):
-                differences.append(f"{path}: run {run_path!r} is absent")
+                differences.append(f"{label}: run {run_path!r} is absent")
                 continue
             try:
                 mask_store = opener(run_group, run_path)
             except ValueError as exc:  # MaskStoreError is a ValueError
-                differences.append(f"{path}: the run's masks cannot be read ({exc})")
+                differences.append(f"{label}: the run's masks cannot be read ({exc})")
                 continue
             now_dtype, full_shape = _MASK_STORE_DENSE_DTYPE, [int(v) for v in mask_store.shape]
             if str(mask_store.storage_surface) != surface:
-                notes.append(f"{path}: masks are now read from {run_path}/{mask_store.storage_surface}")
+                notes.append(f"{label}: masks are now read from {run_path}/{mask_store.storage_surface}")
         else:
-            array = store_node(store_root, path)
+            array = store_node(root, path)
             if not _is_array(array):
-                differences.append(f"{path}: array is absent")
+                differences.append(f"{label}: array is absent")
                 continue
             now_dtype, full_shape = np.dtype(array.dtype), [int(v) for v in array.shape]
             if read == READ_STRINGS:
                 if now_dtype.kind not in "OTU":
-                    differences.append(f"{path}: was strings, is {now_dtype.str} {full_shape}")
+                    differences.append(f"{label}: was strings, is {now_dtype.str} {full_shape}")
                     continue
                 # Its encoded size is known only from its values: read it whole, once.
                 array = strings_as_bytes(array[...])
                 now_dtype, full_shape = array.dtype, [int(v) for v in array.shape]
         if rows == ROWS_SELECTED:
             if not full_shape:
-                differences.append(f"{path}: has no row axis to select from")
+                differences.append(f"{label}: has no row axis to select from")
                 continue
             if selection.size and (int(selection.min()) < 0 or int(selection.max()) >= full_shape[0]):
-                differences.append(f"{path}: selected rows lie outside its {full_shape[0]} rows")
+                differences.append(f"{label}: selected rows lie outside its {full_shape[0]} rows")
                 continue
             now_shape = [int(selection.size), *full_shape[1:]]
         else:
@@ -780,17 +955,17 @@ def recompute_source_part(
         if now_dtype != recorded_dtype or now_shape != recorded_shape:
             if read == READ_STRINGS:
                 differences.append(
-                    f"{path}: its strings differ (encoded as {recorded_shape[0]} bytes at export, "
+                    f"{label}: its strings differ (encoded as {recorded_shape[0]} bytes at export, "
                     f"{now_shape[0]} now)"
                 )
             else:
                 differences.append(
-                    f"{path}: was {recorded_dtype.str} {recorded_shape}, is {now_dtype.str} {now_shape}"
+                    f"{label}: was {recorded_dtype.str} {recorded_shape}, is {now_dtype.str} {now_shape}"
                 )
             continue
         if differences:
             continue  # no digest can be given any more; keep listing what differs
-        hasher.begin(path, recorded_dtype, recorded_shape, rows=rows, read=read)
+        hasher.begin(path, recorded_dtype, recorded_shape, rows=rows, read=read, store=store)
         if not now_shape:
             hasher.update(np.asarray(array[...]))
         else:
@@ -811,18 +986,18 @@ def recompute_source_part(
         if sha256 != part_record["sha256"]:
             differences.append(f"the {part} values read differ from the digest taken at export")
     now_present = [
-        f"{path} is now present; it was absent at export"
-        for path in part_record["absent"]
-        if store_node(store_root, path) is not None
+        f"{named(path, store)} is now present; it was absent at export"
+        for path, store in (_absent_entry(item, where=str(part)) for item in part_record["absent"])
+        if store_node(root_of(store, path), path) is not None
     ]
     attribute_differences: list[str] = []
     for entry in part_record["attributes"]:
-        path, name = str(entry["path"]), str(entry["name"])
-        present, value = _attribute_now(store_root, path, name)
+        path, name, store = str(entry["path"]), str(entry["name"]), entry.get(STORE_KEY)
+        present, value = _attribute_now(root_of(store, f"{path} {name}"), path, name)
         if present != entry["present"] or _canonical(value) != _canonical(entry["value"]):
             attribute_differences.append(
-                f"{path or '(store root)'} {name} was {_attribute_text(entry['present'], entry['value'])}, "
-                f"is {_attribute_text(present, value)}"
+                f"{named(path or '(store root)', store)} {name} was "
+                f"{_attribute_text(entry['present'], entry['value'])}, is {_attribute_text(present, value)}"
             )
     return {
         "unchanged": not (differences or now_present or attribute_differences),
@@ -837,6 +1012,8 @@ def recompute_source_part(
 
 
 __all__ = [
+    "ANNOTATION_STORE_PATH_KEY",
+    "ARRAYS_REREAD_KEY",
     "COMPONENT_REVIEW_STATES_KEY",
     "PARTS",
     "READ_MASK_STORE_DENSE",
@@ -849,10 +1026,14 @@ __all__ = [
     "SOURCE_ROWS_DIGEST_SCHEMA_ID",
     "SOURCE_RUN_DIGESTS_KEY",
     "SOURCE_RUN_DIGESTS_SCHEMA",
+    "NODE_MEMBERS",
     "NODE_ROW_COUNT",
     "NODE_ROW_SHAPE",
+    "STORE_ANNOTATION",
+    "STORE_KEY",
     "SourceDigestError",
     "SourceReadLog",
+    "SourceReadView",
     "SourceRowsHasher",
     "TAKEN_AT_EXPORT",
     "array_header_bytes",
@@ -863,6 +1044,7 @@ __all__ = [
     "recompute_source_part",
     "run_reference",
     "run_reference_for_arrays",
+    "source_uses_annotation_store",
     "store_node",
     "strings_as_bytes",
     "validate_source_run_digests",
