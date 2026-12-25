@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 import zarr
 
 from fisheye.shared.subject_mask_chunks import whole_array_row_shards
+
+if TYPE_CHECKING:
+    from fisheye.shared.training_export_source_digest import SourceReadLog
 
 REASON_BYTES_ENCODING = "utf8-null-terminated"
 REASON_BYTES_MIN_WIDTH = 64
@@ -160,18 +163,41 @@ def update_reason_rows(
     _stamp_reason_contract(group, width)
 
 
-def read_reason_labels(group: zarr.Group) -> Optional[np.ndarray]:
+def read_reason_labels(
+    group: zarr.Group,
+    *,
+    reads: Optional["SourceReadLog"] = None,
+) -> Optional[np.ndarray]:
+    """Reason labels from ``reason_bytes``, else legacy ``reason``, else ``detection_source``.
+
+    ``reads``, when given, is told the one array the labels came from, as
+    read, and each higher-priority column that was looked for and not there.
+    """
+
+    def _read(name: str, node: Any) -> Any:
+        stored = node[:]
+        if reads is not None:
+            reads.note_array(f"{group.path}/{name}", stored)
+        return stored
+
+    def _absent(name: str) -> None:
+        if reads is not None:
+            reads.note_absent(f"{group.path}/{name}")
+
     reason_bytes = group.get("reason_bytes")
     if reason_bytes is not None:
-        return decode_reason_bytes(reason_bytes[:])
+        return decode_reason_bytes(_read("reason_bytes", reason_bytes))
+    _absent("reason_bytes")
 
     reason = group.get("reason")
     if reason is not None:
-        return np.asarray(reason[:], dtype=object)
+        return np.asarray(_read("reason", reason), dtype=object)
+    _absent("reason")
 
     detection_source = group.get("detection_source")
     if detection_source is not None:
-        return _labels_from_detection_source(detection_source[:])
+        return _labels_from_detection_source(_read("detection_source", detection_source))
+    _absent("detection_source")
 
     return None
 

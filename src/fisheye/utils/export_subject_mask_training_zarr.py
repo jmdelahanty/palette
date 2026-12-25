@@ -19,19 +19,26 @@ from fisheye.shared.frame_flags import resolve_row_identity_arrays
 from fisheye.shared.mask_store import DENSE_MASK_ENCODING_V1, MaskStore, open_mask_store
 from fisheye.shared.subject_mask_chunks import refined_subject_mask_storage_chunks
 from fisheye.shared.subject_mask_seed_validity import (
-    EXPORT_RULE as SEED_VALIDITY_EXPORT_RULE,
     SeedValidityError,
+    refuse_marked_nonempty_masks,
     training_row_validity,
+    validity_export_rule,
 )
 
 # A source that is itself a merged training export supervises only where its
 # own target_valid_channels is true.
 SOURCE_TARGET_VALID_RULE = "supervised_only_where_source_target_valid_channels"
 from fisheye.shared.training_zarr_helpers import (
+    RECORDING_RULE,
+    SPLIT_STRATEGY_BY_RECORDING,
+    SPLIT_STRATEGY_CHOICES,
+    SPLIT_STRATEGY_GLOBAL_RANDOM,
     json_dict as _json_dict,
     json_list as _json_list,
     make_split_indices as _make_split_indices,
+    recording_of_store,
     resolve_source_dataset_id as _resolve_source_dataset_id,
+    split_by_recording,
     write_string_array as _write_string_array,
 )
 from fisheye.shared.type_conversions import normalize_attr as _as_text
@@ -66,31 +73,11 @@ TRAINING_MASK_STORAGE_FORMAT = "dense_uint8"
 TRAINING_MASK_STORAGE_SURFACE = "masks_roi"
 EXPORT_TOOL = "fisheye.utils.export_subject_mask_training_zarr"
 
-# Split strategies. ``global_random`` (the default, unchanged) splits rows at
-# random across every source; ``by_recording`` puts every row of a recording in
-# the one split the operator named for it, so a held-out recording never
-# contributes a row to train (design 2026-12-23-sam3-retrain-export).
-SPLIT_STRATEGY_GLOBAL_RANDOM = "global_random"
-SPLIT_STRATEGY_BY_RECORDING = "by_recording"
-SPLIT_STRATEGY_CHOICES = (SPLIT_STRATEGY_GLOBAL_RANDOM, SPLIT_STRATEGY_BY_RECORDING)
-# A source's recording is the folder that holds its ``zarr`` folder:
-# ``<recording>/zarr/<store>.zarr``, the same rule promptable-model
-# registration uses for held-out recordings. Any other layout is refused.
-RECORDING_RULE = "recording_dir_of_zarr_folder_v1"
+# The split strategies, the recording rule and ``recording_of_store`` live in
+# ``fisheye.shared.training_zarr_helpers`` (one rule for every merged training
+# exporter) and stay importable from here.
 
 _utc_now = utc_now
-
-
-def recording_of_store(path: Path) -> str:
-    """The recording a per-recording store belongs to, by ``RECORDING_RULE``."""
-
-    resolved = Path(path)
-    if resolved.parent.name != "zarr" or not resolved.parent.parent.name:
-        raise ValueError(
-            f"{resolved}: a split by recording needs the store at <recording>/zarr/<store>.zarr "
-            f"({RECORDING_RULE}); this path does not name its recording."
-        )
-    return resolved.parent.parent.name
 
 
 def _clean_slug(value: Optional[str], fallback: str) -> str:
@@ -345,6 +332,8 @@ class SubjectResolvedSource:
     # What ``row_valid`` comes from (seed validity, the source's own
     # target_valid_channels, or both); None when row_valid is None.
     row_valid_rule: Optional[str] = None
+    # Rows and source channels a person marked absent (checked empty); None without any mark.
+    marked_absent: Optional[np.ndarray] = None
 
 
 def _resolve_source_spec(
@@ -402,9 +391,16 @@ def _resolve_source_spec(
             rows=int(mask_store.n_rows),
             label=f"{source_path.name}: {stage_group}/{subject_run}",
         )
+        # A marked cell with pixels is neither a part nor an absent: refused, seeded or not.
+        marked_absent = refuse_marked_nonempty_masks(
+            subject_group, stage_group=stage_group, mask_labels=source_labels, rows=int(mask_store.n_rows),
+            label=f"{source_path.name}: {stage_group}/{subject_run}",
+            read_masks=lambda rows, channel: mask_store.read_dense(rows=rows, channels=[channel]),
+        )
     except SeedValidityError as exc:
         raise ValueError(str(exc)) from exc
-    row_valid_rule = SEED_VALIDITY_EXPORT_RULE if row_valid is not None else None
+    seed_rule = validity_export_rule(marked_absent)
+    row_valid_rule = seed_rule if row_valid is not None else None
     if "target_valid_channels" in subject_group:
         # A merged training export used as a source (review finding N2): its rows
         # are supervised only where it said so; its empty unsupervised rows must
@@ -419,7 +415,7 @@ def _resolve_source_spec(
             row_valid, row_valid_rule = source_target_valid, SOURCE_TARGET_VALID_RULE
         else:
             row_valid = np.asarray(row_valid, dtype=np.bool_) & source_target_valid
-            row_valid_rule = f"{SEED_VALIDITY_EXPORT_RULE}+{SOURCE_TARGET_VALID_RULE}"
+            row_valid_rule = f"{seed_rule}+{SOURCE_TARGET_VALID_RULE}"
     roi_images = crop_group["roi_images"]
     if int(roi_images.shape[0]) != int(mask_store.n_rows):
         raise ValueError(
@@ -475,6 +471,7 @@ def _resolve_source_spec(
         input_format=input_format,
         row_valid=row_valid,
         row_valid_rule=row_valid_rule,
+        marked_absent=marked_absent,
     )
 
 
@@ -524,8 +521,8 @@ def _project_masks_and_validity(
     """Project masks to the target schema; validity is channel availability per row.
 
     ``source_row_valid`` ``(rows, source channels)`` further restricts validity
-    row by row (a mask seed's ``seed_valid``, or ``seed_valid | edit_applied``
-    for an editable run made from one). Without it every row of an available
+    row by row (a mask seed's ``seed_valid``, or ``seed_valid | edit_applied |
+    marked_absent`` for an editable run made from one). Without it every row of an available
     channel is valid, as before.
     """
 
@@ -799,46 +796,10 @@ def _split_by_recording(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, Any], List[str]]:
     """Rows of every source go to the split its recording was named for; train otherwise."""
 
-    test = [str(item) for item in test_recordings]
-    val = [str(item) for item in val_recordings]
-    for label, names in (("test", test), ("val", val)):
-        if len(set(names)) != len(names) or not all(name.strip() for name in names):
-            raise ValueError(f"{label} recordings must be distinct non-empty names: {names!r}.")
-    both = sorted(set(test) & set(val))
-    if both:
-        raise ValueError(f"recordings named for both test and val: {both}.")
-    recordings = [recording_of_store(source.source_zarr) for source in sources]
-    unknown = sorted((set(test) | set(val)) - set(recordings))
-    if unknown:
-        raise ValueError(
-            f"split by recording names recordings that no source belongs to: {unknown}; "
-            f"the sources' recordings are {sorted(set(recordings))}."
-        )
-    names = ["test" if rec in test else "val" if rec in val else "train" for rec in recordings]
-    if "train" not in names:
-        raise ValueError("split by recording leaves no recording in train.")
-    if not test:
-        raise ValueError("split by recording needs at least one test recording (--test-recording).")
-    split_rows: Dict[str, List[int]] = {"train": [], "val": [], "test": []}
-    offset = 0
-    for source, name in zip(sources, names):
-        split_rows[name].extend(range(offset, offset + int(source.row_count)))
-        offset += int(source.row_count)
-    record = {
-        "strategy": SPLIT_STRATEGY_BY_RECORDING,
-        "recording_rule": RECORDING_RULE,
-        "train_recordings": sorted({rec for rec, name in zip(recordings, names) if name == "train"}),
-        "val_recordings": sorted(set(val)),
-        "test_recordings": sorted(set(test)),
-        "source_recordings": recordings,
-        "source_splits": names,
-    }
-    return (
-        np.asarray(split_rows["train"], dtype=np.int64),
-        np.asarray(split_rows["val"], dtype=np.int64),
-        np.asarray(split_rows["test"], dtype=np.int64),
-        record,
-        names,
+    return split_by_recording(
+        [(source.source_zarr, int(source.row_count)) for source in sources],
+        test_recordings=test_recordings,
+        val_recordings=val_recordings,
     )
 
 
@@ -1524,6 +1485,12 @@ def export_merged_subject_mask_training_zarr_from_sources(
                 for channel, label in enumerate(source.source_mask_labels)
                 if bool(source.available_channels[channel])
             },
+            # Only for a source that holds a mark, so other exports are unchanged.
+            **({"marked_absent_rows_by_channel": {
+                str(label): int(np.sum(source.marked_absent[:, channel]))
+                for channel, label in enumerate(source.source_mask_labels)
+                if bool(source.available_channels[channel])
+            }} if source.marked_absent is not None else {}),
         }
         for index, source in enumerate(resolved_sources)
         if source.row_valid is not None

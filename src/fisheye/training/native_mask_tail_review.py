@@ -38,7 +38,9 @@ from fisheye.shared.zarr_helpers import (
     consolidate_metadata_capture_expected_warnings,
 )
 from fisheye.shared.subject_mask_seed_validity import (
+    MARKED_ABSENT_RULE,
     SeedValidityError,
+    marked_absent_matrix,
     refined_run_row_validity,
 )
 from fisheye.shared.zarr_run_completion import is_run_complete
@@ -228,12 +230,23 @@ def _mask_supervision(mask, labels, n, *, keep_partial=False):
     record = mask.attrs.get(SEED_VALIDITY_ATTR)
     seed_valid = np.asarray(mask["seed_valid"][:], dtype=bool)
     edited = np.asarray(mask["edit_applied"][:], dtype=bool)
-    return supervised, {
+    supervision = {
         "rule": SEED_SUPERVISION_RULE,
         "seed_validity": dict(record),
         "seed_valid_sha256": _bool_matrix_sha256(seed_valid),
         "edit_applied_sha256": _bool_matrix_sha256(edited),
     }
+    # A run that holds an absent mark is supervised by the rule with marks
+    # (refined_run_row_validity above already applied it); its record says so.
+    # A run without a mark keeps the record it always had.
+    marked = marked_absent_matrix(
+        mask, stage_group="refined_subject_masks_runs", mask_labels=list(labels), rows=n,
+        label=str(getattr(mask, "path", "") or "mask run"),
+    )
+    if marked is not None:
+        supervision["rule"] = MARKED_ABSENT_RULE
+        supervision["marked_absent_sha256"] = _bool_matrix_sha256(marked)
+    return supervised, supervision
 
 
 def _partial_supervision(supervised, labels, row_crop_ids, row_frames, *, head_source):

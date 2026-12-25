@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 import json
-from typing import Any, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Mapping, Optional
 
 import numpy as np
 import zarr
@@ -31,6 +31,9 @@ from fisheye.shared.zarr.storage_intent import AccessPattern, WriteMode
 from fisheye.shared.zarr.storage_planner import plan_storage
 from fisheye.shared.zarr.storage_profiles import TRAINING_IMMUTABLE_V1
 
+if TYPE_CHECKING:
+    from fisheye.shared.training_export_source_digest import SourceReadLog
+
 
 DETECTION_TRAINING_SUPERVISION_GROUP = "detection_training_supervision"
 DETECTION_TRAINING_SUPERVISION_SCHEMA_ID = (
@@ -41,6 +44,15 @@ DETECTION_TRAINING_SUPERVISION_SCHEMA_VERSION = 1
 LABEL_STATE_POSITIVE = np.uint8(1)
 LABEL_STATE_NEGATIVE = np.uint8(2)
 LABEL_STATE_CODE_MAP = {1: "positive", 2: "negative"}
+
+# Which rule chose a plan's frame axis (``DetectionFrameSupervisionPlan.variant``).
+# A bound frame-decision run: every source frame, positive or explicitly negative.
+FRAME_SUPERVISION_DECISION_RUN = "frame_decision_run"
+# No decision run, but the refined run declares the frame-review contract:
+# every source frame, and each must hold an instance.
+FRAME_SUPERVISION_REVIEW_CONTRACT_ALL_POSITIVE = "frame_review_contract_all_positive"
+# Neither: only the frames that hold an instance.
+FRAME_SUPERVISION_POSITIVE_ONLY = "positive_only"
 
 _SUPERVISION_ARRAY_CONTRACTS = {
     "label_state_codes": ArrayContract(
@@ -79,6 +91,7 @@ class DetectionFrameSupervisionPlan:
     frame_row_offsets: np.ndarray
     source_decision_run_path: Optional[str]
     source_decision_digest: Optional[str]
+    variant: str = FRAME_SUPERVISION_POSITIVE_ONLY
 
     @property
     def frame_count(self) -> int:
@@ -148,12 +161,18 @@ def build_detection_frame_supervision_plan(
     bbox_path: str,
     frame_indices_path: Optional[str],
     n_frames: int,
+    reads: Optional["SourceReadLog"] = None,
 ) -> DetectionFrameSupervisionPlan:
     """Build a fail-closed frame-axis plan for one detection-training source.
 
     Sources with a bound frame-decision run are review-complete only when every
     source frame is either positive or explicitly negative.  Historical sources
     without that surface preserve their positive-only behavior.
+
+    ``reads``, when given, is told what this call read to choose the frame
+    axis: the instance frame-index array, the refined run's frame-review
+    contract attribute, and either the bound decision run's arrays and
+    attributes or that no decision run is bound.
     """
 
     if int(n_frames) <= 0:
@@ -171,8 +190,11 @@ def build_detection_frame_supervision_plan(
     if frame_indices_path is None:
         instance_frames = np.arange(instance_count, dtype=np.int64)
     else:
+        stored_instance_frames = np.asarray(root[frame_indices_path][:])
+        if reads is not None:
+            reads.note_array(frame_indices_path, stored_instance_frames)
         instance_frames = np.asarray(
-            root[frame_indices_path][:], dtype=np.int64
+            stored_instance_frames, dtype=np.int64
         ).reshape(-1)
     if instance_frames.shape != (instance_count,):
         raise DetectionFrameSupervisionError(
@@ -199,6 +221,7 @@ def build_detection_frame_supervision_plan(
     selected_reasons = np.full(
         positive_frames.shape, FRAME_REASON_NONE, dtype=np.uint16
     )
+    variant = FRAME_SUPERVISION_POSITIVE_ONLY
 
     family = root.get(DETECT_FRAME_DECISION_FAMILY)
     has_bound_decisions = bool(
@@ -207,18 +230,33 @@ def build_detection_frame_supervision_plan(
     refined_run = (
         root.get(f"refined_detect_runs/{run_name}") if run_name is not None else None
     )
-    strict_review_declared = bool(
-        refined_run is not None
-        and refined_run.attrs.get(FRAME_REVIEW_CONTRACT_ATTR)
-        == FRAME_REVIEW_CONTRACT_ID
+    review_contract = (
+        refined_run.attrs.get(FRAME_REVIEW_CONTRACT_ATTR)
+        if refined_run is not None
+        else None
     )
+    strict_review_declared = bool(
+        refined_run is not None and review_contract == FRAME_REVIEW_CONTRACT_ID
+    )
+    if reads is not None and run_name is not None and not has_bound_decisions:
+        # No decision run is bound, so the frame axis rests on these two facts.
+        reads.note_absent(f"{DETECT_FRAME_DECISION_FAMILY}/{run_name}")
+        if refined_run is not None:
+            reads.note_attribute(
+                f"refined_detect_runs/{run_name}",
+                FRAME_REVIEW_CONTRACT_ATTR,
+                FRAME_REVIEW_CONTRACT_ATTR in refined_run.attrs,
+                review_contract,
+            )
     if has_bound_decisions:
         assert run_name is not None
         decisions = load_detect_frame_decisions(
             root,
             source_refined_detect_run=run_name,
             n_frames=int(n_frames),
+            reads=reads,
         )
+        variant = FRAME_SUPERVISION_DECISION_RUN
         positive_mask = np.zeros(int(n_frames), dtype=bool)
         positive_mask[positive_frames] = True
         negative_mask = decisions.decision_codes == FRAME_DECISION_NEGATIVE
@@ -266,6 +304,7 @@ def build_detection_frame_supervision_plan(
                 "Frame-decision export is incomplete; unresolved frames include "
                 f"{unresolved[:10].tolist()} ({unresolved.size} total)."
             )
+        variant = FRAME_SUPERVISION_REVIEW_CONTRACT_ALL_POSITIVE
         selected_frames = np.arange(int(n_frames), dtype=np.int64)
         selected_states = np.full(
             int(n_frames), LABEL_STATE_POSITIVE, dtype=np.uint8
@@ -315,6 +354,7 @@ def build_detection_frame_supervision_plan(
         frame_row_offsets=frame_offsets,
         source_decision_run_path=decision_path,
         source_decision_digest=decision_digest,
+        variant=variant,
     )
 
 

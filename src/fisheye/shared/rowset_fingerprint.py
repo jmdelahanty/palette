@@ -73,16 +73,22 @@ def _normalize_edit_revision(value: object | None) -> int | None:
         raise RowsetFingerprintError(f"Invalid source edit revision: {value!r}") from exc
 
 
-def resolve_rowset_edit_revision(*attr_sources: Mapping[str, Any] | None) -> int | None:
-    """Resolve the first declared authoring/edit revision from source attrs."""
+def declared_rowset_edit_revision(*attr_sources: Mapping[str, Any] | None) -> object | None:
+    """The first declared authoring/edit revision in source attrs, as stored (not parsed)."""
 
     for attrs in attr_sources:
         if attrs is None:
             continue
         for name in ("edit_revision", "authoring_revision", "rowset_revision"):
             if name in attrs and attrs.get(name) is not None:
-                return _normalize_edit_revision(attrs.get(name))
+                return attrs.get(name)
     return None
+
+
+def resolve_rowset_edit_revision(*attr_sources: Mapping[str, Any] | None) -> int | None:
+    """Resolve the first declared authoring/edit revision from source attrs."""
+
+    return _normalize_edit_revision(declared_rowset_edit_revision(*attr_sources))
 
 
 def instance_key_digest(instance_keys: np.ndarray, *, expected_row_count: int | None = None) -> str:
@@ -224,6 +230,7 @@ __all__ = [
     "ROWSET_FINGERPRINT_STATUS_MISSING_INSTANCE_KEY",
     "RowsetFingerprint",
     "RowsetFingerprintError",
+    "declared_rowset_edit_revision",
     "resolve_rowset_edit_revision",
     "instance_key_digest",
     "build_rowset_fingerprint",
