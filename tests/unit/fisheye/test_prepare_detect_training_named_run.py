@@ -884,6 +884,50 @@ def test_a_manifest_whose_record_was_edited_by_hand_is_refused_at_export(
     _refused_at_export(tmp_path, _rewrite(_drop_record), "records none for this one")
 
 
+def test_a_named_run_set_split_by_recording_records_the_split_and_the_box_sources(
+    tmp_path: Path, capsys
+) -> None:
+    # Each store in its recording's folder, which is what names the recording.
+    stores = []
+    for name in ("rec_a", "rec_b"):
+        folder = tmp_path / "recordings" / name / "zarr"
+        folder.mkdir(parents=True)
+        stores.append(_recovered_store(folder, capsys, name))
+    manifest_path = _prepare(tmp_path, stores, "--refined-run", ANCHOR_RUN)
+    by_recording = ["--split-strategy", "by_recording", "--val-recording", "rec_b"]
+
+    out_dir = tmp_path / "export"
+    assert export.main(
+        ["--manifest", str(manifest_path), "--merge", "--out-dir", str(out_dir), *by_recording]
+    ) == 0
+
+    merged = _open(next((out_dir / "zarr").glob("*_merged.zarr")))
+    training_export = merged.attrs["training_export"]
+    # Both records, each as its own route writes it.
+    split = training_export["split"]
+    assert split["strategy"] == "by_recording"
+    assert (split["train_recordings"], split["val_recordings"]) == (["rec_a"], ["rec_b"])
+    assert np.asarray(merged["splits/train_indices"][:]).tolist() == [0, 1, 2, 3]
+    assert np.asarray(merged["splits/val_indices"][:]).tolist() == [4, 5, 6, 7]
+    sources = training_export[BOX_SOURCES_KEY]["sources"]
+    assert [source["refined_run"] for source in sources] == [ANCHOR_RUN, ANCHOR_RUN]
+    assert [source["dataset_id"] for source in sources] == training_export["source_dataset_ids"]
+    expected = np.concatenate([_run_boxes(store, ANCHOR_RUN) for store in stores])
+    exported = _exported_boxes(merged)
+    assert exported.tobytes() == expected.astype(exported.dtype).tobytes()
+
+    # The named run is admitted again whichever way the set is split.
+    _move_a_box(_open(stores[1], "r+"))
+    for extra in ((), ("--dry-run",)):
+        with pytest.raises(NamedRefinedRunError, match="1 of 4 rows differ"):
+            export.main([
+                "--manifest", str(manifest_path), "--merge", "--out-dir", str(tmp_path / "again"),
+                *by_recording, *extra,
+            ])
+    assert not (tmp_path / "again").exists()
+    capsys.readouterr()
+
+
 def test_the_copy_export_refuses_a_manifest_that_names_its_run(tmp_path: Path, capsys) -> None:
     store = _recovered_store(tmp_path, capsys)
     manifest_path = _prepare(tmp_path, [store], "--refined-run", ANCHOR_RUN)
