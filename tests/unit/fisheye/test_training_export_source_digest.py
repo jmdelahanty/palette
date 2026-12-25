@@ -1425,15 +1425,12 @@ def test_a_one_axis_array_is_read_once_and_noted_even_when_only_its_dtype_is_loo
     assert log.attributes("labels") == []
 
 
-def test_an_array_with_more_axes_is_noted_by_its_shape_and_only_read_when_read_whole(tmp_path: Path) -> None:
+def test_an_array_with_more_axes_is_noted_only_when_it_is_read_whole(tmp_path: Path) -> None:
     group, log = _noting(tmp_path)
     images = group["images"]
-    assert images.shape == (3, 2, 4)
-    assert log.arrays() == {}
-    assert _noted_attributes(log) == [
-        ("crop_runs/crop_a/images", "@row_count", True, 3),
-        ("crop_runs/crop_a/images", "@row_shape", True, [2, 4]),
-    ]
+    assert images.shape == (3, 2, 4) and images.dtype == np.uint8
+    # Looking at its shape notes nothing: the consumer records the pixel arrays it copies.
+    assert log.arrays() == {} and log.attributes("labels") == [] and log.absent("labels") == []
     with pytest.raises(sd.SourceDigestError, match="part of an array"):
         images[0]
     np.testing.assert_array_equal(images[...], np.arange(24, dtype=np.uint8).reshape(3, 2, 4))
@@ -1468,7 +1465,7 @@ def test_what_a_read_noting_group_noted_is_what_the_check_compares(tmp_path: Pat
 
     group, log = _noting(tmp_path)
     group.attrs.get("provider"), group.attrs.get("stamped_later")
-    _ = "evidence" in group, group["codes"][:], group["images"].shape
+    _ = "evidence" in group, group["codes"][:], group["parts"]
     labels = sd.SourceRowsHasher("labels")
     for path, values in sorted(log.arrays().items()):
         labels.add(path, values, rows="all")
@@ -1487,5 +1484,5 @@ def test_what_a_read_noting_group_noted_is_what_the_check_compares(tmp_path: Pat
         lambda run: run.attrs.__setitem__("stamped_later", True)))
     assert any("evidence is now present" in line for line in differences(
         lambda run: run.create_array("evidence", data=np.zeros(3, dtype=np.uint8))))
-    assert any("@row_count" in line for line in differences(
-        lambda run: run["images"].resize((2, 2, 4))))
+    assert any("@members" in line for line in differences(
+        lambda run: run["parts"].create_group("right")))

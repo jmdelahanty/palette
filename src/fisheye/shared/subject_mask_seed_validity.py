@@ -673,123 +673,6 @@ def _crop_run_group_of(
     return crop_group, name, None
 
 
-class _NotedAttrs:
-    """A node's attributes, telling ``reads`` each one asked for by name (see ``_noted_crop_group``)."""
-
-    def __init__(self, attrs: Any, path: str, reads: Any) -> None:
-        self._attrs, self._path, self._reads = attrs, path, reads
-
-    def _note(self, name: Any) -> bool:
-        present = name in self._attrs
-        self._reads.note_attribute(self._path, str(name), present, self._attrs.get(name) if present else None)
-        return present
-
-    def __contains__(self, name: Any) -> bool:
-        return self._note(name)
-
-    def __getitem__(self, name: Any) -> Any:
-        self._note(name)
-        return self._attrs[name]
-
-    def get(self, name: Any, default: Any = None) -> Any:
-        return self._attrs.get(name, default) if self._note(name) else default
-
-    def __getattr__(self, name: str) -> Any:  # anything else is the attributes' own
-        return getattr(self._attrs, name)
-
-    def __iter__(self) -> Any:
-        return iter(self._attrs)
-
-    def __len__(self) -> int:
-        return len(self._attrs)
-
-
-class _NotedArray:
-    """An array, telling ``reads`` its values when they are read whole (see ``_noted_crop_group``)."""
-
-    def __init__(self, array: Any, path: str, reads: Any) -> None:
-        self._array, self._path, self._reads = array, path, reads
-
-    @property
-    def attrs(self) -> Any:
-        return _NotedAttrs(self._array.attrs, self._path, self._reads)
-
-    def __getitem__(self, selection: Any) -> Any:
-        values = self._array[selection]
-        if (
-            selection is Ellipsis or selection == slice(None) or selection == ()
-            if not isinstance(selection, (np.ndarray, list)) else False
-        ):
-            self._reads.note_array(self._path, values)
-        return values
-
-    def __array__(self, dtype: Any = None, copy: Any = None) -> np.ndarray:
-        values = np.asarray(self._array[:])
-        self._reads.note_array(self._path, values)
-        return values if dtype is None else values.astype(dtype)
-
-    def __len__(self) -> int:
-        return len(self._array)
-
-    def __getattr__(self, name: str) -> Any:  # shape, dtype, ndim, ...
-        return getattr(self._array, name)
-
-
-class _NotedGroup:
-    """A group, telling ``reads`` what a reader given it asks of it (see ``_noted_crop_group``)."""
-
-    def __init__(self, group: Any, path: str, reads: Any) -> None:
-        self._group, self._path, self._reads = group, path, reads
-
-    def _child(self, name: Any, node: Any) -> Any:
-        path = f"{self._path}/{str(name).strip('/')}"
-        if hasattr(node, "shape") and hasattr(node, "dtype"):
-            return _NotedArray(node, path, self._reads)
-        return _NotedGroup(node, path, self._reads) if hasattr(node, "attrs") else node
-
-    @property
-    def attrs(self) -> Any:
-        return _NotedAttrs(self._group.attrs, self._path, self._reads)
-
-    def __contains__(self, name: Any) -> bool:
-        found = name in self._group
-        if not found:
-            self._reads.note_absent(f"{self._path}/{str(name).strip('/')}")
-        return found
-
-    def __getitem__(self, name: Any) -> Any:
-        try:
-            node = self._group[name]
-        except KeyError:
-            self._reads.note_absent(f"{self._path}/{str(name).strip('/')}")
-            raise
-        return self._child(name, node)
-
-    def get(self, name: Any, default: Any = None) -> Any:
-        node = self._group.get(name)
-        if node is None:
-            self._reads.note_absent(f"{self._path}/{str(name).strip('/')}")
-            return default
-        return self._child(name, node)
-
-    def __getattr__(self, name: str) -> Any:  # path, name, store_path, ...
-        return getattr(self._group, name)
-
-
-def _noted_crop_group(crop_group: Any, path: str, store_reads: Optional["SourceReadView"]) -> Any:
-    """``crop_group`` itself, or with ``store_reads`` a stand-in that notes what is asked of it.
-
-    For the crop helper, which takes no read log yet: an attribute asked for
-    by name is noted with its value, a member looked for and not there is
-    noted absent, and an array read whole is noted as read, each under
-    ``path`` at the moment the helper asks. Nothing is read twice and the
-    helper gets the same values. Shapes and dtypes are not noted. Without
-    ``store_reads`` the helper is handed the group itself.
-    """
-
-    return crop_group if store_reads is None else _NotedGroup(crop_group, path, store_reads)
-
-
 def _mask_rows_excluded(
     group: Any, crop_excluded: np.ndarray, *, rows: int, reads: Optional["SourceReadView"] = None
 ) -> Optional[np.ndarray]:
@@ -865,11 +748,12 @@ def rows_excluded_for_unnamed_crop_pixels(
     if crop_group is not None:
         from fisheye.shared.zarr.crop_consumer import crop_run_rows_excluded_for_unnamed_pixels
 
-        # The one read of the crop run. The helper takes no ``reads`` yet, so what it
-        # reads is noted here for it, as it reads it (``_noted_crop_group``). When the
-        # helper takes ``reads`` itself, pass ``store_reads`` on and the plain group.
+        # The one read of the crop run. The helper notes what it reads itself, as it
+        # reads it, in ``store_reads`` seen from the crop run.
         found = crop_run_rows_excluded_for_unnamed_pixels(
-            _noted_crop_group(crop_group, f"crop_runs/{crop_run}", store_reads), run_id=str(crop_run))
+            crop_group, run_id=str(crop_run),
+            reads=store_reads.view(prefix=f"crop_runs/{crop_run}") if store_reads is not None else None,
+        )
         if not int(found["excluded_row_count"]):
             return _nothing_excluded(rows, crop_run=crop_run, crop_rule=str(found["rule"]))
         excluded = _mask_rows_excluded(

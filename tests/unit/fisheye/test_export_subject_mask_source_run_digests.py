@@ -176,7 +176,11 @@ def test_a_refined_dense_source_records_one_valid_entry(tmp_path: Path, refined:
     assert source["labels"]["selected_rows"] is None and source["images"]["selected_rows"] is None
     # What was looked for and not there: absent marks, seed validity, a seed in the provenance, the
     # source's own target validity, and the run's own row-identity arrays (the crop run's were used).
+    # Of the crop run: the per-row pixel source codes and the crop windows, which the rule for rows
+    # without named crop pixels looks for (this crop run names no row, so no row is excluded).
     assert source["labels"]["absent"] == [
+        f"{CROP}/pixel_source_codes",
+        f"{CROP}/roi_coordinates_full",
         *(f"{REFINED}/components/{label}/provenance" for label in sorted(LABELS)),
         f"{REFINED}/marked_absent",
         f"{REFINED}/seed_valid",
@@ -187,6 +191,14 @@ def test_a_refined_dense_source_records_one_valid_entry(tmp_path: Path, refined:
     assert source["images"]["absent"] == []
     assert [(entry["path"], entry["name"], entry["present"]) for entry in source["labels"]["attributes"]] == [
         ("", "dataset_id", True),
+        # What the rule for rows without named crop pixels asks of the crop run: its compression
+        # record, its strict manifest, who wrote its pixels.
+        (CROP, "acquisition_encoder_contract", False),
+        (CROP, "roi_pixel_provider", False),
+        (CROP, "run_manifest", False),
+        (CROP, "source_crop_compression", False),
+        (CROP, "source_pixels", False),
+        (CROP, "training_materialization_provider", False),
         (REFINED, "component_review_statuses", True),
         (REFINED, "label_schema_id", True),
         (REFINED, "marked_absent_contract", False),

@@ -564,9 +564,10 @@ def crop_run_row_pixel_sources(
     ``reads``, when given, is told everything this reader and the readers it
     calls ask of the run, as they ask it (paths relative to the run): every
     attribute asked for by name, present or not; every array looked for and
-    not there; the per-row arrays (``pixel_source_codes`` and the four
-    row-evidence arrays) as stored; and the shape of the arrays of which only
-    the shape is used (``fisheye.shared.training_export_source_digest.ReadNotingGroup``).
+    not there; and the per-row arrays (``pixel_source_codes`` and the four
+    row-evidence arrays) as stored
+    (``fisheye.shared.training_export_source_digest.ReadNotingGroup``).  The
+    row count of ``roi_images`` / ``roi_coordinates_full`` is not noted.
     Nothing is read twice, and the result is the same with or without it.
     """
 

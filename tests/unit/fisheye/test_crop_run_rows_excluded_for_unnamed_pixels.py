@@ -212,8 +212,8 @@ def test_reads_is_told_the_row_arrays_and_every_attribute_the_decision_asked_for
     assert log.absent("labels") == log.absent("images") == ["crop_runs/run/roi_coordinates_full"]
     names = {(entry["path"], entry["name"]): entry for entry in log.attributes("labels")}
     assert log.attributes("images") == log.attributes("labels")
-    # The run's pixels are counted, not read.
-    assert names[("crop_runs/run/roi_images", "@row_count")]["value"] == 4
+    # The run's pixels are counted, not read, and nothing is noted of them.
+    assert {path for path, _name in names} == {"crop_runs/run"}
     asked = {name for path, name in names if path == "crop_runs/run"}
     assert {
         "training_materialization_provider", "source_pixels", "run_manifest", "source_crop_compression",

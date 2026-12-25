@@ -377,6 +377,11 @@ class SourceReadView:
     def _path(self, path: Any) -> str:
         return "/".join(item for item in (self._prefix, _store_path(path)) if item)
 
+    def view(self, *, prefix: Any = "") -> "SourceReadView":
+        """This view seen from a group below it: ``prefix`` is taken relative to this view's own."""
+
+        return SourceReadView(self._log, prefix=self._path(prefix), store=self._store, parts=self._parts)
+
     def note_array(self, path: Any, stored: Any) -> None:
         self._log.note_array(self._path(path), stored, store=self._store)
 
@@ -442,9 +447,6 @@ class _NotedArray:
         )
         if self.ndim == 1:
             self._read_whole()
-        else:
-            reads.note_attribute(path, NODE_ROW_COUNT, bool(self.shape), self.shape[0] if self.shape else None)
-            reads.note_attribute(path, NODE_ROW_SHAPE, True, list(self.shape[1:]))
 
     def _read_whole(self) -> np.ndarray:
         if self._values is None:
@@ -498,9 +500,11 @@ class ReadNotingGroup:
       it are served from that read. Its dtype, length and values are then in
       the digest even when the reader only looks at its dtype or shape (a
       reader that finds either wrong does not read the values);
-    - a child array with more axes that is there: its shape (``@row_count``,
-      ``@row_shape``), and the array itself when the reader reads it whole.
-      A read of part of one is refused: it could not be recorded;
+    - a child array with more axes that is there: the array itself when the
+      reader reads it whole. A read of part of one is refused: it could not be
+      recorded. Its presence and shape are not noted (the readers this is for
+      count the rows of a run's pixel array, which the consumer copies and
+      records itself);
     - a child group that is there: its ``@members``; it is handed out wrapped
       in the same way.
 
