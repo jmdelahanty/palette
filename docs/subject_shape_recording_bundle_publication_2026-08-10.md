@@ -20,6 +20,13 @@ The new logical identity is:
 - method `subject_shape_from_recording_mask_bundle_v12`, version 12;
 - row axis `recording_subject_mask_bundle_rows`.
 
+*Update 2026-12-24:* new bundle-sourced runs are profile
+`analysis.subject_shape.full_anatomy_v6`, schema version 6, method
+`subject_shape_from_recording_mask_bundle_v13` (version 13). They store points
+on the edge ruler and record `stored_point_convention`; v5/v12 runs stay
+readable and unchanged. See "Canonical Coordinate Publication" in
+`docs/subject_shape_runs_contract.md`.
+
 Historical profile v4/method v11 remains unchanged for explicit historical
 inputs. A v5 run is not represented as v4 and the sealed recording-bundle
 source is not represented as `BoundRefinedSubjectMaskCoordinateSurfaces`.

@@ -150,6 +150,36 @@ bundle are schema v5: profile `analysis.subject_shape.full_anatomy_v5`, method
 method v11 below remains the contract for explicit single-refined-run inputs,
 and a v5 run is never represented as v4.
 
+Since 2026-12-24, new bundle-sourced publications are schema v6: profile
+`analysis.subject_shape.full_anatomy_v6`, method
+`subject_shape_from_recording_mask_bundle_v13` (version 13). The derivation is
+the v12 derivation; the one difference is the ruler of the stored points.
+
+- Every stored point (centroids, ellipse centres, body-frame origin, snout
+  tip, caudal contour point, centerline, spline control points and samples,
+  tail samples, head endpoint, tail base and tip, eye-pair midpoint) is on the
+  edge ruler that `pixel_convention: continuous` names: pixel `i` spans
+  `[i, i + 1)` and its centre is at `i + 0.5`.
+- The run records `stored_point_convention = "continuous_pixel_edge"` as a
+  sealed scientific run attr.
+- v11 and v12 runs store the same points as raster-index values (centre of
+  pixel `i` at `i`) under the same label, and never carry that attr. A v6
+  point equals the v5 point plus 0.5 px per axis, to one float32 step. Boxes
+  (already half-open edge), lengths, angles, directions, validity and reasons
+  are identical.
+- No stored run is rewritten. v12 runs stay readable by the maintained loader
+  with their raster meaning; the producer writes only v13 for bundle sources.
+- `subject_shape_run_stored_point_convention(run)` returns the ruler from the
+  run's method version. Consumers that combine these points with points from
+  another source must compare rulers and refuse a mismatch; no consumer adds
+  or subtracts the half pixel. The conversion happens once, in the producer,
+  where points are written (`_stored_points_on_run_ruler`); the computation
+  itself stays on raster indices because the path helpers round points back
+  into mask pixels.
+
+Plan and survey: `docs/design/2026-10-12-coordinate-spaces-contract/pixel_ruler_unification_2026-12-23.md`
+(step 3b, D5-D10).
+
 Subject-shape runs publish one strict coordinate framework; coordinate
 meaning is never inferred from a path suffix, array shape, value range, or
 historical helper name.
