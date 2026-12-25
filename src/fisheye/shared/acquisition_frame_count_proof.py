@@ -1,0 +1,302 @@
+"""A declared frame count for a single video that no detector has decoded.
+
+A single-video recording says how many frames its video has in
+``source_video_metadata.total_frames``, and its acquisition frame domain
+(``external_video_sequential_frame_index_v1``) numbers them from 0. Something
+must stand behind that number before frames are chosen by index.
+
+For a recording with a detection run, that is the run's full decode: the
+detector decoded the whole video, counted the frames and probed for the end
+(``detection_acquisition_frame_mapping`` with an exact-count
+``decode_domain_proof``). This module is for a recording with no detection
+run: the intake that took the video in declares how it established the count,
+in one digest-stamped record beside the frame domain record:
+
+    analysis/acquisition_camera_frames/<camera_id>
+        @acquisition_frame_count_proof
+        @acquisition_frame_count_proof_sha256
+
+One method is known, ``container_frame_count_equals_contiguous_frame_table_rows_v1``:
+the video container's own frame count equals the row count of the recording's
+frame table, whose frame ids are contiguous from 0.
+
+What this is not: a decoded count. It says two independent descriptions of
+the video agree. It does not show that a decoder returns exactly that many
+frames; only a full decode does. A consumer that needs a decoded count must
+keep requiring the detection run's proof.
+
+The record is bound to the frame domain record, to the video's locator and
+fingerprint and to the frame table by SHA-256, so it stops verifying when any
+of them is replaced. The reader re-hashes the frame table. It does not parse
+it: the row count and contiguity are the intake's declaration.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from pathlib import Path, PurePosixPath
+from typing import Any, Mapping
+
+from fisheye.shared.coordinate_record import (
+    CoordinateRecordError,
+    bind_persisted_coordinate_record,
+)
+from fisheye.shared.source_video_metadata import SOURCE_VIDEO_LOCATOR_RECORDING_RELATIVE
+
+ACQUISITION_FRAME_COUNT_PROOF_ATTR = "acquisition_frame_count_proof"
+ACQUISITION_FRAME_COUNT_PROOF_SCHEMA_ID = "palette.acquisition_frame_count_proof"
+ACQUISITION_FRAME_COUNT_PROOF_SCHEMA_VERSION = 1
+PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS = (
+    "container_frame_count_equals_contiguous_frame_table_rows_v1"
+)
+SUPPORTED_DECLARED_FRAME_COUNT_PROOFS = frozenset(
+    {PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS}
+)
+
+_REQUIRED = frozenset(
+    {
+        "schema_id",
+        "schema_version",
+        "proof",
+        "decoded_count",
+        "source_total_frames",
+        "acquisition_camera_frame",
+        "source_video_locator",
+        "source_video_fingerprint",
+        "container_frame_count",
+        "frame_table",
+    }
+)
+# ``source_video_sha256``: the video file's own SHA-256, when the intake
+# computed one. ``method_details``: whatever else the intake records about
+# how it counted (tool, version, command); not interpreted here.
+_OPTIONAL = frozenset({"source_video_sha256", "method_details"})
+_FRAME_TABLE_FIELDS = frozenset(
+    {"locator", "sha256", "row_count", "first_frame_id", "frame_ids_contiguous"}
+)
+_CONTAINER_FIELDS = frozenset({"value", "method"})
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+class AcquisitionFrameCountProofError(ValueError):
+    """The recording's declared frame-count proof is absent or does not hold."""
+
+
+def acquisition_frame_count_proof_record(
+    *,
+    source_total_frames: int,
+    frame_record_ref: str,
+    frame_record_sha256: str,
+    source_video_locator: Mapping[str, Any],
+    source_video_fingerprint: Mapping[str, Any],
+    container_frame_count_method: str,
+    frame_table_relative_path: str,
+    frame_table_sha256: str,
+    source_video_sha256: str | None = None,
+    method_details: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """The record an intake stamps once it has compared the two counts itself.
+
+    Stamp it with ``stamp_and_bind_persisted_coordinate_record(node, record,
+    attr_name=ACQUISITION_FRAME_COUNT_PROOF_ATTR)`` on the node that holds the
+    frame domain record.
+    """
+
+    total = int(source_total_frames)
+    record: dict[str, Any] = {
+        "schema_id": ACQUISITION_FRAME_COUNT_PROOF_SCHEMA_ID,
+        "schema_version": ACQUISITION_FRAME_COUNT_PROOF_SCHEMA_VERSION,
+        "proof": PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS,
+        "decoded_count": False,
+        "source_total_frames": total,
+        "acquisition_camera_frame": {
+            "record_ref": str(frame_record_ref),
+            "record_sha256": str(frame_record_sha256),
+        },
+        "source_video_locator": dict(source_video_locator),
+        "source_video_fingerprint": dict(source_video_fingerprint),
+        "container_frame_count": {
+            "value": total,
+            "method": str(container_frame_count_method),
+        },
+        "frame_table": {
+            "locator": {
+                "kind": SOURCE_VIDEO_LOCATOR_RECORDING_RELATIVE,
+                "relative_path": str(frame_table_relative_path),
+            },
+            "sha256": str(frame_table_sha256),
+            "row_count": total,
+            "first_frame_id": 0,
+            "frame_ids_contiguous": True,
+        },
+    }
+    if source_video_sha256 is not None:
+        record["source_video_sha256"] = str(source_video_sha256)
+    if method_details is not None:
+        record["method_details"] = dict(method_details)
+    return record
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _whole(value: Any) -> bool:
+    return type(value) is int
+
+
+def require_declared_frame_count_proof(
+    node: Any,
+    *,
+    recording_dir: Path,
+    frame_record_ref: str,
+    frame_record_sha256: str,
+    video: Mapping[str, Any],
+    total_frames: int,
+) -> dict[str, str]:
+    """Verify the declared proof on ``node``; return its method and digest.
+
+    ``node`` is the group that holds the frame domain record. ``video`` is the
+    recording's ``source_video_metadata``. Refuses with the first thing that
+    does not hold.
+    """
+
+    where = ACQUISITION_FRAME_COUNT_PROOF_ATTR
+    if where not in dict(node.attrs):
+        raise AcquisitionFrameCountProofError(
+            f"the recording declares no frame-count proof ({where})."
+        )
+    try:
+        bound = bind_persisted_coordinate_record(node, attr_name=where)
+    except (CoordinateRecordError, KeyError, TypeError, ValueError) as exc:
+        raise AcquisitionFrameCountProofError(f"{where} does not verify: {exc}") from exc
+    record = bound.record
+    keys = set(record)
+    if not _REQUIRED <= keys or keys - _REQUIRED - _OPTIONAL:
+        raise AcquisitionFrameCountProofError(
+            f"{where} must hold exactly {sorted(_REQUIRED)} and optionally "
+            f"{sorted(_OPTIONAL)}; missing {sorted(_REQUIRED - keys)}, "
+            f"unknown {sorted(keys - _REQUIRED - _OPTIONAL)}."
+        )
+    if (
+        record["schema_id"] != ACQUISITION_FRAME_COUNT_PROOF_SCHEMA_ID
+        or record["schema_version"] != ACQUISITION_FRAME_COUNT_PROOF_SCHEMA_VERSION
+    ):
+        raise AcquisitionFrameCountProofError(
+            f"{where} is not {ACQUISITION_FRAME_COUNT_PROOF_SCHEMA_ID} version "
+            f"{ACQUISITION_FRAME_COUNT_PROOF_SCHEMA_VERSION}."
+        )
+    proof = record["proof"]
+    if proof not in SUPPORTED_DECLARED_FRAME_COUNT_PROOFS:
+        raise AcquisitionFrameCountProofError(
+            f"{where}.proof is {proof!r}, not a known method "
+            f"({', '.join(sorted(SUPPORTED_DECLARED_FRAME_COUNT_PROOFS))})."
+        )
+    if record["decoded_count"] is not False:
+        raise AcquisitionFrameCountProofError(
+            f"{where}.decoded_count must be false: this method compares the "
+            "container's count with the frame table and decodes nothing."
+        )
+    expected = {
+        "source_total_frames": int(total_frames),
+        "acquisition_camera_frame": {
+            "record_ref": frame_record_ref,
+            "record_sha256": frame_record_sha256,
+        },
+        "source_video_locator": video.get("locator"),
+        "source_video_fingerprint": video.get("file_fingerprint"),
+    }
+    for name, value in expected.items():
+        if record[name] != value:
+            raise AcquisitionFrameCountProofError(
+                f"{where}.{name} is {record[name]!r}, expected {value!r}."
+            )
+    container = record["container_frame_count"]
+    if (
+        not isinstance(container, Mapping)
+        or set(container) != _CONTAINER_FIELDS
+        or not _whole(container["value"])
+        or not isinstance(container["method"], str)
+        or not container["method"].strip()
+    ):
+        raise AcquisitionFrameCountProofError(
+            f"{where}.container_frame_count must hold a whole-number value and "
+            "the method that read it."
+        )
+    if container["value"] != int(total_frames):
+        raise AcquisitionFrameCountProofError(
+            f"{where}: the container's frame count is {container['value']}, but "
+            f"source_video_metadata.total_frames is {int(total_frames)}."
+        )
+    table = record["frame_table"]
+    if not isinstance(table, Mapping) or set(table) != _FRAME_TABLE_FIELDS:
+        raise AcquisitionFrameCountProofError(
+            f"{where}.frame_table must hold exactly {sorted(_FRAME_TABLE_FIELDS)}."
+        )
+    if table["row_count"] != int(total_frames) or not _whole(table["row_count"]):
+        raise AcquisitionFrameCountProofError(
+            f"{where}: the frame table has {table['row_count']!r} rows, but "
+            f"source_video_metadata.total_frames is {int(total_frames)}."
+        )
+    if table["first_frame_id"] != 0 or table["frame_ids_contiguous"] is not True:
+        raise AcquisitionFrameCountProofError(
+            f"{where}: the frame table's frame ids are not declared contiguous from 0."
+        )
+    locator = table["locator"]
+    relative = locator.get("relative_path") if isinstance(locator, Mapping) else None
+    if (
+        not isinstance(locator, Mapping)
+        or locator.get("kind") != SOURCE_VIDEO_LOCATOR_RECORDING_RELATIVE
+        or not isinstance(relative, str)
+        or not relative
+        or PurePosixPath(relative).is_absolute()
+        or ".." in PurePosixPath(relative).parts
+    ):
+        raise AcquisitionFrameCountProofError(
+            f"{where}.frame_table.locator must be a recording-relative path."
+        )
+    recording = Path(recording_dir).resolve()
+    table_path = (recording / relative).resolve()
+    if not table_path.is_relative_to(recording) or not table_path.is_file():
+        raise AcquisitionFrameCountProofError(
+            f"{where}: the frame table is not a file inside the recording: {relative}"
+        )
+    declared = table["sha256"]
+    if not isinstance(declared, str) or not _SHA256.fullmatch(declared):
+        raise AcquisitionFrameCountProofError(
+            f"{where}.frame_table.sha256 is not 64 lowercase hex characters."
+        )
+    actual = _sha256_file(table_path)
+    if actual != declared:
+        raise AcquisitionFrameCountProofError(
+            f"{where}: the frame table {relative} has sha256 {actual}, "
+            f"not the declared {declared}."
+        )
+    video_sha256 = record.get("source_video_sha256")
+    if video_sha256 is not None and (
+        not isinstance(video_sha256, str) or not _SHA256.fullmatch(video_sha256)
+    ):
+        raise AcquisitionFrameCountProofError(
+            f"{where}.source_video_sha256 is not 64 lowercase hex characters."
+        )
+    details = record.get("method_details")
+    if details is not None and not isinstance(details, Mapping):
+        raise AcquisitionFrameCountProofError(f"{where}.method_details must be an object.")
+    return {"proof": str(proof), "record_sha256": bound.record_sha256}
+
+
+__all__ = [
+    "ACQUISITION_FRAME_COUNT_PROOF_ATTR",
+    "ACQUISITION_FRAME_COUNT_PROOF_SCHEMA_ID",
+    "ACQUISITION_FRAME_COUNT_PROOF_SCHEMA_VERSION",
+    "AcquisitionFrameCountProofError",
+    "PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS",
+    "SUPPORTED_DECLARED_FRAME_COUNT_PROOFS",
+    "acquisition_frame_count_proof_record",
+    "require_declared_frame_count_proof",
+]

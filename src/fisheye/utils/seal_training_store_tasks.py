@@ -210,9 +210,13 @@ def _single_video_crop_member(
 
 
 def _declared_frame_domain(
-    root: Any, analysis_zarr: Path, *, camera_id: str, total_frames: int, ledger_rows: int
+    root: Any, analysis_zarr: Path, *, camera_id: str, total_frames: int, ledger_rows: int | None
 ) -> Any:
-    """The verified acquisition frame record, or a refusal naming what differs."""
+    """The verified acquisition frame record, or a refusal naming what differs.
+
+    ``ledger_rows`` is ``None`` for a recording with no crop stream
+    (``fisheye.utils.seal_full_frame_training_store_tasks``).
+    """
 
     path = f"analysis/acquisition_camera_frames/{camera_id}"
     try:
@@ -243,9 +247,11 @@ def _declared_frame_domain(
         "source_total_frames": raw.get("source_total_frames"),
         "last_frame_index_inclusive + 1": last + 1 if type(last) is int else last,
     }
+    counts = [("source_video_metadata.total_frames", total_frames)]
+    if ledger_rows is not None:
+        counts.append(("the crop ledger's row count", ledger_rows))
     for name, value in declared.items():
-        for other, count in (("source_video_metadata.total_frames", total_frames),
-                             ("the crop ledger's row count", ledger_rows)):
+        for other, count in counts:
             if value != count:
                 raise ValueError(
                     f"{analysis_zarr}: its frame domain declares {name} = {value}, "
@@ -262,8 +268,11 @@ def _declared_frame_domain(
 
 def _exact_count_proof(
     root: Any, analysis_zarr: Path, *, frame: Any, video: dict[str, Any], total_frames: int
-) -> None:
-    """Refuse unless the selected detection run proves the full decode is that domain."""
+) -> str:
+    """Refuse unless the selected detection run proves the full decode is that domain.
+
+    Returns the SHA-256 of the run's verified decode-identity mapping record.
+    """
 
     missing = f"{analysis_zarr} has no exact-count proof of its frame domain"
     runs = root.get("detect_runs")
@@ -288,11 +297,12 @@ def _exact_count_proof(
     if DETECTION_ACQUISITION_MAPPING_ATTR not in attrs:
         raise ValueError(f"{missing}: {where} has no {DETECTION_ACQUISITION_MAPPING_ATTR}.")
     try:
-        mapping = bind_persisted_coordinate_record(
+        bound = bind_persisted_coordinate_record(
             runs[selected], attr_name=DETECTION_ACQUISITION_MAPPING_ATTR
-        ).record
+        )
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"{missing}: {where} {DETECTION_ACQUISITION_MAPPING_ATTR} does not verify: {exc}") from exc
+    mapping = bound.record
     proof = attrs.get("decode_domain_proof")
     if proof not in SUPPORTED_DETECTION_DECODE_DOMAIN_PROOFS:
         raise ValueError(
@@ -326,6 +336,7 @@ def _exact_count_proof(
                 f"{analysis_zarr}: {where} {DETECTION_ACQUISITION_MAPPING_ATTR}.{name} is "
                 f"{mapping.get(name)!r}, expected {value!r}."
             )
+    return str(bound.record_sha256)
 
 
 def stream_facts(analysis_zarr: Path) -> dict[str, Any]:
