@@ -179,6 +179,16 @@ The external recording therefore has identity v2 like any other. It is not a "le
   | Camera serial in a file name | letters, digits and hyphens |
   | Files | regular files in the folder itself; a symbolic link is reported and not followed |
 
+  What these rules do at the edges, as measured in review of step 1 (pr-monitor, 2026-12-24). They are intended for the first version unless a real recording shows otherwise:
+
+  - One frame dropped by the camera (one doubled step) refuses the whole recording. Admitting such recordings with the gap recorded waits for a real example, as above.
+  - The 1% rule compares the camera's median step with the frame rate the container states. `rob_minimal` stamps the container with the configured rate, so a camera whose true rate differs from the configured one by more than 1% is refused even with perfectly even steps, and so is a container whose duration reflects gaps. 30000/1001 against 30 per second fits. The real sample fits: median step 1.0000154 times the nominal period.
+  - `timestamp_sys` may repeat a value; it may not go down.
+  - A trailing blank line or a trailing comma in the frame table is refused.
+  - "Integer" is read leniently in step 1 (`+480`, digit-group underscores, padded and quoted values are accepted). The producer writes plain decimal digits with an optional minus sign; the follow-up to step 1 narrows the check to that.
+  - "Not followed" applies to the camera files. A folder that is itself a symbolic link, or sits below one, is entered; a hard link cannot be told apart from the file.
+  - The inspection writes nothing in the inspected folder and nothing in any store. On an account where the GPU array library has never run, importing it creates its empty cache folder in the home directory, as other Palette commands do.
+
 The clock meaning comes from the producer profile. The fixed statements in `_clock_semantics` stay as they are for the sealed route.
 
 ### 6. Dish geometry
