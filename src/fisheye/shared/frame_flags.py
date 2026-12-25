@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Mapping, Optional, Sequence
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from fisheye.shared.training_export_source_digest import SourceReadView
 
 
 FLAG_IDENTITY_FIELDS = ("source_refined_row_id", "source_detect_row_index")
@@ -300,22 +303,47 @@ def row_identity_payload(
     return payload
 
 
+ROW_IDENTITY_ARRAYS = ("source_refined_row_ids", "source_detect_row_index")
+
+
 def load_row_identity_arrays(
     group: object,
     *,
     total_rois: int,
+    reads: Optional["SourceReadView"] = None,
+    names_noted: Optional[Sequence[str]] = None,
 ) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """``(source_refined_row_ids, source_detect_row_index)`` of a group, each ``None`` when unusable.
+
+    ``reads``, when given, is told, by array name relative to the group (hand
+    it ``SourceReadLog.view(prefix=<the group's store-relative path>)``): each
+    name the group does not hold, and each array read, as stored, whether or
+    not its shape made it usable (an array set aside for its length is noted
+    too: its content decided that). ``names_noted`` limits the notes to those
+    names; every array is read either way.
+    """
+
     arrays: list[Optional[np.ndarray]] = []
-    for name in ("source_refined_row_ids", "source_detect_row_index"):
+    for name in ROW_IDENTITY_ARRAYS:
+        noted = reads is not None and (names_noted is None or name in names_noted)
         raw = None
         getter = getattr(group, "get", None)
         if callable(getter):
             raw = getter(name)
         if raw is None:
+            if noted:
+                reads.note_absent(name)
             arrays.append(None)
             continue
         try:
-            arr = np.asarray(raw[:], dtype=np.int64)
+            stored = np.asarray(raw[:])
+        except Exception:
+            arrays.append(None)
+            continue
+        if noted:
+            reads.note_array(name, stored)
+        try:
+            arr = np.asarray(stored, dtype=np.int64)
         except Exception:
             arrays.append(None)
             continue
@@ -331,14 +359,33 @@ def resolve_row_identity_arrays(
     fallback_group: object | None = None,
     *,
     total_rois: int,
+    reads: Optional["SourceReadView"] = None,
+    fallback_reads: Optional["SourceReadView"] = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Resolve stable ROI row lineage from a preferred group with fallback."""
+    """Resolve stable ROI row lineage from a preferred group with fallback.
 
-    primary_refined, primary_detect = load_row_identity_arrays(primary_group, total_rois=total_rois)
+    ``reads`` and ``fallback_reads``, when given, are told what was read from
+    the primary and the fallback group (see :func:`load_row_identity_arrays`).
+    The fallback group is noted only for the arrays the primary group did not
+    supply; what it holds for the others decides nothing.
+    """
+
+    primary_refined, primary_detect = load_row_identity_arrays(
+        primary_group, total_rois=total_rois, reads=reads
+    )
     fallback_refined = None
     fallback_detect = None
     if fallback_group is not None:
-        fallback_refined, fallback_detect = load_row_identity_arrays(fallback_group, total_rois=total_rois)
+        fallback_refined, fallback_detect = load_row_identity_arrays(
+            fallback_group,
+            total_rois=total_rois,
+            reads=fallback_reads,
+            names_noted=[
+                name
+                for name, supplied in zip(ROW_IDENTITY_ARRAYS, (primary_refined, primary_detect))
+                if supplied is None
+            ],
+        )
 
     refined = primary_refined if primary_refined is not None else fallback_refined
     detect = primary_detect if primary_detect is not None else fallback_detect

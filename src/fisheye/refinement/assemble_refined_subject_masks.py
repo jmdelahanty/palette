@@ -39,7 +39,12 @@ from ..shared.row_lineage import (
     resolve_source_crop_row_ids,
 )
 from ..shared.subject_mask_registry_status import emit_refined_subject_mask_stage_completion
-from ..shared.subject_mask_seed_validity import SeedValidityError, assembled_run_seed_validity
+from ..shared.subject_mask_seed_validity import (
+    SeedValidityError,
+    assembled_run_marked_absent,
+    assembled_run_seed_validity,
+    write_assembled_marked_absent,
+)
 from ..shared.zarr_run_completion import require_runs_parent
 from ..shared.zarr.refined_keypoint_manifest import (
     refined_keypoint_source_bindings_from_manifest,
@@ -1030,8 +1035,9 @@ def _carried_seed_validity(
     component_names: Sequence[str],
     component_origins: Mapping[str, tuple[str, SourceSubjectMaskRun]],
     rows: int,
-) -> Optional[tuple[np.ndarray, dict[str, object]]]:
-    """Per-row validity the assembled run must carry for components that came from a mask seed.
+    component_seeds: Optional[Mapping[str, RefinedSubjectComponentSeed]] = None,
+) -> tuple[Optional[tuple[np.ndarray, dict[str, object]]], Optional[np.ndarray]]:
+    """Per-row validity, and absent marks, the assembled run must carry for its components.
 
     Each component's source is the run assembly loaded it from
     (``component_origins``), never a run looked up by the name in its payload:
@@ -1041,6 +1047,12 @@ def _carried_seed_validity(
     run's ``seed_valid | edit_applied``, and every row for a source not from a
     seed. A source made from a seed that carries no validity is refused, so an
     empty seed row can never reach the assembled run as a reviewed absent.
+
+    The second value is the ``marked_absent`` cells of the components copied
+    from an editable run that holds marks (``assembled_run_marked_absent``),
+    ``None`` without any. They are not folded into the carried validity; the
+    assembled run holds them as its own marks. A marked row whose assembled
+    mask has pixels is refused.
     """
 
     entries = []
@@ -1051,7 +1063,11 @@ def _carried_seed_validity(
             "group": source.group, "mask_labels": list(source.mask_labels),
         })
     try:
-        return assembled_run_seed_validity(entries, rows=int(rows))
+        masks = [component_seeds[name].masks for name in component_names] if component_seeds is not None else None
+        return (
+            assembled_run_seed_validity(entries, rows=int(rows)),
+            assembled_run_marked_absent(entries, rows=int(rows), masks=masks),
+        )
     except SeedValidityError as exc:
         raise ValueError(f"cannot assemble: {exc}") from exc
 
@@ -1248,13 +1264,19 @@ def assemble_refined_subject_run(
             eyes_union_assignment_summary["keypoint_success_dataset"]
         )
         summary.update(assignment_keypoint_attrs)
-    seed_validity = _carried_seed_validity(
+    seed_validity, marked_absent = _carried_seed_validity(
         component_names=component_names,
         component_origins=component_origins,
         rows=int(reference_source.masks_roi.shape[0]),
+        component_seeds=component_seeds,
     )
     if seed_validity is not None:
         summary["seed_validity_carried"] = dict(seed_validity[1]["component_sources"])
+    if marked_absent is not None:
+        summary["marked_absent_carried"] = {
+            str(name): int(marked_absent[:, index].sum())
+            for index, name in enumerate(component_names) if marked_absent[:, index].any()
+        }
     if dry_run:
         return summary
 
@@ -1353,6 +1375,7 @@ def assemble_refined_subject_run(
         provenance_inputs=provenance_inputs,
         seed_validity=seed_validity,
     )
+    write_assembled_marked_absent(refined.group, marked_absent)
     _apply_component_review_overrides(
         refined.group,
         component_names=component_names,

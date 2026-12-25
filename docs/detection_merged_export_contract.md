@@ -3,7 +3,7 @@
 version: 5
 status: active
 implementation: implemented
-last_verified: 2026-12-11
+last_verified: 2026-12-24
 -->
 
 Purpose: define the current contract for exporting one merged detection-training
@@ -84,11 +84,12 @@ and per-recording stores, not the merged-export contract.
     test_indices               (Ntest,) int64        # optional
     attrs:
       split_mode               "fixed_indices"
-      train_ratio              float
-      val_ratio                float
-      test_ratio               float or null
-      seed                     int
-      strategy                 "global_random"
+      train_ratio              float                 # global_random only
+      val_ratio                float                 # global_random only
+      test_ratio               float or null         # global_random only
+      seed                     int                   # global_random only
+      strategy                 "global_random" or "by_recording"
+      recording_rule           "recording_dir_of_zarr_folder_v1"   # by_recording only
       created_at_utc           ISO-8601
 
   source_index/
@@ -149,6 +150,9 @@ Required keys:
 - `bbox_coordinate_space`: `"stored_image_normalized_cxcywh"` (v5)
 - `source_image_transform_kinds`: list[str], one per source (v5)
 - `source_image_aspect_changed`: list[bool], one per source (v5)
+- `split`: how the stored splits were made; see "Splits" below. For the
+  default split: `train_ratio`, `val_ratio`, `test_ratio` (null when there is
+  no test split), `seed`, and `strategy = "global_random"`.
 - `source_run_digests`: what the export read from each source store, recorded
   as it was read: per part a digest of the arrays read, the paths looked for
   and not found, and the attributes read
@@ -157,6 +161,86 @@ Required keys:
   says what the check built on it does and does not cover). Added without a
   contract version bump; absent on exports made before it was added, and
   never added to them.
+
+## Splits
+
+The export stores its splits as frame indices in `splits/` and the trainer
+reads them as they are (`train_indices` and `val_indices`; it never reads
+`test_indices`). `training_export.split` and the `splits` attrs record how
+they were made. There are two strategies.
+
+`global_random` (the default; `--split` and `--seed`). The frames of every
+source are shuffled together with `seed` and cut by the ratios. Frames of one
+recording, the same fish in the same dish, land in train and in val, so a
+validation number from such a split says how well the model does on frames
+like the ones it trained on, not on a recording it has not seen.
+
+`by_recording` (`--split-strategy by_recording --val-recording NAME
+[--val-recording NAME ...] [--test-recording NAME ...]`, added 2026-12-24).
+Every frame of a source goes to the split named for its recording, and every
+other recording to train. Reviewed-negative frames are frames of their source
+and go with it. The rule and the recording identity are the merged mask
+export's (`fisheye.shared.training_zarr_helpers.split_by_recording`, used by
+`export_subject_mask_training_zarr` since 2026-12-23); the two exporters
+share one implementation.
+
+- A source's recording is the folder that holds its `zarr` folder:
+  `<recording>/zarr/<store>.zarr` (`recording_rule =
+  "recording_dir_of_zarr_folder_v1"`). A source at any other path is refused.
+  Several sources under one recording folder are one recording.
+- The operator names the recordings. No ratio and no seed makes the split:
+  `--split` is refused, and `--seed` plays no part in it (it is still written
+  to the training config's `random_seed`, as before). The same sources and
+  the same names always give the same split. Ratios are therefore applied
+  neither by recording count nor by frame count; choose the val recordings
+  from the frame counts the record and a `--dry-run` list.
+- At least one val recording is required, because the detection trainer
+  validates on val. Test recordings are optional. (The mask export requires a
+  test recording instead.)
+- Refused, before the destination is touched: no val recording; a named
+  recording that no source belongs to; a recording named for both val and
+  test; a name given twice; a request that leaves no recording in train (for
+  example two recordings with one named for val and the other for test); a
+  named split whose recordings have no supervised frame; a source outside the
+  recording layout.
+- Within a split the indices are in source order, not shuffled. The trainer
+  shuffles them.
+
+A by-recording export records, in `training_export.split` (the same keys the
+mask export writes, plus `recording_frame_counts`):
+
+```json
+{
+  "strategy": "by_recording",
+  "recording_rule": "recording_dir_of_zarr_folder_v1",
+  "train_recordings": ["recA", "recC"],
+  "val_recordings": ["recB", "recD"],
+  "test_recordings": ["recE"],
+  "source_recordings": ["recA", "recB", "recC", "recD", "recE"],
+  "source_splits": ["train", "val", "train", "val", "test"],
+  "recording_frame_counts": {
+    "train": {"recA": 6, "recC": 5},
+    "val": {"recB": 4, "recD": 3},
+    "test": {"recE": 7}
+  }
+}
+```
+
+`source_recordings` and `source_splits` have one entry per source, in the
+order of `source_index/source_zarr_path`. `recording_frame_counts` gives, per
+split, the frames each of its recordings contributes (positive and reviewed
+negative). The record carries no ratio and no seed. The `splits` attrs carry
+`split_mode`, `strategy = "by_recording"`, `recording_rule` and
+`created_at_utc`. The merged manifest (`merged_export.split`) and the summary
+JSON carry the same record, and the generated training config's dataset entry
+has no `split` ratios.
+
+Contract version: a by-recording export declares the same
+`merged_export_contract_version` (5) and `source_index` `mapping_version` (3)
+as any other export. No version was added: `strategy` was already a recorded
+field of both `training_export.split` and the `splits` attrs, and it is what
+tells the two kinds apart. An export made with the default split is unchanged,
+including the arguments its invocation records.
 
 ## Box Space and Source Image Transforms (v5)
 
@@ -259,8 +343,9 @@ old archives may remain, but forward exports must stay interpolation-free.
 
 ## Determinism Rules
 
-Given identical ordered input dataset list, identical seed, identical split
-ratios, and identical filtering rules:
+Given identical ordered input dataset list, identical filtering rules, and
+either identical seed and split ratios (`global_random`) or identical named
+val and test recordings (`by_recording`):
 
 - Exported sample order is deterministic.
 - Split indices are deterministic.
@@ -273,6 +358,9 @@ ratios, and identical filtering rules:
 - `--out-zarr <path>`
 - `--split 0.8/0.2` or `--split 0.8/0.1/0.1`
 - `--seed 42`
+- `--split-strategy global_random|by_recording` (default `global_random`)
+- `--val-recording NAME` and `--test-recording NAME` (repeatable; only with
+  `--split-strategy by_recording`)
 - `--include-rgb`
 - `--registry <path>` optional
 
@@ -284,6 +372,10 @@ Behavior:
 - If RGB export is requested and any source lacks RGB downsample arrays, fail
   fast.
 - `--split` writes fixed index arrays in `splits/`.
+- `--split-strategy by_recording` writes the same arrays from the named
+  recordings; it refuses `--split`, and needs `--merge`.
+- `--dry-run` with `--split-strategy by_recording` checks the request and
+  prints the frames each recording would give its split.
 
 ## Validation Checklist
 
@@ -298,6 +390,15 @@ Behavior:
 - Validate bbox coordinates are finite and in normalized range rules already
   used by preflight.
 - Validate split coverage/disjointness.
+- For a split by recording (`training_export.split.strategy` or the `splits`
+  attr `strategy` is `by_recording`; the two must agree): each source's
+  recorded recording is what the recording rule gives for its
+  `source_index/source_zarr_path`; no recording is in two splits; the recorded
+  recordings of each split are the ones the per-source splits give; each
+  stored split holds exactly the frames of the sources assigned to it (with
+  the coverage check above: every frame once); `recording_frame_counts`
+  equals the counts from `source_index/source_dataset_idx`; train and val
+  each hold a recording.
 - Validate source-index lookup integrity.
 - v5: validate `bbox_coordinate_space`, one transform record per source, each
   recorded transform well formed and matching the stored image and the
