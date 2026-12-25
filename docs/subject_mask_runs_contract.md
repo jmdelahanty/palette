@@ -485,6 +485,47 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
 - Still v4 (2026-12-24 and 2026-12-25, before any v4 run was written to a
   store): the row rule above, reason code 13, `seed_crop_source.row_naming`,
   the normalised compression record and `crop_run_publication`.
+- Still v4 (2026-12-25, before any v4 run was written to a store): the
+  recipe that made a run decides its schema and rules (design
+  `docs/design/2026-12-25-mask-seed-recipe-eyes-rostral-caudal/README.md`).
+  Everything above describes a run of a recipe of the left/right layout
+  (`sam3_text_prompts_v1`), which is written exactly as before. A run names
+  its recipes in `seed_model_binding`: `prompt_recipe_id` is the recipe the
+  model was called with; `seed_recipe_id` is present only when the rules are
+  those of another recipe with the same prompts. A run of
+  `sam3_text_prompts_eyes_rostral_caudal_v1` has
+  `label_schema_id = "subject_v1_eyes_rostral_caudal"` and `mask_labels`
+  `subject_body`, `eyes_both`, `swim_bladder_rostral`, `swim_bladder_caudal`,
+  all four channels available, shape `(N, 4, H, W)`:
+  - body and containment rule as above;
+  - `eyes_both` is the OR of exactly two eye instances whose IoU is at most
+    `eyes_overlap_max_iou` (no side, no heading, no keypoint check);
+  - at most two swim bladder instances, not overlapping beyond
+    `swim_bladders_overlap_max_iou`; with a valid `eyes_both`, d = distance
+    from the midpoint of the two eye centroids to the instance centroid over
+    the distance between the eye centroids; two instances are rostral
+    (nearer) and caudal (farther) unless their d differ by less than
+    `chamber_min_distance_gap`; one instance is rostral when d is below
+    `single_chamber_split_distance` and caudal otherwise, and the other
+    chamber is an empty, not-valid seed;
+  - reason codes 14 `swim_bladders_overlap`, 15 `chambers_too_close`,
+    16 `chamber_not_detected`, 17 `eye_reference_unavailable` occur only in
+    such runs, on the chamber components; a left/right run lists and may hold
+    codes 0 to 13 only;
+  - `seed_model_binding.seed_rules` is the recipe's rule record and
+    `chamber_assignment` repeats it with row counts; `metrics` holds
+    `eye_reference_midpoint_xy` `(N, 2)`, `eye_reference_separation_px` `(N,)`
+    and `swim_bladder_instance_distance` `(N, 2)` (float64, NaN where not
+    measured, nearer first) in place of the three `eye_assignment_*` /
+    `eye_keypoint_check` arrays; there is no `eye_assignment` attribute, no
+    contours and no eye geometry.
+- `seed_trained_on_override` (v4, only on a run whose task was sealed with
+  `--allow-crops-the-model-was-not-trained-on`): `used` (true), `reason`,
+  `model_trained_on_crops` (the model registration's list) and `store_crop`
+  (`roi_height`, `roi_width`, `pixel_contract`, `compression_status`). The
+  validator requires `store_crop` to describe the crop run as it is and not
+  to be one of the listed crops, and, given the sealed task, the record to be
+  the sealed one (absent when the task sealed `{"used":false}`).
 - `seed_crop_source` (v4; design
   `docs/design/2026-12-24-seed-crop-compression/README.md`), schema
   `palette.subject_mask_seed_crop_source.v2`, exactly these fields:

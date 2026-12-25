@@ -3,6 +3,7 @@
 - **Status:** draft. Built in two changes: PR #667 (the compression record) and the change on branch `agent/palette/seed-row-pixel-naming-v2-20261225` (row naming, the normalised record, the crop publication validator), on top of PR #669 (the per-row reader). This note describes the state after both.
 - **Owner:** the user. Drafted 2026-12-24, rewritten to the final state 2026-12-25 against PR #667 at `3d7f65df5` (merged with `main` at `2c7dc9d11`).
 - **Builds on:** `docs/design/2026-12-20-sam3-mask-seeds/README.md` ("The stage", "Model identity", "The chain"; that note is on branch `agent/palette/sam3-mask-seeds-design-20261220`, PR #625, not yet on `main`, which is why this change has its own folder: see "For the parent design" at the end), PR #646 (lossless and constant-QP crop runs share one pixel contract name, with the compression recorded beside it; `crop_consumer.crop_run_pixel_source`), PR #669 (`crop_consumer.crop_run_row_pixel_sources`), `docs/subject_mask_runs_contract.md` ("Promptable-model mask seed runs").
+- **Later change:** the task has 25 keys since `docs/design/2026-12-25-mask-seed-recipe-eyes-rostral-caudal/README.md` (`seed_recipe_id`, `trained_on_override`); where this note says 23, read it as the state of this change alone.
 - **Evidence:** problem-tree node `pal-xy9x` (`~/phd-projects/palette`), evidence `compression_november_*`.
 
 ## Problem
