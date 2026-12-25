@@ -112,7 +112,7 @@ def review_tasks(archive, recording_id, result, version):
     if result.get("pose_schema") == NO_FINS_SCHEMA_NAME:
         title = "Review recovered head and mask-derived snout and tail (15 points)"
         notes = (
-            "Head3 recovered; snout tip and tail11 derived; this layout has no pectoral fin points. Keep every placed point inside the crop; mark a point that is not visible (for example a tail station outside the crop) with V instead of guessing. Failed rows need mask review or manual landmarks."
+            "Head3 recovered; snout tip and tail11 derived; this layout has no pectoral fin points. Keep every placed point inside the crop; mark a point that is not visible (for example a tail station outside the crop) with V instead of guessing. The swim bladder and the tail base must be placed for a row to be usable. Failed rows need mask review or manual landmarks."
         )
     tasks = [
         {

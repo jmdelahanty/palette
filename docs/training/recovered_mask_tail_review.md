@@ -67,6 +67,53 @@ digest were all rewritten by hand is accepted, and its saved rows then agree
 with the policy it declares. Only something outside the run's own attributes
 could tell it from a real one, and nothing checks that today.
 
+#### Which marked rows are usable
+
+Decided by the maintainer on 2026-12-24. Asked whether a usable row should
+need both the swim-bladder point and the tail base, he first checked the term
+("by anchor you mean the base of the swimbladder most caudal to the eyes
+direction right") and, told that this is `tail_base` while `swim_bladder` is
+the mask's centre, answered: "I agree". He asked to be reminded of the 8 px
+box rule and left it as it is. For a saved row of a 15-point run in a training
+store that has a point marked not visible:
+
+1. Two points must be placed, or the row is saved not usable:
+   - `swim_bladder`, the centre of the swim-bladder mask;
+   - `tail_base`, the start of the tail: the caudal end of the swim bladder,
+     on the body's centreline.
+2. Any other point may be marked not visible: an eye, the snout tip, any tail
+   station after the tail base.
+3. The placed points must not be too close together. The row's box, computed
+   from its placed points by the merged export's own function (their extent
+   plus half of it), must be at least 8 px wide and 8 px high in crop pixels
+   (`MIN_MARKED_ROW_BOX_SIDE_PX`). These rows reach training through the
+   listing tool, not the merged export, so the export's check never sees
+   them; the same rule is applied when the row is saved.
+4. The earlier rule for marked rows comes first: at least two placed points.
+
+A row that fails is saved with `usable_keypoints` and `training_eligible`
+false, a reason tag, and a `not_usable_notice` in the save result that says
+why:
+
+| Rule | Reason tag | The notice says |
+| --- | --- | --- |
+| fewer than two placed points | `fewer_than_two_placed_points` | fewer than two points are placed |
+| a required point is marked | `required_point_not_placed` | which of `swim_bladder` and `tail_base` is marked, and that both are needed |
+| box under the floor | `placed_points_too_close_together` | the placed points are too close together, with the box's size |
+
+A later save that places the point, or spreads the points, makes the row
+usable and drops the tag. Rows with every point placed are decided as before
+(the head-triangle check). One consequence of measuring the placed points:
+when both eyes are marked on a fish that lies straight along the crop's
+vertical or horizontal axis, every placed point is on its midline, the box has
+almost no width, and the row is not usable.
+
+The rules are in the layout table of `fisheye.training.mask_tail_keypoints`
+and are read from the run's declared `pose_schema`, not from its point count.
+Runs of every other skeleton keep the earlier rule unchanged: a marked row in
+a training store is usable with two placed points, and only the merged export
+holds it to the 8 px floor.
+
 Not built for this layout: mask-Apply tail successors (below). Applying a
 body or swim-bladder mask edit therefore never rewrites a 15-point version: no
 successor is published and no point, origin or `usable_keypoints` value of the

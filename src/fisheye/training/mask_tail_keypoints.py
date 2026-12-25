@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import numpy as np
 
 from fisheye.analysis.subject_shape_runs import (
@@ -79,6 +81,41 @@ def layout_run_name_stem(schema_name) -> str:
 
 
 RUN_NAME_STEMS = tuple(sorted({layout[2] for layout in _POINT_LAYOUTS.values()}))
+
+# Rules for a saved training row of a layout whose points can be marked not
+# visible (the maintainer, 2026-12-24). Only the 15-point layout can, so only
+# it has an entry. ``required_placed``: points that must be placed for the row
+# to be usable; any other point may be marked. ``swim_bladder`` is the centre
+# of the swim-bladder mask; ``tail_base`` is the start of the tail, at the
+# caudal end of the swim bladder on the body's centreline. Together they fix
+# where the fish is and which way its tail leaves the body.
+# ``marked_row_box_floor``: a row with a marked point is usable only if the
+# box of its placed points meets the merged export's floor
+# (``MIN_MARKED_ROW_BOX_SIDE_PX``). These rows leave through the listing
+# tool, not the merged export, so the floor is applied when the row is saved.
+_MARKED_ROW_RULES = {
+    NO_FINS_SCHEMA_NAME: {
+        "required_placed": ("swim_bladder", "tail_base"),
+        "marked_row_box_floor": True,
+    },
+}
+
+
+def declared_layout(run_attrs):
+    """The mask-tail layout a keypoint run declares (its ``pose_schema`` name); ``None`` for any other run."""
+    schema = run_attrs.get("pose_schema") if run_attrs is not None else None
+    name = schema.get("name") if isinstance(schema, Mapping) else None
+    return name if name in _POINT_LAYOUTS else None
+
+
+def layout_required_placed_points(schema_name) -> tuple[str, ...]:
+    """Labels a usable training row of the layout must have placed; empty when it has no such rule."""
+    return tuple(_MARKED_ROW_RULES.get(schema_name, {}).get("required_placed", ()))
+
+
+def layout_holds_marked_rows_to_box_floor(schema_name) -> bool:
+    """Whether a saved row of the layout with a marked point must meet the box floor."""
+    return bool(_MARKED_ROW_RULES.get(schema_name, {}).get("marked_row_box_floor", False))
 
 
 LEGACY_RECIPE = {

@@ -179,6 +179,15 @@ that lies outside the crop: that point is NaN with origin 6
 training does with such a point (most pose losses take a per-point
 visibility flag); do not treat it as a missing label.
 
+Two points are never marked on a usable 15-point row (the maintainer's
+decision of 2026-12-24: "I agree", to requiring both): `swim_bladder`, the
+centre of the swim-bladder mask, and `tail_base`, the start of the tail at the
+caudal end of the swim bladder on the body's centreline. Any other point may
+be. A usable row with a marked point also has placed points that span a box
+of at least 8 px by 8 px in crop pixels (their extent plus half of it), so the
+row gives a trainer something to localise. Rows that fail either rule are
+stored not usable and `lr.usable_rows` leaves them out.
+
 ## Mask labels in a recording's training zarr
 
 Mask labelling is ongoing, and from 2026-12 new mask runs can be started from a

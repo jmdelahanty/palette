@@ -792,7 +792,7 @@ def generate_native_mask_review(
                     "Existing head and snout landmarks retained by name where finite. Tail11 re-derived as one arc-length sequence."
                 )
             task["notes"] += (
-                " This layout has no pectoral fin points. Complete missing labels; mark a point that is not visible (for example a tail station outside the crop) with V instead of guessing. Review every crop."
+                " This layout has no pectoral fin points. Complete missing labels; mark a point that is not visible (for example a tail station outside the crop) with V instead of guessing. The swim bladder and the tail base must be placed for a row to be usable. Review every crop."
             )
         elif task["workflow_kind"] == "keypoints" and head_source == NATIVE_HEAD_SOURCE_MASKS:
             task["title"] = (
