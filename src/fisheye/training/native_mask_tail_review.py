@@ -42,6 +42,8 @@ from fisheye.shared.subject_mask_seed_validity import (
     SeedValidityError,
     marked_absent_matrix,
     refined_run_row_validity,
+    refined_run_rows_excluded_for_unnamed_crop_pixels,
+    validity_export_rule,
 )
 from fisheye.shared.zarr_run_completion import is_run_complete
 from fisheye.training.mask_tail_keypoints import (
@@ -228,6 +230,16 @@ def _mask_supervision(mask, labels, n, *, keep_partial=False):
     if not keep_partial:
         _refuse_incomplete_supervision(supervised, labels)
     record = mask.attrs.get(SEED_VALIDITY_ATTR)
+    # Rows the crop run excludes for unnamed pixels (refined_run_row_validity
+    # above already left them out). Recorded only where there are any, so a
+    # run without such rows keeps the record it always had.
+    excluded = refined_run_rows_excluded_for_unnamed_crop_pixels(mask, None)
+    if record is None:
+        # No seed validity: the run is restricted by its crop rows alone.
+        return supervised, {
+            "rule": validity_export_rule(None, excluded, seed_validity=False),
+            "rows_excluded_for_unnamed_crop_pixels": excluded.record(),
+        }
     seed_valid = np.asarray(mask["seed_valid"][:], dtype=bool)
     edited = np.asarray(mask["edit_applied"][:], dtype=bool)
     supervision = {
@@ -246,6 +258,9 @@ def _mask_supervision(mask, labels, n, *, keep_partial=False):
     if marked is not None:
         supervision["rule"] = MARKED_ABSENT_RULE
         supervision["marked_absent_sha256"] = _bool_matrix_sha256(marked)
+    if excluded.excluded_row_count:
+        supervision["rule"] = validity_export_rule(marked, excluded)
+        supervision["rows_excluded_for_unnamed_crop_pixels"] = excluded.record()
     return supervised, supervision
 
 
