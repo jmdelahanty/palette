@@ -117,6 +117,13 @@ uses in `lr.origin_codes`; a code means the same thing in every run.
 | 5 | `model_prediction` | predicted by a pose model and not changed by a person |
 | 6 | `manual_not_visible` | a person marked the point not visible; the point is NaN and that is a label |
 
+A usable row can hold NaN points: the ones a person marked not visible. Under
+the rule decided on 2026-12-24 these can be the swim bladder or an eye. Such a
+row is still a label for its placed points, but it has no head triangle:
+`geometry_valid` is false, the triangle metrics are NaN, and `heading` is NaN
+when the heading needs the hidden point. Before computing anything from the
+head points of a usable row, check that those points are not NaN.
+
 ### Versions computed from masks
 
 Most 19-point runs are *mask-derived versions*: their eleven tail landmarks
@@ -214,7 +221,7 @@ ts.source(0)            # source recording and frame (see caveats)
 | Task | `image(i)` | `labels(i)` |
 | --- | --- | --- |
 | detect | (640, 640) uint8 | `boxes_cxcywh_norm`: normalised centre-x, centre-y, width, height on that image; 0 rows = a reviewed empty frame |
-| pose | (512, 512) or (192, 192) uint8 crop | `keypoints_xy_roi_px` (K, 2) in crop pixels, `keypoint_names`, `box_only` (a crop with a box and no keypoints) |
+| pose | (512, 512) or (192, 192) uint8 crop | `keypoints_xy_roi_px` (K, 2) in crop pixels (NaN at a point marked not visible), `keypoint_visibility` (K,): 2 = placed, 0 = no position, `keypoint_names`, `box_only` (a crop with a box and no keypoints) |
 | subject_masks | (512, 512) uint8 crop | `masks` (C, H, W) uint8 {0, 1}, `valid_channels` (C,), `channel_names` |
 
 Check `ts.keypoint_names_complete` on pose sets:
@@ -222,6 +229,25 @@ Check `ts.keypoint_names_complete` on pose sets:
 names only 3, and the unnamed columns must not be guessed. For
 masks, a channel with `valid_channels = False` was not labelled for that crop.
 Treat it as unknown, not as background.
+
+A pose point can have no position. Use only the points whose
+`keypoint_visibility` is 2. Where it is 0, `keypoints_xy_roi_px` is not a
+label. There are two cases, stored differently. In a `box_only` row every
+point is 0 and its coordinates are (0, 0). In a row with keypoints, a point
+is 0 when a person marked it not visible in the editor (occluded, or outside
+the crop), and its coordinates are NaN: the point is empty. The row's other
+points are labels, and at least two of them are placed. A row's box
+(`crop_runs/<run>/bbox_norm_coords`) is computed from its placed points
+only, so for a partly hidden fish it is smaller than the fish.
+
+In the Zarr the values are `keypoints_runs/<run>/keypoint_visibility`, uint8,
+shape (rows, K), inside the merged set beside `keypoints_roi`. Sets exported
+before 2026-12-24 do not have this array. They hold no marked points, and
+`TrainingSet` reports 2 for every point of a row with keypoints and 0 for
+every point of a `box_only` row, which is what those sets contain. A point
+with visibility 2 can itself be at (0, 0), so do not infer visibility from
+the coordinates. Code that reads `keypoints_roi` without the array sees NaN
+at a marked point; do not replace it with a number.
 
 From the command line: `python palette_zarr_reader.py summary <zarr>`.
 

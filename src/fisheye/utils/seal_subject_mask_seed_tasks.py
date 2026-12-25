@@ -22,6 +22,38 @@ task under ``<campaign-dir>/tasks/``:
 - Each store must be a registered per-recording training store (given by
   path or dataset id). Its crop run's ROI size and pixel contract must be one
   the model was trained on.
+- The crop run is read through ``subject_mask_seed_crop_source.seed_crop_source``,
+  the reader the seed writer and the seed validator use too. A crop run of
+  the acquisition-hybrid provider must first pass the training crop
+  publication validator (``bind_training_crop_materialization``: its
+  persisted binding equals the one recomputed from its arrays and
+  attributes, every row's pixel source code, fallback reason and crop-video
+  lineage included); one that does not is refused, because the readers below
+  name rows from what the run records. Crop runs of other providers are not
+  validated (the report says which, ``crop_run_publication``).
+- The pixel contract and the compression of the crops are then read
+  together, by row (``crop_consumer.crop_run_row_pixel_sources``). A crop run
+  whose authoritative contract is withheld because its compression is not
+  recorded or not admitted is refused, and so is one with no named row and no
+  declared contract, one that declares a contract beside a compression record
+  that is not an admitted rule, and one for which the reader gives no single
+  contract. A run with at least one named row is sealed under the contract of
+  its named rows: an acquisition crop run with full-frame fallback rows
+  seals, and which rows are named is sealed with it (``crop_row_naming``: row
+  counts, unnamed rows by reason, and a digest of the per-row bool array).
+  The seed step seeds the unnamed rows empty and not valid; a note per such
+  store goes to stderr.
+- The contract name and the compression record are sealed
+  (``crop_pixel_contract``, ``crop_source_compression``). The sealed
+  compression is the rule, normalised: ``status``, ``kind``, ``rule`` and
+  ``qp`` (the constant QP; null for lossless), so it reads the same whichever
+  attribute of the crop run recorded it. The encoder description (codec,
+  profile, tuning, GOP) is in the report only
+  (``crop_source_compression_detail``). A constant-QP crop run is sealed, not
+  refused: the model registration records no compression for its training
+  crops, so the difference is reported (``model_trained_on_compression``,
+  ``compression_note``) and printed to stderr for every store whose crops are
+  not lossless.
 - The seed and editable runs and the intermediate must not exist yet, unless
   this campaign's task for the store already exists (then the task must be
   byte for byte what this command would write).
@@ -69,12 +101,8 @@ from fisheye.flow.chain import (
 from fisheye.flow.config import FlowConfigError
 from fisheye.registry import promptable_mask_models as models
 from fisheye.segmentation.promptable_mask_prompt_recipes import effective_inference_parameters
-from fisheye.shared.roi_pixel_contract import normalize_pixel_contract
-from fisheye.shared.zarr.crop_consumer import authoritative_crop_roi_pixel_contract
-from fisheye.shared.zarr.training_crop_materialization import (
-    EVIDENCE_VERDICT_NOT_THIS_PROVIDER,
-    acquisition_crop_pixel_contract_evidence,
-)
+from fisheye.segmentation.subject_mask_seed_crop_source import SeedCropSourceRefused, seed_crop_source
+from fisheye.shared.subject_mask_seed_validity import SeedValidityError, marked_absent_matrix
 from fisheye.shared.zarr_helpers import open_zarr_group_direct
 from fisheye.utils.seal_training_store_tasks import _write_once
 
@@ -107,7 +135,11 @@ def _registered_store(conn: sqlite3.Connection, *, path: Path | None, dataset_id
 
 
 def crop_run_facts(store: Path, crop_run: str) -> dict[str, Any]:
-    """ROI size and pixel contract of a materialized crop run. Reads only."""
+    """ROI size, pixel contract, source compression and row naming of a materialized crop run.
+
+    The crop publication validator runs first on a crop run of the
+    acquisition-hybrid provider (``seed_crop_source``). Reads only.
+    """
 
     root = open_zarr_group_direct(store, mode="r")
     try:
@@ -120,26 +152,22 @@ def crop_run_facts(store: Path, crop_run: str) -> dict[str, Any]:
     if len(shape) != 3 or shape[0] < 1:
         raise SealRefused(f"crop_runs/{crop_run}/roi_images has shape {shape}")
     try:
-        contract = authoritative_crop_roi_pixel_contract(crop, run_id=crop_run)
-    except ValueError as exc:
-        raise SealRefused(f"crop_runs/{crop_run}: {exc}") from exc
-    source = "authoritative"
-    if contract is None:
-        contract = normalize_pixel_contract(crop.attrs.get("roi_pixel_contract"))
-        source = "declared_roi_pixel_contract"
-    name = (contract or {}).get("name") or crop.attrs.get("roi_pixel_contract_name")
-    if contract is None and name:
-        source = "declared_roi_pixel_contract_name"
-    evidence = acquisition_crop_pixel_contract_evidence(crop)
-    if not name:
-        why = ""
-        if evidence["verdict"] != EVIDENCE_VERDICT_NOT_THIS_PROVIDER:
-            why = (f" (acquisition crop evidence: {evidence['verdict']}; "
-                   f"reasons {list(evidence['unnamed_reasons'])})")
-        raise SealRefused(f"crop_runs/{crop_run} declares no pixel contract{why}")
+        source = seed_crop_source(crop, run_id=crop_run, store=store)
+    except SeedCropSourceRefused as exc:
+        raise SealRefused(str(exc)) from exc
     return {"rows": shape[0], "roi_height": shape[1], "roi_width": shape[2],
-            "pixel_contract": str(name), "pixel_contract_source": source,
-            "source_compression": str(evidence["source_compression"])}
+            "pixel_contract": source["pixel_contract"],
+            "pixel_contract_source": source["pixel_contract_source"],
+            "source_compression": source["compression_kind"],
+            "compression": source["compression"],
+            "compression_json": source["compression_json"],
+            "compression_detail": source["compression_detail"],
+            "crop_run_publication": source["crop_run_publication"],
+            "model_trained_on_compression": source["model_trained_on_compression"],
+            "compression_note": source["compression_note"],
+            "row_naming": source["row_naming"],
+            "row_naming_json": source["row_naming_json"],
+            "row_naming_note": source["row_naming_note"]}
 
 
 def refined_component_inventory(store: Path, *, exclude_run: str | None = None) -> list[dict[str, Any]]:
@@ -166,18 +194,27 @@ def refined_component_inventory(store: Path, *, exclude_run: str | None = None) 
             if edits.ndim != 2 or edits.shape[1] != len(labels):
                 raise SealRefused(f"{store}: refined_subject_masks_runs/{run_name}/edit_applied has shape "
                                   f"{tuple(edits.shape)}, not (N, {len(labels)})")
+        try:
+            marks = marked_absent_matrix(group, stage_group="refined_subject_masks_runs", mask_labels=labels,
+                                         rows=None, label=f"{store}: refined_subject_masks_runs/{run_name}")
+        except SeedValidityError as exc:
+            raise SealRefused(str(exc)) from exc
         for index, component in enumerate(labels):
             payload = reviews.get(component)
             state = str(payload.get("state") or "").strip().lower() if isinstance(payload, Mapping) else ""
             edited_rows = int(edits[:, index].sum()) if edits is not None else 0
+            # A part marked absent is a person's work there too (the mark leaves edit_applied false).
+            marked_rows = int(marks[:, index].sum()) if marks is not None else 0
             if state == "approved":
                 status = "approved"
-            elif edited_rows:
+            elif edited_rows or marked_rows:
                 status = "pending_with_edits"
             else:
                 status = "pending_untouched"
             inventory.append({"refined_run": run_name, "component": component, "review_state": state or None,
-                              "status": status, "edited_rows": edited_rows})
+                              "status": status, "edited_rows": edited_rows,
+                              # Only for a run that holds a mark, so other sealed tasks are unchanged.
+                              **({"marked_absent_rows": marked_rows} if marks is not None else {})})
     return inventory
 
 
@@ -240,12 +277,17 @@ def seal_store(
     if not (store / "zarr.json").is_file():
         raise SealRefused(f"training store is absent: {store}")
     facts = crop_run_facts(store, crop_run)
+    if facts["row_naming"]["row_count"] != facts["rows"]:
+        raise SealRefused(f"{store}: crop_runs/{crop_run} names {facts['row_naming']['row_count']} "
+                          f"rows; roi_images stores {facts['rows']}")
     _require_trained_on(model, facts, label=str(store))
     inventory = refined_component_inventory(store, exclude_run=editable_run)
     edited = [item for item in inventory if item["status"] == "pending_with_edits"]
     if edited:
         listed = "; ".join(f"refined_subject_masks_runs/{item['refined_run']} {item['component']} "
-                           f"({item['edited_rows']} edited rows)" for item in edited)
+                           f"({item['edited_rows']} edited rows"
+                           f"{', %d marked absent' % item['marked_absent_rows'] if item.get('marked_absent_rows') else ''})"
+                           for item in edited)
         raise SealRefused(f"{store}: pending components with human edits; a person has drawn there, so this "
                           f"store is not seeded without a decision: {listed}")
     task_path = campaign_dir / "tasks" / f"{task_id}.json"
@@ -260,6 +302,9 @@ def seal_store(
     values = {
         "training_zarr": str(store),
         "crop_run": crop_run,
+        "crop_pixel_contract": facts["pixel_contract"],
+        "crop_source_compression": facts["compression_json"],
+        "crop_row_naming": facts["row_naming_json"],
         "seed_intermediate": str(intermediate),
         "seed_run": seed_run,
         "seed_run_path": str(seed_run_path),
@@ -290,6 +335,13 @@ def seal_store(
             "pixel_contract": facts["pixel_contract"],
             "pixel_contract_source": facts["pixel_contract_source"],
             "crop_source_compression": facts["source_compression"],
+            "crop_source_compression_record": facts["compression"],
+            "crop_source_compression_detail": facts["compression_detail"],
+            "crop_run_publication": facts["crop_run_publication"],
+            "model_trained_on_compression": facts["model_trained_on_compression"],
+            "compression_note": facts["compression_note"],
+            "crop_row_naming": facts["row_naming"],
+            "crop_row_naming_note": facts["row_naming_note"],
             "refined_component_inventory": inventory,
             "labeling_store_unapplied_saves": "not_checked_query_not_agreed_with_labeling_owner"}
 
@@ -387,6 +439,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except (SealRefused, models.PromptableMaskModelError, FlowConfigError, FileExistsError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 65
+    for item in result["sealed"]:
+        if item["compression_note"]:
+            print(f"note: {item['task_id']}: {item['compression_note']}. The task is sealed; the seed "
+                  "run will record this.", file=sys.stderr)
+        if item["crop_row_naming_note"]:
+            print(f"note: {item['task_id']}: {item['crop_row_naming_note']}. The task is sealed "
+                  "with this row naming; the seed run will record it.", file=sys.stderr)
     json.dump(result, sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write("\n")
     return 0
