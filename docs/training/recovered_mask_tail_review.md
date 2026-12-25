@@ -67,6 +67,21 @@ offers the mark (key V) only on runs that carry both origin arrays and already
 declare the code; recovered runs never get it, and no run's codebook is
 extended when the mark is first used.
 
+A hidden head point does not drop a row from training data. The head triangle
+is the swim bladder and the two eyes. In a training store (`*_training.zarr`),
+when a person marks one of those three points not visible, the row has no
+head triangle to check, so the triangle check does not count against it. The
+row is usable (`usable_keypoints` true) when at least two points are placed
+and the placed points pass the confidence check. Two are needed because the
+merged export computes the row's box from its placed points; with fewer the
+row is saved not usable, its reason gains `fewer_than_two_placed_points`, and
+the save response says so (`result.not_usable_notice`). Its `geometry_valid` stays false
+and its triangle metrics stay NaN, because no triangle was checked; it has no
+`geometry_issue` reason; and it has no heading when the heading needs the
+hidden point. When all three head points are placed, the triangle check
+applies as before, in every store. Outside a training store, a hidden head
+point still makes the row unusable.
+
 Surviving source paths, run attrs, source ROI/detection identifiers, supervision
 codes, array digests, producing-code/environment provenance, and row joins are
 retained. Historical manual edit events are not fabricated. `frame_indices`

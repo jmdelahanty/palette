@@ -208,7 +208,7 @@ from ..shared.gpu_compute_mode import (
 )
 from ..shared.mask_geometry import (
     DarknessWeightedEyeGeometryRecipe,
-    measure_mask_ellipse_darkness_weighted,
+    eye_geometry_recipe_kernel,
     registered_eye_geometry_recipe,
 )
 from ..shared.mask_store import MaskStore, open_mask_store
@@ -451,10 +451,13 @@ def measure_eye_geometry_block(
 
     ``eye_masks`` holds the ``[n, H, W]`` binary masks in
     ``EYE_GEOMETRY_COMPONENT_ORDER``; each eye's other-eye mask is the other
-    entry.  Calls ``measure_mask_ellipse_darkness_weighted`` once per row and
-    eye; ``available[row] == False`` passes ``image=None``.
+    entry.  Calls the recipe's kernel (``eye_geometry_recipe_kernel``:
+    ``measure_mask_ellipse_darkness_weighted`` for v1, its ``_edge`` variant
+    for v2) once per row and eye; ``available[row] == False`` passes
+    ``image=None``.
     """
 
+    measure = eye_geometry_recipe_kernel(recipe)
     rows = int(pixels.shape[0])
     out: dict[str, dict[str, np.ndarray]] = {}
     for index, component in enumerate(EYE_GEOMETRY_COMPONENT_ORDER):
@@ -468,7 +471,7 @@ def measure_eye_geometry_block(
         positive = np.full(rows, -1, dtype=np.int32)
         reference_count = np.full(rows, -1, dtype=np.int32)
         for row in range(rows):
-            result = measure_mask_ellipse_darkness_weighted(
+            result = measure(
                 pixels[row] if bool(available[row]) else None,
                 mine[row],
                 other[row],
