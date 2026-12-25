@@ -101,6 +101,14 @@ Each step is its own PR, in the order below. A step marked **(Jeremy)** waits fo
    - The Ultralytics `scale_boxes` path: first find out whether any production run used it.
    - The Orange un-letterbox and the Orange dish-circle ruler (Orange).
    - Crimson's point-read contracts (agent-contracts).
+     - **Decided 2026-12-25 (Jeremy, in the palette-agent-contracts session, as relayed by it):** external readers such as Crimson may apply a declared conversion to the edge ruler. Rules:
+       - It is applied only when the run's exact identity is listed as raster: recipe id + recipe sha256 for eye geometry; method name + version for subject shape (methods 11 and 12 raster, 13 edge).
+       - It adds 0.5 to x and y of point fields only. Lengths, axes, angles and half-open boxes are never shifted.
+       - Unknown identities refuse; the ruler is never inferred from the label.
+       - A converted value is used for display or comparison inside the reader and is never written back or republished.
+       - Drawing raster points unconverted on a raster-index image axis is also correct: one ruler per drawing.
+     - The conversion equals the step-1 kernels' shift (`raster_index_points_to_pixel_edge`), so it reproduces a successor's value to within one float32 ulp.
+     - Contracts: agent-contracts #160 `eye_geometry_read` §8 (at `fbb26b0e`), and the coming `subject_shape_read` amendment.
 
 ## Decisions for Jeremy (open)
 
@@ -109,5 +117,5 @@ Each step is its own PR, in the order below. A step marked **(Jeremy)** waits fo
 | i | Mark historical runs by editing their attrs, or only through a reader-side lookup? | Reader-side lookup (step 2). Attrs stay untouched. |
 | ii | Keep `continuous` as the edge name and move raster surfaces to +0.5 successors? | Yes. Relabelling to `pixel_center` breaks Crimson's readers. |
 | iii | Pose models: re-measure, retrain or annotate? | Measure first (step 5); choose after. |
-| iv | Shifts in consumers, or only in producers? | Producers only. Consumers refuse mixed rulers. |
+| iv | Shifts in consumers, or only in producers? | Producers only. Palette consumers refuse mixed rulers. Scope settled 2026-12-25: iv covers Palette's own consumers only; external readers follow the declared conversion in step 6. |
 | v | Priority | Steps 1 and 2 now, since they are cheap and change no science. Then 3a, then 3b, as ordinary work. Every position error is 0.5 px (about 0.01 mm). |
