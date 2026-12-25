@@ -117,13 +117,55 @@ SUBJECT_V1_LR_COMPONENT_SCHEMA = SubjectMaskComponentSchema(
     labels=("subject_body", "eye_left", "eye_right", "swim_bladder"),
     required_labels=("subject_body", "eye_left", "eye_right", "swim_bladder"),
 )
+# Adult Danionella: both eyes are labelled in one channel (no left/right) and
+# the swim bladder as its two chambers.  This is a distinct schema, not an
+# extension of the v1 schemas.  ``eyes_both`` is the eye component itself; it is
+# deliberately not named ``eyes_union``, which for the v1 schemas is raw/model
+# output that refinement splits into ``eye_left``/``eye_right``.  There is no
+# single ``swim_bladder`` component.
+SUBJECT_V1_EYES_ROSTRAL_CAUDAL_COMPONENT_SCHEMA = SubjectMaskComponentSchema(
+    schema_id="subject_v1_eyes_rostral_caudal",
+    schema_version=1,
+    labels=(
+        "subject_body",
+        "eyes_both",
+        "swim_bladder_rostral",
+        "swim_bladder_caudal",
+    ),
+    required_labels=(
+        "subject_body",
+        "eyes_both",
+        "swim_bladder_rostral",
+        "swim_bladder_caudal",
+    ),
+)
 SUBJECT_MASK_COMPONENT_SCHEMAS = {
     schema.schema_id: schema
     for schema in (
         SUBJECT_V1_UNION_COMPONENT_SCHEMA,
         SUBJECT_V1_LR_COMPONENT_SCHEMA,
+        SUBJECT_V1_EYES_ROSTRAL_CAUDAL_COMPONENT_SCHEMA,
     )
 }
+# Named schemas an editable ``refined_subject_masks_runs`` run may declare as
+# its full label set.  ``subject_v1_union`` is deliberately absent: for the v1
+# schemas ``eyes_union`` is raw/model output, not a refined eye authority.
+REFINED_SUBJECT_MASK_COMPONENT_SCHEMAS = (
+    SUBJECT_V1_LR_COMPONENT_SCHEMA,
+    SUBJECT_V1_EYES_ROSTRAL_CAUDAL_COMPONENT_SCHEMA,
+)
+
+
+def refined_subject_mask_component_schema_for_labels(
+    labels: tuple[str, ...] | list[str],
+) -> SubjectMaskComponentSchema | None:
+    """The named refined schema whose labels are exactly ``labels``, if any."""
+
+    normalized = tuple(str(label).strip() for label in labels)
+    for schema in REFINED_SUBJECT_MASK_COMPONENT_SCHEMAS:
+        if normalized == schema.labels:
+            return schema
+    return None
 
 
 def resolve_subject_mask_component_schema(

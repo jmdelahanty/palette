@@ -101,7 +101,8 @@ EMPTY = np.zeros_like(DISK)
 
 def test_the_names_are_the_contracts():
     assert sv.MARKED_ABSENT_ARRAY == "marked_absent"
-    assert sv.MARKED_ABSENT_COMPONENTS == ("eye_left", "eye_right", "swim_bladder")
+    assert sv.MARKED_ABSENT_COMPONENTS == (
+        "eye_left", "eye_right", "swim_bladder", "eyes_both", "swim_bladder_rostral", "swim_bladder_caudal")
     assert sv.MARKED_ABSENT_CONTRACT_ATTR == "marked_absent_contract"
     assert sv.MARKED_ABSENT_SCHEMA == "palette.refined_subject_mask_marked_absent.v1"
     # The recorded rule of every existing seeded store is not renamed.
@@ -127,7 +128,8 @@ def test_the_array_is_created_only_by_the_first_true_mark(store, policy):
     contract = group.attrs[sv.MARKED_ABSENT_CONTRACT_ATTR]
     assert contract["schema"] == sv.MARKED_ABSENT_SCHEMA and contract["array"] == "marked_absent"
     assert contract["components"] == LABELS and contract["rule"] == sv.MARKED_ABSENT_RULE
-    assert contract["markable_components"] == list(sv.MARKED_ABSENT_COMPONENTS)
+    # A subject_v1_lr run records its own markable parts, as before the new schema's names were added.
+    assert contract["markable_components"] == ["eye_left", "eye_right", "swim_bladder"]
     # The seed validity record of the run is untouched.
     assert group.attrs["seed_validity"]["export_rule"] == "supervised_where_seed_valid_or_edit_applied"
 
@@ -192,6 +194,19 @@ def test_the_single_row_writeback_clears_the_mark_of_the_row_it_draws(store):
     assert summary["status"] == "updated"
     terms = sv.refined_run_row_validity_terms(store, RUN, ["swim_bladder"])
     assert not terms.marked_absent[3, 0] and terms.edit_applied[3, 0] and terms.valid[3, 0]
+
+
+def test_the_single_row_writeback_refuses_a_malformed_stored_array_before_it_writes(store):
+    """Review of PR #666: this writer wrote the pixel and ``edit_applied`` and then raised."""
+
+    group = _run(store, "r+")
+    group.create_array(sv.MARKED_ABSENT_ARRAY, data=np.zeros((5, len(LABELS)), dtype=np.uint8))
+    before = _state(store)
+    with pytest.raises(sv.MarkedAbsentError, match="bool"):
+        review.write_refined_subject_mask_edit(
+            store, refined_run=RUN, component_name="eye_left", roi_index=2, mask=DISK,
+        )
+    assert _state(store) == before
 
 
 def test_a_metadata_sync_that_rewrites_unchanged_pixels_keeps_the_mark(store):
