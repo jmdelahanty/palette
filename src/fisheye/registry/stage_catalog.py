@@ -201,6 +201,19 @@ STAGE_SPECS: tuple[StageSpec, ...] = (
         artifact_families=("refined_subject_masks_runs",),
         description="Curated whole-subject mask instances.",
     ),
+    # Always selector-ineligible and never selected by a pointer, so it declares
+    # no invalidation edges and stays outside RECORDING_STATUS_STAGE_IDS.  Only
+    # the opt-in eye-angle quality gate reads it; a workflow profile that
+    # requires that gate declares the edge itself.
+    StageSpec(
+        id="subject_mask_quality",
+        depends_on=("refined_subject_masks",),
+        artifact_families=("subject_mask_quality_runs",),
+        description=(
+            "Immutable source-bound refined-mask diagnostics and usability "
+            "proposals."
+        ),
+    ),
     StageSpec(
         id="arena_assignment",
         aliases=("assign_ids",),
@@ -272,6 +285,20 @@ STAGE_SPECS: tuple[StageSpec, ...] = (
         description=(
             "Per-eye angle and vergence measurements from subject-shape eye "
             "geometry and its sealed canonical base-keypoint authority."
+        ),
+    ),
+    # Candidate-only family (see fisheye.shared.eye_geometry_run_contract): it
+    # has no selection contract yet, so it declares no invalidation edges and
+    # stays outside RECORDING_STATUS_STAGE_IDS.  eye_angles reads it only for
+    # method v7; a workflow profile that selects v7 declares that edge itself.
+    StageSpec(
+        id="eye_geometry",
+        depends_on=("refined_subject_masks",),
+        artifact_families=("analysis/eye_geometry_runs",),
+        category=DERIVED_ANALYSIS,
+        description=(
+            "Per-eye moment-equivalent ellipses from refined eye masks and "
+            "crop pixels."
         ),
     ),
     StageSpec(

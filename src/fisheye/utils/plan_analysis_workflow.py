@@ -21,6 +21,9 @@ from fisheye.analysis_workflows.execution_profiles import (
     workflow_execution_profile_ids,
 )
 from fisheye.analysis_workflows.dag import topological_order
+from fisheye.analysis_workflows.stage_method_admission import (
+    admit_declared_stage_method,
+)
 from fisheye.registry.stage_catalog import canonical_stage_id
 from fisheye.shared.json_safety import write_json_atomic
 
@@ -57,7 +60,11 @@ def build_availability(
     forced_unavailable: Iterable[str] = (),
     execution_profile_id: str = PRODUCTION_EXECUTION_PROFILE_ID,
 ) -> dict[str, StageAvailability]:
-    """Resolve all persisted workflow stages using metadata files only."""
+    """Resolve all persisted workflow stages without opening array payloads.
+
+    Only a profile that declares ``stage_methods`` reads beyond ``zarr.json``
+    metadata: see :mod:`fisheye.analysis_workflows.stage_method_admission`.
+    """
 
     execution_profile = resolve_workflow_execution_profile(execution_profile_id)
     unavailable = {canonical_stage_id(value) for value in forced_unavailable}
@@ -105,16 +112,25 @@ def build_availability(
                         + ", ".join(missing_dependencies)
                     ),
                 )
-                continue
-            if node.output_run_from is not None:
-                requested_run = dependency_runs[node.output_run_from]
-            statuses[stage_id] = discover_stage_availability(
+            else:
+                if node.output_run_from is not None:
+                    requested_run = dependency_runs[node.output_run_from]
+                statuses[stage_id] = discover_stage_availability(
+                    zarr_path,
+                    stage_id,
+                    requested_run=requested_run,
+                    dependency_runs=dependency_runs,
+                    run_scope=workflow.stage_run_scope(stage_id),
+                    execution_profile_id=execution_profile.profile_id,
+                )
+        if stage_id not in forced and stage_id in workflow.stage_methods:
+            # Also for a stage forced unavailable: --force-stage asks for a new
+            # run, which the declared method may have to refuse.
+            statuses[stage_id] = admit_declared_stage_method(
+                workflow,
                 zarr_path,
-                stage_id,
-                requested_run=requested_run,
-                dependency_runs=dependency_runs,
-                run_scope=workflow.stage_run_scope(stage_id),
-                execution_profile_id=execution_profile.profile_id,
+                statuses[stage_id],
+                statuses=statuses,
             )
     return statuses
 
