@@ -1249,3 +1249,91 @@ def test_whole_recording_planner_renders_this_recipe_only_when_selected(
     assert publishers
     for command_line in publishers:
         assert rb._recipe_args(command_line) == [CONN_ID]  # noqa: SLF001
+
+
+# --- Frozen bytes and kernel output (later recipes wrap this one) ------------
+
+# sha256 of the canonical JSON of the full persisted policy record.
+GOLDEN_CONNECTIVITY_POLICY_MANIFEST_DIGEST = (
+    "21e90eb8f65a65b67b5d712557d3b09d72d7aa17c877a60aef5b5c325ee9d8b1"
+)
+# sha256 over dtype string, shape and C-order bytes of each kernel output on
+# ``_frozen_block()``.
+GOLDEN_CONNECTIVITY_KERNEL_ARRAY_DIGESTS = {
+    "component_metric_values": (
+        "3d23f8a7be4bd5df79913a902335ddc66165ee37a63f36a74d0a0a17de1dfc1d"
+    ),
+    "component_metric_valid": (
+        "bd6b62428773905cb06dcc2a8e2d5dc27b59fcb862be0974aa2657ac6ae6f537"
+    ),
+    "observation_metric_values": (
+        "d0355de641b0716f3eff4e18a035c40e5adb8710ad25e3178442928077f32b5f"
+    ),
+    "observation_metric_valid": (
+        "3b34b08dde0bb74502196265b46ad437acb346864ee5fc39962a2a6ac9643b09"
+    ),
+    "component_quality_flags": (
+        "a5830b518be6cdc94afda066345974fd329a6a0d8cbd8b9bcb2bf3a832deb712"
+    ),
+    "observation_quality_flags": (
+        "2d729ce4d6d708eb4d20f97e2adf15da2dfb69341a0ac70406bac66b6876662d"
+    ),
+    "proposed_component_usable": (
+        "1f42cf78e905f7752f13e7453c2c67de601e3dc5b055219d6834d7fd6f96b7af"
+    ),
+    "proposed_observation_usable": (
+        "be5302163b7b246075c347fe7f17124a04f29a89cafb46d5b61f311d86aef8a4"
+    ),
+}
+
+
+def _frozen_block() -> np.ndarray:
+    """A fixed block: clean, fused, one eye empty, eye over the body edge,
+    body a wall line beside the organs, swim bladder absent, all organs
+    absent, body absent."""
+
+    empty = np.zeros((H, W), dtype=np.uint8)
+    clean = _row(_plane(BLOB_A), _plane(BLOB_B))
+    fused = _row(_plane(A_LEFT_HALF), _plane(A_RIGHT_HALF))
+    one_eye = _row(_plane(BLOB_A), empty)
+    over_edge = _row(_plane(BLOB_A), _plane(BLOB_B))
+    over_edge[BODY] = 0
+    over_edge[BODY, 2:22, 5:22] = 1  # left eye's first column is outside
+    wall = _row(_plane(BLOB_A), _plane(BLOB_B))
+    wall[BODY] = 0
+    wall[BODY, 22, 0:W] = 1
+    no_bladder = _row(_plane(BLOB_A), _plane(BLOB_B))
+    no_bladder[BLADDER] = 0
+    no_organs = _row(empty, empty)
+    no_organs[BLADDER] = 0
+    no_body = _row(_plane(BLOB_A), _plane(BLOB_B))
+    no_body[BODY] = 0
+    return _block(
+        clean, fused, one_eye, over_edge, wall, no_bladder, no_organs, no_body
+    )
+
+
+def _kernel_array_digests(payload) -> dict[str, str]:  # noqa: ANN001
+    import hashlib
+
+    digests = {}
+    for path, values in payload.as_arrays().items():
+        array = np.ascontiguousarray(values)
+        digest = hashlib.sha256()
+        digest.update(f"{array.dtype.str}|{array.shape}|".encode())
+        digest.update(array.view(np.uint8).tobytes())
+        digests[path] = digest.hexdigest()
+    return digests
+
+
+def test_connectivity_policy_record_and_kernel_output_are_frozen() -> None:
+    policy = SubjectV1LrEyePairConnectivityQualityPolicy()
+    assert policy.policy_digest == GOLDEN_CONNECTIVITY_POLICY_DIGEST
+    assert canonical_json_sha256(policy.as_manifest()) == (
+        GOLDEN_CONNECTIVITY_POLICY_MANIFEST_DIGEST
+    )
+    assert eye_pair_connectivity_quality_profile_for_policy(policy).profile_digest == (
+        GOLDEN_CONNECTIVITY_PROFILE_DIGEST
+    )
+    payload = _compute(_frozen_block())
+    assert _kernel_array_digests(payload) == GOLDEN_CONNECTIVITY_KERNEL_ARRAY_DIGESTS
