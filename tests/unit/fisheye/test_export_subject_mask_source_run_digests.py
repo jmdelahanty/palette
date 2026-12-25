@@ -188,17 +188,22 @@ def test_a_refined_dense_source_records_one_valid_entry(tmp_path: Path, refined:
         f"{REFINED}/source_refined_row_ids",
         f"{REFINED}/target_valid_channels",
     ]
-    assert source["images"]["absent"] == []
-    assert [(entry["path"], entry["name"], entry["present"]) for entry in source["labels"]["attributes"]] == [
-        ("", "dataset_id", True),
-        # What the rule for rows without named crop pixels asks of the crop run: its compression
-        # record, its strict manifest, who wrote its pixels.
+    # The rows left out for their crop pixels are left out of the images too: what the rule looked
+    # for in the crop run is in both parts.
+    assert source["images"]["absent"] == [f"{CROP}/pixel_source_codes", f"{CROP}/roi_coordinates_full"]
+    # What the rule asks of the crop run: its compression record, its strict manifest, who wrote
+    # its pixels.
+    crop_attributes = [
         (CROP, "acquisition_encoder_contract", False),
         (CROP, "roi_pixel_provider", False),
         (CROP, "run_manifest", False),
         (CROP, "source_crop_compression", False),
         (CROP, "source_pixels", False),
         (CROP, "training_materialization_provider", False),
+    ]
+    assert [(entry["path"], entry["name"], entry["present"]) for entry in source["labels"]["attributes"]] == [
+        ("", "dataset_id", True),
+        *crop_attributes,
         (REFINED, "component_review_statuses", True),
         (REFINED, "label_schema_id", True),
         (REFINED, "marked_absent_contract", False),
@@ -209,6 +214,7 @@ def test_a_refined_dense_source_records_one_valid_entry(tmp_path: Path, refined:
     ]
     # The crop run was the mask run's own: what named it decides the images too.
     assert [(entry["path"], entry["name"], entry["value"]) for entry in source["images"]["attributes"]] == [
+        *((path, name, None) for path, name, _present in crop_attributes),
         (REFINED, "source_crop_run", "crop_001"),
     ]
     assert {key: source[key] for key in (
@@ -296,7 +302,8 @@ def test_a_named_run_does_not_depend_on_latest(tmp_path: Path, refined: Path) ->
     (source,) = _record(export)["sources"]
     assert _attribute(source["labels"], "refined_subject_masks_runs", "latest") is None
     assert _attribute(source["labels"], REFINED, "source_crop_run") is None
-    assert source["images"]["attributes"] == []
+    # Nothing chose the crop run; of it, only what the rule for rows without named pixels asked.
+    assert {entry["path"] for entry in source["images"]["attributes"]} == {CROP}
     root = _open(refined, "r+")
     root["refined_subject_masks_runs"].create_group("refined_subject_masks_002")
     root["refined_subject_masks_runs"].attrs["latest"] = "refined_subject_masks_002"

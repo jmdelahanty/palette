@@ -542,6 +542,11 @@ class UnnamedCropRowExclusion:
     crop_rule: Optional[str]
     resolved: bool
     not_resolved_reason: Optional[str] = None
+    # The crop run's own excluded rows, one bool per stored crop row, when
+    # rows are excluded; ``None`` otherwise. ``excluded_rows`` is this in the
+    # mask run's row order. For a reader that takes pixels by crop row (the
+    # merged export pairs mask row ``i`` with crop row ``i``).
+    crop_excluded_rows: Optional[np.ndarray] = None
 
     def record(self) -> dict[str, Any]:
         """What a reader records beside its rule; empty when no row is excluded."""
@@ -764,6 +769,7 @@ def rows_excluded_for_unnamed_crop_pixels(
                 excluded_rows=excluded, excluded_row_count=int(np.count_nonzero(excluded)),
                 excluded_row_reasons=dict(found["excluded_row_reasons"]),
                 crop_run=crop_run, crop_rule=str(found["rule"]), resolved=True,
+                crop_excluded_rows=np.array(found["excluded_rows"], dtype=bool, copy=True),
             )
         reason = (
             f"crop_runs/{crop_run} excludes {int(found['excluded_row_count'])} of its "

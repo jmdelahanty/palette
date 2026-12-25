@@ -1,0 +1,348 @@
+"""Merged training exports leave out the rows whose crop pixels have no named format.
+
+Maintainer decision 2026-12-24 (``docs/training_data_workflow.md``, "unnamed
+rows stay out of merged training exports"): in a crop run that names its rows
+one by one, a row that is not named (a full-frame fallback row, or a
+crop-video row whose own evidence contradicts its code) is not exported, with
+whatever label was written on it. The rule is
+``crop_consumer.crop_run_rows_excluded_for_unnamed_pixels``; a crop run with
+no named row excludes nothing.
+
+Everything here goes through the real exporters, the real check command
+(``fisheye.utils.check_training_export_source_digests``) and crop runs with
+fallback rows made by the fixtures of the pixel-naming tests.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import zarr
+
+from fisheye.shared import subject_mask_seed_validity as sv
+from fisheye.shared import training_export_source_digest as sd
+from fisheye.shared.training_selection_digest import EXPORT_SOURCE_DIGESTS_KEY
+from fisheye.shared.training_zarr_helpers import ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY
+from fisheye.shared.zarr.crop_consumer import CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE
+from fisheye.utils import check_training_export_source_digests as check
+from fisheye.utils import export_subject_mask_training_zarr as mask_export
+from tests.unit.fisheye import _promptable_seed_fixtures as fx
+from tests.unit.fisheye.test_export_subject_mask_seed_validity import _approve_all, _editable
+from tests.unit.fisheye.test_row_validity_excludes_unnamed_crop_rows import _draw, _hybrid_seeded
+from tests.unit.fisheye.test_subject_mask_marked_absent import _unseeded_editable
+from tests.unit.fisheye.test_subject_mask_seed_row_naming import NAMED, ROWS, UNNAMED, _hybrid_store, _sealed, _seed
+
+CROP = f"crop_runs/{fx.CROP_RUN}"
+RUN = "refined_seed_001"
+REFINED = f"refined_subject_masks_runs/{RUN}"
+FALLBACK = fx.FALLBACK_ROW_REASON
+# The arrays of a merged mask export with one entry per exported row.
+MASK_ROW_ARRAYS = (
+    "crop_runs/export_run/roi_images", "crop_runs/export_run/bbox_norm_coords",
+    "crop_runs/export_run/crop_bbox_norm_coords", "crop_runs/export_run/frame_indices",
+    "crop_runs/export_run/detection_source", "subject_mask_runs/export_run/masks_roi",
+    "subject_mask_runs/export_run/target_valid_channels", "source_index/source_dataset_idx",
+    "source_index/source_frame_idx", "source_index/source_roi_idx", "source_index/source_refined_row_ids",
+    "source_index/source_detect_row_index", "source_index/label_origin_codes",
+    "source_index/supervision_mode_codes",
+)
+
+
+def _open(path: Path, mode: str = "r") -> zarr.Group:
+    return zarr.open_group(str(path), mode=mode, use_consolidated=False)
+
+
+def _distinct_rows(store: Path) -> None:
+    """Give every crop row its own pixels and box, so a wrong row shows."""
+
+    crop = _open(store, "r+")[CROP]
+    rng = np.random.default_rng(7)
+    crop["roi_images"][:] = rng.integers(0, 255, size=crop["roi_images"].shape, dtype=np.uint8)
+    crop["bbox_norm_coords"][:] = rng.uniform(0.1, 0.9, size=crop["bbox_norm_coords"].shape).astype(np.float32)
+
+
+def _reviewed_hybrid(tmp_path: Path, *, unnamed=UNNAMED) -> Path:
+    """An approved editable run made from a v4 seed, on a hybrid crop run whose rows ``unnamed`` are fallback rows."""
+
+    if list(unnamed) == UNNAMED:
+        store = _hybrid_seeded(tmp_path)
+    else:
+        store = _hybrid_store(tmp_path / "rec_training.zarr", unnamed=unnamed)
+        _seed(store, tmp_path, **_sealed(unnamed=unnamed))
+        root = _open(store, "r+")
+        root.attrs.update({"dataset_id": "rec_seed", "session_uuid": "rec_seed"})
+        if "bbox_norm_coords" not in root[CROP]:
+            root[CROP].create_array("bbox_norm_coords", data=np.zeros((ROWS, 4), dtype=np.float32))
+    _distinct_rows(store)
+    _editable(store)
+    _approve_all(store)
+    return store
+
+
+def _mask_export(store: Path, out: Path, *, run: str = RUN, **options) -> Path:
+    mask_export.export_merged_subject_mask_training_zarr(
+        store, out, run_name="export_run", overwrite=True, source_stage_group="refined_subject_masks_runs",
+        subject_run=run, subject_label_schema="subject_v1_lr", **options)
+    assert mask_export.validate_merged_subject_mask_training_zarr(out, expected_label_schema_id="subject_v1_lr")
+    return out
+
+
+def _training_export(out: Path) -> dict:
+    return dict(_open(out).attrs["training_export"])
+
+
+def _statuses(out: Path) -> list[str]:
+    return [source["status"] for source in check.check_training_export_source_digests(out)["sources"]]
+
+
+# --- the mask export -------------------------------------------------------------------
+
+
+def test_a_mask_drawn_on_a_fallback_row_after_approval_is_not_exported(tmp_path: Path) -> None:
+    store = _reviewed_hybrid(tmp_path)
+    drawn = _draw(store, UNNAMED[0])  # written after the part was approved
+    source = _open(store)
+    assert bool(source[f"{REFINED}/edit_applied"][UNNAMED[0], 0])
+    assert int(np.asarray(source[f"{REFINED}/masks_roi"][UNNAMED[0], 0]).sum()) == int(drawn.sum()) > 0
+
+    out = _mask_export(store, tmp_path / "out.zarr")
+    export = _open(out)
+    # Every per-row array holds the named rows only, in stored order.
+    for name in MASK_ROW_ARRAYS:
+        assert int(export[name].shape[0]) == len(NAMED), name
+    assert np.asarray(export["source_index/source_roi_idx"][:]).tolist() == NAMED
+    assert np.asarray(export["source_index/source_dataset_idx"][:]).tolist() == [0] * len(NAMED)
+    assert np.asarray(export["crop_runs/export_run/frame_indices"][:]).tolist() == list(range(len(NAMED)))
+    # The rows written are the source's named rows: images, boxes, masks, frames, row identity.
+    np.testing.assert_array_equal(export["crop_runs/export_run/roi_images"][:], source[f"{CROP}/roi_images"][:][NAMED])
+    np.testing.assert_array_equal(
+        export["crop_runs/export_run/bbox_norm_coords"][:], source[f"{CROP}/bbox_norm_coords"][:][NAMED])
+    np.testing.assert_array_equal(
+        export["subject_mask_runs/export_run/masks_roi"][:],
+        (np.asarray(source[f"{REFINED}/masks_roi"][:]) > 0).astype(np.uint8)[NAMED])
+    np.testing.assert_array_equal(
+        export["source_index/source_frame_idx"][:], np.asarray(source[f"{CROP}/frame_indices"][:])[NAMED])
+    # The drawn mask is nowhere in the export, and its validity is not either.
+    written = sv.refined_run_row_validity_terms(store, RUN).valid
+    assert bool(written[UNNAMED[0], 0])  # what was written says the cell is valid
+    np.testing.assert_array_equal(export["subject_mask_runs/export_run/target_valid_channels"][:], written[NAMED])
+    total = sum(int(np.asarray(export[name][:]).shape[0]) for name in ("splits/train_indices", "splits/val_indices",
+                                                                       "splits/test_indices"))
+    assert total == len(NAMED)
+
+
+def test_the_mask_export_says_which_rows_it_left_out_and_why(tmp_path: Path) -> None:
+    store = _reviewed_hybrid(tmp_path)
+    training_export = _training_export(_mask_export(store, tmp_path / "out.zarr"))
+    assert training_export[ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY] == [{
+        "source_index": 0,
+        "source_crop_run": fx.CROP_RUN,
+        "rule": CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE,
+        "crop_row_count": ROWS,
+        "excluded_row_count": len(UNNAMED),
+        "excluded_row_reasons": {FALLBACK: len(UNNAMED)},
+        "excluded_rows": UNNAMED,
+        "left_out_row_count": len(UNNAMED),
+        "left_out_rows": UNNAMED,
+    }]
+    # Said once: the validity rule of the rows exported carries no exclusion.
+    (seeded,) = training_export["seed_validity"]
+    assert seeded["rule"] == sv.EXPORT_RULE and "rows_excluded_for_unnamed_crop_pixels" not in seeded
+    (record,) = training_export[sd.SOURCE_RUN_DIGESTS_KEY]["sources"]
+    assert record["row_validity_rule"] == sv.EXPORT_RULE
+    # The same record is in the run provenance of both export runs.
+    for run in ("crop_runs/export_run", "subject_mask_runs/export_run"):
+        params = _open(tmp_path / "out.zarr")[run].attrs["run_provenance"]["params"]
+        assert params[ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY] == training_export[ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY]
+
+
+@pytest.mark.parametrize("unnamed", [[], list(range(ROWS))], ids=["every row named", "no row named"])
+def test_a_crop_run_that_names_every_row_or_none_exports_every_row_and_records_nothing(
+    tmp_path: Path, unnamed
+) -> None:
+    """A run with no named row excludes nothing: most crop runs made before pixel formats were named."""
+
+    store = _hybrid_store(tmp_path / "rec_training.zarr", unnamed=[])
+    _seed(store, tmp_path, **_sealed(unnamed=[]))
+    if unnamed:
+        fx.mark_fallback_rows(store, unnamed)  # every row a fallback row: the run names no row
+    _unseeded_editable(store)  # a reviewed run that was never seeded
+    _approve_all(store, "refined_older")
+    root = _open(store, "r+")
+    root.attrs.update({"dataset_id": "rec_plain", "session_uuid": "rec_plain"})
+    if "bbox_norm_coords" not in root[CROP]:
+        root[CROP].create_array("bbox_norm_coords", data=np.zeros((ROWS, 4), dtype=np.float32))
+    from fisheye.shared.zarr.crop_consumer import crop_run_row_pixel_sources
+
+    assert crop_run_row_pixel_sources(root[CROP], run_id=fx.CROP_RUN)["named_row_count"] == ROWS - len(unnamed)
+    out = _mask_export(store, tmp_path / "out.zarr", run="refined_older")
+    export = _open(out)
+    assert np.asarray(export["source_index/source_roi_idx"][:]).tolist() == list(range(ROWS))
+    assert ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY not in _training_export(out)
+    assert _statuses(out) == ["unchanged"]
+
+
+def test_two_sources_keep_their_rows_apart_when_one_leaves_rows_out(tmp_path: Path) -> None:
+    (tmp_path / "a").mkdir(), (tmp_path / "b").mkdir()
+    first = _reviewed_hybrid(tmp_path / "a")
+    second = _reviewed_hybrid(tmp_path / "b", unnamed=[])
+    _open(second, "r+").attrs.update({"dataset_id": "rec_other", "session_uuid": "rec_other"})
+    out = tmp_path / "out.zarr"
+    mask_export.export_merged_subject_mask_training_zarr_from_sources(
+        source_specs=[mask_export.SubjectMergeSourceSpec(path, subject_run=RUN,
+                                                         stage_group="refined_subject_masks_runs")
+                      for path in (first, second)],
+        out_zarr=out, subject_label_schema="subject_v1_lr", run_name="export_run",
+    )
+    export = _open(out)
+    assert np.asarray(export["source_index/source_dataset_idx"][:]).tolist() == [0] * len(NAMED) + [1] * ROWS
+    assert np.asarray(export["source_index/source_roi_idx"][:]).tolist() == NAMED + list(range(ROWS))
+    np.testing.assert_array_equal(
+        export["crop_runs/export_run/roi_images"][:],
+        np.concatenate([_open(first)[f"{CROP}/roi_images"][:][NAMED], _open(second)[f"{CROP}/roi_images"][:]]))
+    (left_out,) = _training_export(out)[ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY]
+    assert (left_out["source_index"], left_out["left_out_rows"]) == (0, UNNAMED)
+    assert _statuses(out) == ["unchanged", "unchanged"]
+    assert mask_export.compare_export_with_sources(out, [first, second])["equal"] is True
+
+
+def test_the_source_record_holds_what_decided_the_rows_and_the_check_sees_each_change(
+    tmp_path: Path, capsys
+) -> None:
+    store = _reviewed_hybrid(tmp_path)
+    out = _mask_export(store, tmp_path / "out.zarr")
+    (record,) = _training_export(out)[sd.SOURCE_RUN_DIGESTS_KEY]["sources"]
+    label_arrays = {entry["path"]: entry for entry in record["labels"]["arrays"]}
+    # The crop run's per-row evidence, whole and as stored; the crop run is a label run.
+    for name in ("pixel_source_codes", "fallback_reason_codes", "source_crop_meta_row_indices",
+                 "source_crop_video_frame_indices", "source_crop_local_frame_ids"):
+        assert label_arrays[f"{CROP}/{name}"]["rows"] == "all", name
+        assert label_arrays[f"{CROP}/{name}"]["shape"] == [ROWS], name
+    # Masks and crops are read and digested whole (the rows left out with the rest); no part selects rows.
+    assert label_arrays[f"{REFINED}/masks_roi"]["shape"][0] == ROWS
+    assert record["images"]["arrays"][0]["shape"][0] == ROWS
+    assert record["labels"]["selected_rows"] is None and record["images"]["selected_rows"] is None
+    # What the rule asked of the crop run decides the image rows too: it is in both parts.
+    for part in sd.PARTS:
+        names = {entry["name"] for entry in record[part]["attributes"] if entry["path"] == CROP}
+        assert {"training_materialization_provider", "source_pixels", "acquisition_encoder_contract",
+                "pixel_source_code_map", "pixel_verification", "run_manifest"} <= names, part
+    assert _statuses(out) == ["unchanged"]
+    assert check.main(["--export", str(out)]) == 0
+    capsys.readouterr()
+
+    def changed(edit) -> list[str]:
+        """The statuses after ``edit`` of the crop run, which is then undone."""
+
+        crop = _open(store, "r+")[CROP]
+        saved = {name: np.asarray(crop[name][:]) for name in crop.array_keys() if crop[name].ndim == 1}
+        attrs = dict(crop.attrs)
+        edit(crop)
+        try:
+            exit_code = check.main(["--export", str(out)])
+            printed = capsys.readouterr().out
+            assert exit_code != 0 and "unchanged" not in printed.splitlines()[-1], printed
+            return _statuses(out)
+        finally:
+            for name, values in saved.items():
+                crop[name][:] = values
+            crop.attrs.clear()
+            crop.attrs.update(attrs)
+
+    def becomes_fallback(crop) -> None:  # a named row would now be left out
+        crop["pixel_source_codes"][NAMED[0]] = 1
+
+    def becomes_crop_video(crop) -> None:  # a row left out would now be exported
+        row = UNNAMED[0]
+        crop["pixel_source_codes"][row] = 0
+        crop["fallback_reason_codes"][row] = 0
+        for name in ("source_crop_meta_row_indices", "source_crop_video_frame_indices",
+                     "source_crop_local_frame_ids"):
+            crop[name][row] = 5
+
+    def contradicts_its_code(crop) -> None:  # a named row whose own evidence no longer agrees
+        crop["fallback_reason_codes"][NAMED[1]] = 2
+
+    def loses_its_evidence(crop) -> None:  # no row would be named, so none would be left out
+        del crop.attrs["pixel_verification"]
+
+    # The per-row evidence is among the label arrays: a changed value is a label change.
+    for edit in (becomes_fallback, becomes_crop_video, contradicts_its_code):
+        assert changed(edit) == ["labels_changed"], edit.__name__
+    # An attribute the rule asked for is in both parts: it decides the image rows as well.
+    assert changed(loses_its_evidence) == ["labels_and_images_changed"]
+    # Undone: unchanged again, by the same command.
+    assert _statuses(out) == ["unchanged"] and check.main(["--export", str(out)]) == 0
+
+
+def test_a_change_to_a_row_that_was_left_out_is_a_change_of_what_was_read(tmp_path: Path) -> None:
+    """The rows left out are read and digested with the rest, so the record errs on the side of saying so."""
+
+    store = _reviewed_hybrid(tmp_path)
+    out = _mask_export(store, tmp_path / "out.zarr")
+    root = _open(store, "r+")
+    root[f"{CROP}/roi_images"][UNNAMED[0], 0, 0] ^= 1
+    assert _statuses(out) == ["images_changed"]
+    _draw(store, UNNAMED[1])
+    assert _statuses(out) == ["labels_and_images_changed"]
+    # The export itself still holds what its sources give for the rows it exports.
+    assert mask_export.compare_export_with_sources(out, [store])["equal"] is True
+
+
+def test_the_comparison_with_the_sources_follows_the_rows_that_remain(tmp_path: Path) -> None:
+    store = _reviewed_hybrid(tmp_path)
+    out = _mask_export(store, tmp_path / "out.zarr")
+    assert mask_export.compare_export_with_sources(out, [store]) == {
+        "equal": True, "problems": [], "sources": [{"dataset_id": "rec_seed", "equal": True}]}
+    # A crop pixel of an exported row changes: the comparison names the source.
+    _open(store, "r+")[f"{CROP}/roi_images"][NAMED[1], 0, 0] ^= 1
+    result = mask_export.compare_export_with_sources(out, [store])
+    assert result["equal"] is False and any("crop images differ" in line for line in result["problems"])
+    _open(store, "r+")[f"{CROP}/roi_images"][NAMED[1], 0, 0] ^= 1
+    # One more fallback row: the source now gives fewer rows than the export holds.
+    _open(store, "r+")[f"{CROP}/pixel_source_codes"][NAMED[0]] = 1
+    result = mask_export.compare_export_with_sources(out, [store])
+    assert result["equal"] is False and any(f"has {len(NAMED) - 1} rows" in line for line in result["problems"])
+
+
+def test_a_recorded_selection_covers_the_rows_exported_and_not_the_rows_left_out(tmp_path: Path) -> None:
+    store = _reviewed_hybrid(tmp_path)
+    out = tmp_path / "out.zarr"
+    mask_export.export_merged_subject_mask_training_zarr(
+        store, out, run_name="export_run", source_stage_group="refined_subject_masks_runs", subject_run=RUN,
+        subject_label_schema="subject_v1_lr", record_source_selection=True,
+    )
+    training_export = _training_export(out)
+    (selection,) = training_export[EXPORT_SOURCE_DIGESTS_KEY]
+    (covered,) = selection["coverage"]["runs"]
+    assert covered["rows"] == NAMED
+    assert sorted(row for rows in covered["splits"].values() for row in rows) == NAMED
+    assert np.asarray(_open(out)["source_index/source_roi_idx"][:]).tolist() == NAMED
+    # The digest is the one of exactly those rows, taken from the store.
+    from fisheye.shared.training_selection_digest import training_selection_digest
+
+    again = training_selection_digest(
+        store, dataset_id="rec_seed", target_label_schema_id="subject_v1_lr",
+        runs=[{"refined_run": RUN, "rows": NAMED, "splits": covered["splits"]}])
+    assert again["tree_sha256"] == selection["tree_sha256"]
+    # A label written to a row that was left out does not change it; one on an exported row does.
+    _draw(store, UNNAMED[0])
+    unchanged = training_selection_digest(
+        store, dataset_id="rec_seed", target_label_schema_id="subject_v1_lr",
+        runs=[{"refined_run": RUN, "rows": NAMED, "splits": covered["splits"]}])
+    assert unchanged["tree_sha256"] == selection["tree_sha256"]
+    assert training_export[ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY][0]["left_out_rows"] == UNNAMED
+
+
+def test_a_run_whose_rows_are_not_its_crop_rows_in_order_is_refused_when_rows_are_left_out(tmp_path: Path) -> None:
+    """The export pairs mask row i with crop row i; the exclusion follows ``source_crop_row_ids``."""
+
+    store = _reviewed_hybrid(tmp_path)
+    ids = _open(store, "r+")[f"{REFINED}/source_crop_row_ids"]
+    assert np.asarray(ids[:]).tolist() == list(range(ROWS))
+    ids[:] = np.asarray([1, 0, 2, 3, 4], dtype=ids.dtype)  # rows 0 and 1 swapped
+    with pytest.raises(ValueError, match="cannot be matched to the crop images it copies"):
+        _mask_export(store, tmp_path / "out.zarr")
+

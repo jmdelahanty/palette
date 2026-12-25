@@ -297,14 +297,24 @@ def test_the_export_does_not_supervise_a_drawn_unnamed_row(tmp_path) -> None:
     expected = seed_valid.copy()
     expected[NAMED[1], BLADDER] = True
     assert not expected[UNNAMED].any()
-    _same(target_valid, expected)
-    (record,) = _open(tmp_path / "out.zarr").attrs["training_export"]["seed_validity"]
-    assert record["rule"] == f"{sv.EXPORT_RULE}+{SUFFIX}"
-    assert record["rows_excluded_for_unnamed_crop_pixels"] == {
-        "rule": CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE, "crop_run": fx.CROP_RUN,
-        "excluded_row_count": len(UNNAMED), "excluded_row_reasons": {fx.FALLBACK_ROW_REASON: len(UNNAMED)},
+    # The export leaves the unnamed rows out altogether (the export owner's change): the rows it
+    # holds are the named ones, with the validity that was written on them.
+    out = _open(tmp_path / "out.zarr")
+    assert np.asarray(out["source_index/source_roi_idx"][:]).tolist() == NAMED
+    _same(target_valid, expected[NAMED])
+    (record,) = out.attrs["training_export"]["seed_validity"]
+    # No exported row is excluded, so the rule of the exported rows carries no suffix; the rows
+    # left out are recorded once, in the export's own record.
+    assert record["rule"] == sv.EXPORT_RULE
+    assert "rows_excluded_for_unnamed_crop_pixels" not in record
+    (left_out,) = out.attrs["training_export"]["rows_left_out_for_unnamed_pixels"]
+    assert left_out == {
+        "source_index": 0, "source_crop_run": fx.CROP_RUN, "rule": CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE,
+        "crop_row_count": ROWS, "excluded_row_count": len(UNNAMED),
+        "excluded_row_reasons": {fx.FALLBACK_ROW_REASON: len(UNNAMED)}, "excluded_rows": UNNAMED,
+        "left_out_row_count": len(UNNAMED), "left_out_rows": UNNAMED,
     }
-    assert record["unsupervised_rows_by_channel"]["subject_body"] == int((~expected[:, BODY]).sum())
+    assert record["unsupervised_rows_by_channel"]["subject_body"] == int((~expected[NAMED][:, BODY]).sum())
 
 
 def test_an_export_without_excluded_rows_records_what_it_recorded(tmp_path) -> None:
@@ -339,10 +349,13 @@ def test_an_unseeded_reviewed_run_on_a_crop_run_with_fallback_rows_loses_those_r
     assert sv.refined_run_row_validity_terms(store, "refined_older") is None
 
     _approve_all(store, "refined_older")
-    _same(_export_valid(store, tmp_path / "out.zarr", run="refined_older"), expected)
-    (record,) = _open(tmp_path / "out.zarr").attrs["training_export"]["seed_validity"]
-    assert record["rule"] == SUFFIX
-    assert record["rows_excluded_for_unnamed_crop_pixels"]["excluded_row_count"] == len(UNNAMED)
+    # The export leaves those rows out; the rows it holds are unrestricted, as for any run that
+    # was never seeded, so it carries no seed-validity record.
+    _same(_export_valid(store, tmp_path / "out.zarr", run="refined_older"), expected[NAMED])
+    training_export = _open(tmp_path / "out.zarr").attrs["training_export"]
+    assert "seed_validity" not in training_export
+    (left_out,) = training_export["rows_left_out_for_unnamed_pixels"]
+    assert left_out["excluded_row_count"] == len(UNNAMED) and left_out["left_out_rows"] == UNNAMED
 
 
 def test_rows_are_matched_through_source_crop_row_ids(tmp_path) -> None:
@@ -656,8 +669,8 @@ def test_the_export_takes_the_exclusion_from_the_crop_run_whose_pixels_it_export
         tmp_path, monkeypatch, store, subject_run=RUN, crop_run=fx.CROP_RUN)
     assert not any(arrays.values()) and not any(attributes.values())
     assert guard._attribute(source["labels"], f"refined_subject_masks_runs/{RUN}", "source_crop_run") is None
-    (record,) = _open(tmp_path / "traced_out.zarr").attrs["training_export"]["seed_validity"]
-    assert record["rows_excluded_for_unnamed_crop_pixels"]["excluded_row_count"] == len(UNNAMED)
+    (record,) = _open(tmp_path / "traced_out.zarr").attrs["training_export"]["rows_left_out_for_unnamed_pixels"]
+    assert record["excluded_row_count"] == len(UNNAMED) and record["source_crop_run"] == fx.CROP_RUN
 
 
 def test_a_given_crop_group_is_read_in_place_of_source_crop_run(tmp_path) -> None:
