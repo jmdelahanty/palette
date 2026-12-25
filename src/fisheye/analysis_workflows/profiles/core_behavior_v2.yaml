@@ -27,7 +27,7 @@ stage_methods:
     method_version: eye_angle_analysis.v7
     mask_quality_gate: required
   eye_geometry:
-    recipe_id: darkness_weighted_second_moments_in_refined_mask_v1
+    recipe_id: darkness_weighted_second_moments_in_refined_mask_v2
   subject_mask_quality:
     recipe_id: subject_v1_lr_eye_pair_connectivity_observation_local
     recipe_version: "1"
