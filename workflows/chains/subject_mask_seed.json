@@ -4,6 +4,8 @@
   "task_keys": [
     "training_zarr",
     "crop_run",
+    "crop_pixel_contract",
+    "crop_source_compression",
     "seed_intermediate",
     "seed_run",
     "seed_run_path",
@@ -62,6 +64,8 @@
         "-m", "fisheye.segmentation.seed_subject_masks_promptable",
         "{task.training_zarr}",
         "--crop-run", "{task.crop_run}",
+        "--crop-pixel-contract", "{task.crop_pixel_contract}",
+        "--crop-source-compression", "{task.crop_source_compression}",
         "--run-name", "{task.seed_run}",
         "--intermediate", "{task.seed_intermediate}",
         "--model-run-id", "{task.model_run_id}",
@@ -78,7 +82,8 @@
         "task_keys": [
           "training_zarr", "seed_run", "crop_run", "model_run_id", "model_weights_sha256",
           "model_status_at_seal", "score_threshold", "part_outside_body_max_fraction",
-          "model_base_weights_sha256", "sam3_identity_sha256", "prompt_recipe_id", "seed_intermediate"
+          "model_base_weights_sha256", "sam3_identity_sha256", "prompt_recipe_id", "seed_intermediate",
+          "crop_pixel_contract", "crop_source_compression"
         ]
       }
     },

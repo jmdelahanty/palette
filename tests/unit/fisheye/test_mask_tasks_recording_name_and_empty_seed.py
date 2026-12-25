@@ -42,6 +42,7 @@ def _seeded_store(tmp_path, monkeypatch, *, one_eye_rows=()):
     chain_fixtures._seed_review(store)
     chain_fixtures._review_and_accept(store, monkeypatch)
     chain_fixtures._add_crops(store, tmp_path)
+    fx.declare_pixel_contract(store, chain_fixtures.CROP_RUN)  # the seed writer needs a named contract
     crop = zarr.open_group(str(store), mode="r", use_consolidated=False)["crop_runs"][chain_fixtures.CROP_RUN]
     rows, size = int(crop["roi_images"].shape[0]), int(crop["roi_images"].shape[1])
     body, bladder = _disk((7, 8), 7, size), _disk((4, 8), 1.5, size)

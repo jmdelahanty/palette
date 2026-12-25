@@ -11,6 +11,8 @@ import zarr
 from fisheye.flow import probes
 from fisheye.segmentation import seed_subject_masks_promptable as seed_mod
 from fisheye.segmentation.subject_mask_seed_validation import (
+    SEED_METHOD,
+    SEED_METHODS_WITHOUT_CROP_SOURCE,
     SEED_REASON_CODES,
     SubjectMaskSeedValidationError,
     validate_subject_mask_seed_run,
@@ -109,7 +111,20 @@ def test_the_run_is_complete_bound_to_its_model_and_selector_ineligible(seeded):
     assert binding["model_status_at_seal"] == "awaiting_promotion"
     assert binding["prompt_recipe_id"] == fx.RECIPE and binding["score_threshold"] == 0.5
     assert binding["part_outside_body_max_fraction"] == 0.2
-    assert binding["seed_method"] == attrs["method"] == "promptable_subject_mask_seed_v3"
+    assert binding["seed_method"] == attrs["method"] == "promptable_subject_mask_seed_v4"
+    # The crop source is read and recorded even when no sealed value was given.
+    assert attrs["seed_crop_source"] == {
+        "schema": "palette.subject_mask_seed_crop_source.v1",
+        "crop_run": fx.CROP_RUN,
+        "pixel_contract": fx.PIXEL_CONTRACT,
+        "pixel_contract_source": "declared_roi_pixel_contract",
+        "crop_source_compression": json.loads(fx.NOT_RECORDED_COMPRESSION_JSON),
+        "model_trained_on_compression": "not_recorded_by_model_registration",
+        "compression_note": ("the store's crop run records no compression for its crops; the model "
+                             "registration records no compression for its training crops"),
+        "compared_to_sealed_task": False,
+    }
+    assert attrs["run_provenance"]["params"]["crop_source"] == attrs["seed_crop_source"]
     assert binding["eye_rule_limits"] == {"eyes_overlap_max_iou": 0.05, "heading_min_separation_ratio": 1.4,
                                           "eye_axis_max_deviation_deg": 20.0, "heading_min_body_lead": 0.3}
     assert attrs["eye_assignment"]["assignment_method"] == "subject_eye_instances_mask_heading_assignment_v2"
@@ -159,6 +174,8 @@ def test_a_row_signature_mismatch_is_refused(store, intermediate):
 
 def test_the_command_line_exit_codes(store, intermediate, capsys):
     argv = [str(store), "--crop-run", fx.CROP_RUN, "--run-name", "seed_cli",
+            "--crop-pixel-contract", fx.PIXEL_CONTRACT,
+            "--crop-source-compression", fx.NOT_RECORDED_COMPRESSION_JSON,
             "--intermediate", str(intermediate), "--model-run-id", fx.MODEL_RUN_ID,
             "--weights-sha256", fx.WEIGHTS_SHA, "--base-weights-sha256", fx.BASE_SHA,
             "--environment-identity-sha256", fx.ENV_SHA, "--model-status-at-seal", "success",
@@ -167,6 +184,12 @@ def test_the_command_line_exit_codes(store, intermediate, capsys):
     assert seed_mod.main(argv) == 0
     assert json.loads(capsys.readouterr().out)["run"] == "seed_cli"
     assert seed_mod.main(argv) == seed_mod.EXIT_REFUSED
+    assert _run(store, name="seed_cli").attrs["seed_crop_source"]["compared_to_sealed_task"] is True
+    # The sealed crop source is not optional on the command line.
+    with pytest.raises(SystemExit):
+        seed_mod.main([word for word in argv if word not in (
+            "--crop-pixel-contract", fx.PIXEL_CONTRACT,
+            "--crop-source-compression", fx.NOT_RECORDED_COMPRESSION_JSON)])
 
 
 def test_the_keypoint_cross_check_is_stored_and_never_changes_the_seed(store, intermediate):
@@ -253,6 +276,15 @@ def test_a_valid_seed_run_validates_to_a_digest_and_the_probe_agrees(seeded, int
               "part_outside_body_max_fraction": "0.2", "model_base_weights_sha256": fx.BASE_SHA,
               "sam3_identity_sha256": fx.ENV_SHA, "prompt_recipe_id": fx.RECIPE,
               "seed_intermediate": str(intermediate)}
+    # This run was written without sealed values, so a task cannot claim it.
+    sealed = {"crop_pixel_contract": fx.PIXEL_CONTRACT,
+              "crop_source_compression": fx.NOT_RECORDED_COMPRESSION_JSON}
+    with pytest.raises(probes.ProbeNotSatisfied, match="without the sealed crop source"):
+        probes.subject_mask_seed_run({**values, **sealed})
+    run = _run(store, "r+")
+    run.attrs["seed_crop_source"] = {**run.attrs["seed_crop_source"], "compared_to_sealed_task": True}
+    values.update(sealed)
+    digest = _validate(store)
     assert probes.VALIDATORS["subject_mask_seed_run"](values) == digest
     with pytest.raises(probes.ProbeNotSatisfied, match="model binding"):
         probes.subject_mask_seed_run({**values, "model_run_id": "other"})
@@ -498,3 +530,184 @@ def test_the_editable_run_made_from_a_seed_passes_the_refined_contract_validator
     review.prepare_refined_subject_run(root, subject_run="seed_001", refined_run="refined_seed_001")
     report = validate_refined_subject_mask_contract(store, run_name="refined_seed_001")
     assert report["valid"], report["errors"]
+
+
+# --- the crop source: pixel contract and the compression of the crops ----------------
+
+
+def _json(record) -> str:
+    return json.dumps(record, sort_keys=True, separators=(",", ":"))
+
+
+@pytest.mark.parametrize("stamp_qp, sealed_contract, sealed_record, message", [
+    (None, fx.PIXEL_CONTRACT, fx.cqp_compression(29), "source compression is now"),
+    (29, fx.PIXEL_CONTRACT, fx.LOSSLESS_COMPRESSION, "source compression is now"),
+    (29, fx.PIXEL_CONTRACT, fx.cqp_compression(30), "source compression is now"),
+    (29, "decord_rgb_channel_mean_uint8", fx.cqp_compression(29), "pixel contract is now"),
+])
+def test_a_crop_run_that_is_not_the_sealed_one_is_refused_before_anything_is_written(
+    store, intermediate, stamp_qp, sealed_contract, sealed_record, message
+):
+    fx.stamp_acquisition_crop_attrs(store, qp=stamp_qp)
+    with pytest.raises(seed_mod.SeedRefused, match=message):
+        seed_mod.seed_subject_masks_promptable(store, **fx.seed_kwargs(
+            store, intermediate, crop_pixel_contract=sealed_contract,
+            crop_source_compression=_json(sealed_record)))
+    assert "subject_mask_runs" not in zarr.open_group(str(store), mode="r", use_consolidated=False)
+
+
+def test_the_sealed_crop_source_must_be_complete_and_canonical(store, intermediate):
+    for overrides, message in (
+        ({"crop_pixel_contract": fx.PIXEL_CONTRACT}, "go together"),
+        ({"crop_source_compression": fx.NOT_RECORDED_COMPRESSION_JSON}, "go together"),
+        ({"crop_pixel_contract": fx.PIXEL_CONTRACT, "crop_source_compression": "lossless"}, "not JSON"),
+        ({"crop_pixel_contract": fx.PIXEL_CONTRACT,
+          "crop_source_compression": json.dumps(fx.LOSSLESS_COMPRESSION)}, "canonical JSON"),
+        ({"crop_pixel_contract": fx.PIXEL_CONTRACT,
+          "crop_source_compression": _json({"kind": "lossless"})}, "canonical JSON"),
+    ):
+        with pytest.raises(seed_mod.SeedRefused, match=message):
+            seed_mod.seed_subject_masks_promptable(store, **fx.seed_kwargs(store, intermediate, **overrides))
+
+
+def test_a_crop_run_without_a_pixel_contract_or_with_one_withheld_is_refused(store, intermediate):
+    from fisheye.shared.roi_pixel_contract import SOURCE_PIXELS_ACQUISITION_CROP_VIDEO
+
+    crop = zarr.open_group(str(store), mode="r+", use_consolidated=False)["crop_runs"][fx.CROP_RUN]
+    del crop.attrs["roi_pixel_contract"]
+    with pytest.raises(seed_mod.SeedRefused, match="declares no pixel contract"):
+        seed_mod.seed_subject_masks_promptable(store, **fx.seed_kwargs(store, intermediate))
+    crop.attrs["source_pixels"] = SOURCE_PIXELS_ACQUISITION_CROP_VIDEO
+    with pytest.raises(seed_mod.SeedRefused, match="compression_not_recorded"):
+        seed_mod.seed_subject_masks_promptable(store, **fx.seed_kwargs(store, intermediate))
+    assert "subject_mask_runs" not in zarr.open_group(str(store), mode="r", use_consolidated=False)
+
+
+@pytest.mark.parametrize("qp", [None, 29])
+def test_a_new_seed_run_on_acquisition_crops_carries_the_record_and_validates(store, intermediate, qp):
+    fx.stamp_acquisition_crop_attrs(store, qp=qp)
+    record = fx.LOSSLESS_COMPRESSION if qp is None else fx.cqp_compression(qp)
+    sealed = {"crop_pixel_contract": fx.PIXEL_CONTRACT, "crop_source_compression": _json(record)}
+    summary = seed_mod.seed_subject_masks_promptable(store, **fx.seed_kwargs(store, intermediate, **sealed))
+    recorded = _run(store).attrs["seed_crop_source"]
+    assert summary["crop_source"] == recorded
+    assert recorded["pixel_contract"] == fx.PIXEL_CONTRACT
+    assert recorded["pixel_contract_source"] == "authoritative"
+    assert recorded["crop_source_compression"] == record
+    assert recorded["model_trained_on_compression"] == "not_recorded_by_model_registration"
+    assert recorded["compared_to_sealed_task"] is True
+    assert bool(recorded["compression_note"]) is (qp is not None)
+    if qp is not None:
+        assert recorded["compression_note"].startswith(
+            "store crops are constant QP 29 (palette.orange_crop_cqp_gop1.v1); ")
+    digest = _validate(store, **sealed)
+    assert len(digest) == 64 and _validate(store) == digest
+    # Another sealed record, or another contract name, is not this run's.
+    other = fx.cqp_compression(29) if qp is None else fx.LOSSLESS_COMPRESSION
+    with pytest.raises(SubjectMaskSeedValidationError, match="the task sealed"):
+        _validate(store, **{**sealed, "crop_source_compression": _json(other)})
+    with pytest.raises(SubjectMaskSeedValidationError, match="the task sealed"):
+        _validate(store, **{**sealed, "crop_pixel_contract": "decord_rgb_channel_mean_uint8"})
+    with pytest.raises(SubjectMaskSeedValidationError, match="go together"):
+        _validate(store, crop_pixel_contract=fx.PIXEL_CONTRACT)
+
+
+def test_a_new_run_without_its_crop_source_record_or_with_another_one_is_refused(seeded):
+    store, _ = seeded
+    run = _run(store, "r+")
+    assert run.attrs["method"] == SEED_METHOD
+    record = dict(run.attrs["seed_crop_source"])
+    for changed in (
+        {**record, "pixel_contract": "decord_rgb_channel_mean_uint8"},
+        {**record, "crop_source_compression": fx.LOSSLESS_COMPRESSION},
+        {**record, "compression_note": ""},
+        {**record, "model_trained_on_compression": "lossless"},
+        {**record, "crop_run": "crop_002"},
+        {key: value for key, value in record.items() if key != "crop_source_compression"},
+    ):
+        run.attrs["seed_crop_source"] = changed
+        with pytest.raises(SubjectMaskSeedValidationError, match="seed_crop_source differs"):
+            _validate(store)
+    run.attrs["seed_crop_source"] = {**record, "compared_to_sealed_task": "yes"}
+    with pytest.raises(SubjectMaskSeedValidationError, match="does not say whether"):
+        _validate(store)
+    del run.attrs["seed_crop_source"]
+    with pytest.raises(SubjectMaskSeedValidationError, match="carries no seed_crop_source"):
+        _validate(store)
+
+
+def test_a_run_whose_crop_run_compression_changed_after_the_write_no_longer_validates(store, intermediate):
+    fx.stamp_acquisition_crop_attrs(store, qp=29)
+    seed_mod.seed_subject_masks_promptable(store, **fx.seed_kwargs(store, intermediate))
+    _validate(store)
+    fx.stamp_acquisition_crop_attrs(store)
+    with pytest.raises(SubjectMaskSeedValidationError, match="seed_crop_source differs"):
+        _validate(store)
+
+
+def _as_v3_run(store) -> None:
+    """Rewrite the run's attributes to the shape of the v3 runs in the November stores."""
+
+    v3 = SEED_METHODS_WITHOUT_CROP_SOURCE[0]
+    assert v3 == "promptable_subject_mask_seed_v3"
+    run = _run(store, "r+")
+    binding = {**run.attrs["seed_model_binding"], "seed_method": v3}
+    run.attrs.update({"method": v3, "seed_model_binding": binding, "model_info": binding})
+    del run.attrs["seed_crop_source"]
+    for component in run.attrs["mask_labels"]:
+        run["components"][component]["provenance"].attrs["source_method"] = v3
+
+
+def test_a_v3_run_without_the_record_still_validates_and_is_still_a_seed_run(seeded):
+    from fisheye.shared.subject_mask_seed_validity import is_seed_run
+
+    store, _ = seeded
+    v4_digest = _validate(store)
+    _as_v3_run(store)
+    assert "seed_crop_source" not in _run(store).attrs
+    digest = _validate(store)
+    assert len(digest) == 64 and digest != v4_digest
+    assert is_seed_run(_run(store))
+    # The crop run's compression is not consulted for a v3 run: one whose
+    # contract the paired reader would withhold today validates as before.
+    crop = zarr.open_group(str(store), mode="r+", use_consolidated=False)["crop_runs"][fx.CROP_RUN]
+    del crop.attrs["roi_pixel_contract"]
+    assert _validate(store) == digest
+    # A v3 run cannot satisfy a task that sealed a crop source.
+    with pytest.raises(SubjectMaskSeedValidationError, match="records no crop source"):
+        _validate(store, crop_pixel_contract=fx.PIXEL_CONTRACT,
+                  crop_source_compression=fx.NOT_RECORDED_COMPRESSION_JSON)
+    # And the editable run is made from it exactly as from a new run.
+    from fisheye.utils import prepare_refined_subject_mask_run as prepare_mod
+
+    prepare_mod.prepare_refined_subject_mask_run(store, subject_run="seed_001", refined_run="refined_v3")
+    assert len(probes.refined_subject_mask_editable_run(
+        {"training_zarr": str(store), "editable_run": "refined_v3", "seed_run": "seed_001"})) == 64
+
+
+def test_the_v3_evidence_digest_is_the_one_computed_before_this_change(seeded):
+    """The v3 digest document has exactly the fields it had: no crop_source key."""
+
+    import hashlib
+
+    store, _ = seeded
+    _as_v3_run(store)
+    run = _run(store)
+    attrs = dict(run.attrs)
+    valid = np.asarray(run["seed_valid"][:])
+    document = {
+        "run": "seed_001", "crop_run": fx.CROP_RUN, "rows": 5, "roi_shape": [fx.SIZE, fx.SIZE],
+        "payload_sha256": attrs["seed_payload_sha256"],
+        "model_binding": dict(attrs["seed_model_binding"]),
+        "intermediate_file_sha256": attrs["seed_intermediate"]["file_sha256"],
+        "seed_valid_counts": [int(v) for v in valid.sum(axis=0)],
+        "component_provenance": {
+            component: {key: run["components"][component]["provenance"].attrs.get(key)
+                        for key in ("source_stage", "source_run", "source_method", "source_channels",
+                                    "source_crop_run")}
+            for component in attrs["mask_labels"]},
+        "completed_at": attrs["palette_run_completed_at_utc"],
+        "published_view": "unconsolidated_store",
+    }
+    text = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False, default=str)
+    assert _validate(store) == hashlib.sha256(text.encode("utf-8")).hexdigest()
