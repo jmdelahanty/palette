@@ -37,6 +37,10 @@ from fisheye.shared.zarr.training_image_storage import (
     training_image_transform_v2,
 )
 from fisheye.utils.import_sampled_training_pynvvc import (
+    DECODE_MODE_EXACT_SEEK,
+    DECODE_MODE_SEQUENTIAL,
+    DECODE_MODES,
+    EXACT_SEEK_DECODE_RECORD_SCHEMA_ID,
     SampledTrainingImportResult,
     import_sampled_training_pynvvc,
 )
@@ -233,6 +237,7 @@ def validate_sampled_training_base(
         raise ValueError(
             "original_frame_indices does not equal the declared sampling plan."
         )
+    _validate_decode_mode_record(raw.attrs, row_count=row_count)
     return {
         "valid": True,
         "row_count": row_count,
@@ -248,6 +253,43 @@ def validate_sampled_training_base(
         "first_source_frame": int(actual[0]),
         "last_source_frame": int(actual[-1]),
     }
+
+
+def _validate_decode_mode_record(raw_attrs: Any, *, row_count: int) -> None:
+    """Hold a base that declares how its frames were reached to that record.
+
+    A base decoded sequentially declares nothing, as every base did before
+    the decode mode existed. A base decoded by exact seek declares the mode
+    it asked for and got, and one seek per stored row.
+    """
+
+    requested = raw_attrs.get("decode_mode_requested")
+    effective = raw_attrs.get("decode_mode_effective")
+    record = raw_attrs.get("exact_seek_decode")
+    if requested is None and effective is None and record is None:
+        return
+    if effective not in DECODE_MODES or requested != effective:
+        raise ValueError(
+            "raw_video decode_mode_requested and decode_mode_effective must "
+            f"name the same known decode mode; found {requested!r} and "
+            f"{effective!r}."
+        )
+    if effective != DECODE_MODE_EXACT_SEEK:
+        if record is not None:
+            raise ValueError(
+                "raw_video/exact_seek_decode is only valid on a base decoded "
+                "by exact seek."
+            )
+        return
+    if (
+        not isinstance(record, dict)
+        or record.get("schema_id") != EXACT_SEEK_DECODE_RECORD_SCHEMA_ID
+        or record.get("seek_count") != int(row_count)
+    ):
+        raise ValueError(
+            "A base decoded by exact seek must carry raw_video/exact_seek_decode "
+            "with one seek per stored frame."
+        )
 
 
 def _result_payload(result: SampledTrainingImportResult) -> dict[str, Any]:
@@ -269,6 +311,12 @@ def _result_payload(result: SampledTrainingImportResult) -> dict[str, Any]:
         ),
         "decode_backend": str(result.decode_backend),
         "duration_s": float(result.duration_s),
+        # Reported only when it is not the long-standing sequential read.
+        **(
+            {"decode_mode": str(result.decode_mode)}
+            if str(result.decode_mode) != DECODE_MODE_SEQUENTIAL
+            else {}
+        ),
     }
 
 
@@ -287,6 +335,7 @@ def publish_sampled_training_base(
     gpu_id: int = 0,
     require_cuda: bool = True,
     frame_list_path: str | Path | None = None,
+    decode_mode: str = DECODE_MODE_SEQUENTIAL,
 ) -> dict[str, Any]:
     """Build one mutable review base locally and publish it atomically.
 
@@ -299,11 +348,22 @@ def publish_sampled_training_base(
     The list file is named and hashed in the publication record. A version 2
     list also says how its frames were chosen; that ``selection`` block is
     copied into the record's parameters as ``frame_list_selection``.
+
+    ``decode_mode`` is ``sequential`` (decode from frame 0 through the last
+    selected frame; the default, and the record is exactly what it was before
+    the option existed) or ``exact_seek`` (decode each selected frame from its
+    preceding keyframe; the mode is added to the record's parameters and the
+    seek facts to ``raw_video``). There is no automatic choice and no fallback:
+    a video exact seek cannot read is refused.
     """
 
     if (frame_step is None) == (frame_list_path is None):
         raise ValueError(
             "Give exactly one of frame_step or frame_list_path to choose the frames."
+        )
+    if decode_mode not in DECODE_MODES:
+        raise ValueError(
+            f"decode_mode must be one of {', '.join(DECODE_MODES)}; got {decode_mode!r}."
         )
 
     target = Path(destination).expanduser().resolve()
@@ -377,6 +437,8 @@ def publish_sampled_training_base(
     if frame_list_selection is not None:
         # A version 2 list says how its frames were chosen; the base keeps it.
         plan_params["frame_list_selection"] = frame_list_selection
+    if decode_mode != DECODE_MODE_SEQUENTIAL:
+        plan_params["decode_mode"] = str(decode_mode)
 
     with tempfile.TemporaryDirectory(
         prefix="palette-sampled-training-base-", dir=str(scratch)
@@ -396,7 +458,13 @@ def publish_sampled_training_base(
             h5_path=source_h5,
             gpu_id=int(gpu_id),
             require_cuda=bool(require_cuda),
+            decode_mode=str(decode_mode),
         )
+        if str(imported.decode_mode) != str(decode_mode):
+            raise RuntimeError(
+                f"Sampled training base was decoded in {imported.decode_mode!r} "
+                f"mode, not the requested {decode_mode!r}."
+            )
         construction_validation = validate_sampled_training_base(
             local_archive, **plan
         )

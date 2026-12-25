@@ -22,9 +22,22 @@ import torch.nn.functional as F
 import yaml
 import zarr
 
+from fisheye.diagnostics.video.container import video_track_sync_samples
 from fisheye.shared.acquisition_frame_clock import import_acquisition_frame_clock
 from fisheye.shared.recording_preflight import preflight_gate_reason, read_manifest_payload
 from fisheye.shared.recording_manifest_context import validate_recording_manifest_context
+from fisheye.shared.pynvvc_exact_seek import (
+    EXACT_SEEK_DECODER_FUNCTION,
+    EXACT_SEEK_DECODER_VERSION,
+    EXACT_SEEK_DEFAULT_MAX_PACKETS_PER_SEEK,
+    EXACT_SEEK_FRAME_INDEX_CHECK,
+    EXACT_SEEK_FRAME_PROOF,
+    ExactSeekError,
+    ExactSeekFrameExpectation,
+    PynvvcExactSeekSource,
+    check_exact_seek_proof,
+    plan_container_verified_exact_seek,
+)
 from fisheye.shared.pynvvc_luma_rgb import PynvvcLumaRgbReader
 from fisheye.shared.import_profile_contract import (
     IMPORT_PROFILE_SCHEMA_ID,
@@ -62,6 +75,63 @@ from fisheye.shared.zarr.training_image_storage import (
 PYNVVC_LUMA_DECODE_BACKEND = "pynvvc_luma"
 RAW_VIDEO_PIXEL_CONTRACT_SCHEMA = "palette_raw_video_pixel_contract_v1"
 
+# How the selected frames are reached. Both modes use the same decoder and
+# store the same NV12 Y plane; ``decode_backend`` does not change with the mode.
+# ``sequential`` decodes from frame 0 through the last selected frame and adds
+# no attribute. ``exact_seek`` decodes each selected frame from its preceding
+# keyframe and records how on ``raw_video``.
+DECODE_MODE_SEQUENTIAL = "sequential"
+DECODE_MODE_EXACT_SEEK = "exact_seek"
+DECODE_MODES = (DECODE_MODE_SEQUENTIAL, DECODE_MODE_EXACT_SEEK)
+EXACT_SEEK_DECODE_RECORD_SCHEMA_ID = "palette.sampled_training_exact_seek_decode"
+EXACT_SEEK_DECODE_RECORD_SCHEMA_VERSION = 1
+
+
+class ExactSeekDecodeRefused(ValueError):
+    """This video cannot be read by exact seek; sequential mode can read it."""
+
+
+def _refuse_exact_seek(video_path: Path, reason: object) -> ExactSeekDecodeRefused:
+    return ExactSeekDecodeRefused(
+        f"{video_path.name}: exact_seek decode refused: {reason}. "
+        f"Use --decode-mode {DECODE_MODE_SEQUENTIAL} for this video ({video_path})."
+    )
+
+
+def _plan_exact_seek(
+    video_path: Path, frame_indices: Sequence[int], *, max_packets_per_seek: int
+) -> tuple[list[ExactSeekFrameExpectation], dict[str, Any]]:
+    """Check from the MP4 index that seeking reaches the frames sequential order names.
+
+    Reads only the container index, so a video that cannot be read this way is
+    refused before a decoder opens or any store path exists.
+    """
+
+    try:
+        # Refuses composition offsets (B-frames / reordered presentation
+        # times), a non-identity edit list, and anything that is not one
+        # plain MP4 video track.
+        index = video_track_sync_samples(video_path)
+        expectations = plan_container_verified_exact_seek(
+            frame_indices=frame_indices,
+            sync_sample_indices=index.sync_sample_indices,
+            sample_count=index.sample_count,
+            uniform_sample_delta=index.uniform_sample_delta,
+            max_packets_per_seek=int(max_packets_per_seek),
+        )
+    except (ValueError, ExactSeekError) as exc:
+        raise _refuse_exact_seek(video_path, exc) from exc
+    keyframes = index.sync_sample_indices
+    intervals = [later - earlier for earlier, later in zip(keyframes, keyframes[1:])]
+    intervals.append(int(index.sample_count) - int(keyframes[-1]))
+    return expectations, {
+        "timescale": int(index.timescale),
+        "sample_delta": int(index.uniform_sample_delta or 0),
+        "sample_count": int(index.sample_count),
+        "sync_sample_count": len(keyframes),
+        "max_sync_sample_interval": int(max(intervals)),
+    }
+
 
 @dataclass(frozen=True)
 class SampledTrainingImportResult:
@@ -77,6 +147,7 @@ class SampledTrainingImportResult:
     decode_backend: str
     duration_s: float
     frame_selection: str = FRAME_SELECTION_FIXED_STEP
+    decode_mode: str = DECODE_MODE_SEQUENTIAL
 
 
 def _compute_frame_indices(
@@ -532,8 +603,10 @@ def import_sampled_training_pynvvc(
     reader_factory: Callable[..., Any] = PynvvcLumaRgbReader,
     allow_unproven_recipe: bool = False,
     frame_list: Sequence[int] | None = None,
+    decode_mode: str = DECODE_MODE_SEQUENTIAL,
+    exact_seek_source_factory: Callable[..., Any] = PynvvcExactSeekSource,
 ) -> SampledTrainingImportResult:
-    """Construct a sampled training Zarr using sequential PyNvVC luma decode.
+    """Construct a sampled training Zarr using PyNvVC luma decode.
 
     This is an internal construction primitive for bounded local scratch. The
     public publisher performs checked copy and atomic destination visibility.
@@ -542,11 +615,22 @@ def import_sampled_training_pynvvc(
 
     The frames are chosen by exactly one of ``frame_step`` (every Nth frame)
     or ``frame_list`` (the given source frame indices, strictly increasing).
+
+    ``decode_mode`` says how they are reached. ``sequential`` (the default)
+    decodes from frame 0 through the last selected frame. ``exact_seek``
+    decodes each selected frame from its preceding keyframe with
+    ``fisheye.shared.pynvvc_exact_seek``; it stores the same Y plane, refuses a
+    video it cannot prove frame numbers for rather than falling back, and
+    records the mode and the seek facts on ``raw_video``.
     """
 
     if (frame_step is None) == (frame_list is None):
         raise ValueError(
             "Give exactly one of frame_step or frame_list to choose the frames."
+        )
+    if decode_mode not in DECODE_MODES:
+        raise ValueError(
+            f"decode_mode must be one of {', '.join(DECODE_MODES)}; got {decode_mode!r}."
         )
 
     video_path = video_path.expanduser().resolve()
@@ -592,8 +676,19 @@ def import_sampled_training_pynvvc(
     if not frame_indices:
         raise ValueError("No sampled frames selected")
 
+    exact_seek_plan: list[ExactSeekFrameExpectation] | None = None
+    exact_seek_container: dict[str, Any] = {}
+    max_packets_per_seek = EXACT_SEEK_DEFAULT_MAX_PACKETS_PER_SEEK
+    if decode_mode == DECODE_MODE_EXACT_SEEK:
+        exact_seek_plan, exact_seek_container = _plan_exact_seek(
+            video_path, frame_indices, max_packets_per_seek=max_packets_per_seek
+        )
+
     # Fail fast on PyNvVC/NVDEC before creating any Zarr paths.
-    reader = reader_factory(video_path, start_frame=0, gpu_id=int(gpu_id))
+    if exact_seek_plan is not None:
+        reader = exact_seek_source_factory(video_path, gpu_id=int(gpu_id))
+    else:
+        reader = reader_factory(video_path, start_frame=0, gpu_id=int(gpu_id))
     source_h = int(reader.source_height)
     source_w = int(reader.source_width)
     original_hw = (source_h, source_w)
@@ -754,30 +849,60 @@ def import_sampled_training_pynvvc(
             full_batch = []
             ds_batch = []
 
+        def frame_arrays(frame: Any) -> tuple[np.ndarray, np.ndarray | None]:
+            """Copy one decoded NV12 surface's Y plane, and its downsampled form."""
+
+            luma = frame[:source_h, :source_w].contiguous()
+            full = luma.to("cpu").numpy().copy()
+            if images_ds is not None and recipe_transform is not None:
+                # A registered recipe has exactly one implementation.
+                return full, apply_training_image_transform(full, recipe_transform)
+            if images_ds is not None:
+                ds = _resize_luma(
+                    luma,
+                    target_hw=downsampled_hw or (source_h, source_w),
+                    method=down_method,
+                    preserve_aspect=down_preserve,
+                )
+                return full, ds.to("cpu").numpy().copy()
+            return full, None
+
+        def keep(full: np.ndarray, ds: np.ndarray | None) -> None:
+            nonlocal out_row
+            full_batch.append(full)
+            if ds is not None:
+                ds_batch.append(ds)
+            out_row += 1
+            if len(full_batch) >= write_batch_size:
+                flush()
+
+        seek_proofs: list[dict[str, Any]] = []
         with torch.no_grad():
-            for frame_idx, frame in enumerate(reader.iter_frames()):
-                if frame_idx > next_max:
-                    break
-                if frame_idx not in selected:
-                    continue
-                luma = frame[:source_h, :source_w].contiguous()
-                full_batch.append(luma.to("cpu").numpy().copy())
-                if images_ds is not None and recipe_transform is not None:
-                    # A registered recipe has exactly one implementation.
-                    ds_batch.append(
-                        apply_training_image_transform(full_batch[-1], recipe_transform)
-                    )
-                elif images_ds is not None:
-                    ds = _resize_luma(
-                        luma,
-                        target_hw=downsampled_hw or (source_h, source_w),
-                        method=down_method,
-                        preserve_aspect=down_preserve,
-                    )
-                    ds_batch.append(ds.to("cpu").numpy().copy())
-                out_row += 1
-                if len(full_batch) >= write_batch_size:
-                    flush()
+            if exact_seek_plan is None:
+                for frame_idx, frame in enumerate(reader.iter_frames()):
+                    if frame_idx > next_max:
+                        break
+                    if frame_idx not in selected:
+                        continue
+                    keep(*frame_arrays(frame))
+            else:
+                for expectation in exact_seek_plan:
+                    try:
+                        arrays, proof = reader.decode_frame(
+                            expectation.frame_index,
+                            # The surface is copied here, before the decoder
+                            # that owns it is released.
+                            materialize_frame=lambda surface: frame_arrays(
+                                torch.from_dlpack(surface)
+                            ),
+                            max_packets_per_seek=max_packets_per_seek,
+                            flush_at_end_of_stream=True,
+                        )
+                        check_exact_seek_proof(expectation, proof)
+                    except ExactSeekError as exc:
+                        raise _refuse_exact_seek(video_path, exc) from exc
+                    seek_proofs.append(proof)
+                    keep(*arrays)
             flush()
         if out_row != len(frame_indices):
             raise RuntimeError(
@@ -806,6 +931,41 @@ def import_sampled_training_pynvvc(
             created_at_utc=created_at,
             duration_s=duration,
         )
+        if exact_seek_plan is not None:
+            packets = [
+                int(proof["packets_submitted_through_target_output"])
+                for proof in seek_proofs
+            ]
+            raw.attrs.update(
+                {
+                    "decode_mode_requested": str(decode_mode),
+                    "decode_mode_effective": DECODE_MODE_EXACT_SEEK,
+                    "exact_seek_decode": {
+                        "schema_id": EXACT_SEEK_DECODE_RECORD_SCHEMA_ID,
+                        "schema_version": EXACT_SEEK_DECODE_RECORD_SCHEMA_VERSION,
+                        "decoder_function": EXACT_SEEK_DECODER_FUNCTION,
+                        "decoder_version": EXACT_SEEK_DECODER_VERSION,
+                        "exact_frame_proof": EXACT_SEEK_FRAME_PROOF,
+                        "frame_index_check": EXACT_SEEK_FRAME_INDEX_CHECK,
+                        "decoder_per_frame": "new_decoder_for_every_frame",
+                        "max_packets_per_seek": int(max_packets_per_seek),
+                        "seek_count": len(seek_proofs),
+                        "packets_decoded_total": int(sum(packets)),
+                        "packets_decoded_max_for_one_frame": int(max(packets)),
+                        "target_packet_number_max": max(
+                            int(proof["target_packet_number"]) for proof in seek_proofs
+                        ),
+                        "decoder_latency_packets_max": max(
+                            int(proof["packets_after_target_for_decoder_latency"])
+                            for proof in seek_proofs
+                        ),
+                        "end_of_stream_flush_count": sum(
+                            1 for proof in seek_proofs if proof.get("end_of_stream_flush")
+                        ),
+                        "container": exact_seek_container,
+                    },
+                }
+            )
         reader.close()
         _safe_replace_temp(temp_path, zarr_path, overwrite=overwrite)
         return SampledTrainingImportResult(
@@ -820,6 +980,7 @@ def import_sampled_training_pynvvc(
             decode_backend=PYNVVC_LUMA_DECODE_BACKEND,
             duration_s=duration,
             frame_selection=frame_selection,
+            decode_mode=str(decode_mode),
         )
     except Exception:
         try:

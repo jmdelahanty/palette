@@ -11,6 +11,10 @@ from typing import Sequence
 from fisheye.training.training_base_publication import (
     publish_sampled_training_base,
 )
+from fisheye.utils.import_sampled_training_pynvvc import (
+    DECODE_MODE_SEQUENTIAL,
+    DECODE_MODES,
+)
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -37,6 +41,20 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--recording-dir", type=Path, required=True)
     parser.add_argument("--h5-path", type=Path)
     parser.add_argument("--gpu-id", type=int, default=0)
+    parser.add_argument(
+        "--decode-mode",
+        choices=DECODE_MODES,
+        default=DECODE_MODE_SEQUENTIAL,
+        help=(
+            "How the selected frames are reached. sequential (default): decode "
+            "from frame 0 through the last selected frame. exact_seek: decode "
+            "each selected frame from its preceding keyframe; much faster for "
+            "a sparse sample of a long video, stores the same pixels, and "
+            "refuses a video it cannot prove frame numbers for (B-frames, "
+            "variable frame rate, a keyframe interval over the seek limit) "
+            "instead of falling back."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -56,6 +74,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         h5_path=args.h5_path,
         gpu_id=int(args.gpu_id),
         require_cuda=True,
+        decode_mode=str(args.decode_mode),
     )
     print(json.dumps(result, sort_keys=True, allow_nan=False))
     return 0

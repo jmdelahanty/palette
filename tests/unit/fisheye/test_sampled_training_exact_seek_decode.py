@@ -1,0 +1,1066 @@
+"""The sampled training base can reach its frames by exact seek.
+
+CPU tests run the real importer, the real exact-seek function and the real MP4
+index reader; only the PyNvVideoCodec module is a fake. The GPU test at the
+end compares the two decode modes on a real video.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+import zarr
+
+from fisheye.diagnostics.video.container import video_track_sync_samples
+from fisheye.shared import pynvvc_exact_seek as seek_mod
+from fisheye.shared.pynvvc_exact_seek import (
+    EXACT_SEEK_DECODER_FUNCTION,
+    EXACT_SEEK_DECODER_VERSION,
+    ExactSeekError,
+    PynvvcExactSeekSource,
+    decode_one_frame_from_preceding_keyframe,
+    plan_container_verified_exact_seek,
+)
+from fisheye.training import training_base_publication as publication_mod
+from fisheye.training.training_base_publication import validate_sampled_training_base
+from fisheye.utils import import_sampled_training_pynvvc as import_mod
+from fisheye.utils import publish_sampled_training_base as cli_mod
+from fisheye.utils.import_sampled_training_pynvvc import (
+    ExactSeekDecodeRefused,
+    import_sampled_training_pynvvc,
+)
+
+HEIGHT, WIDTH = 4, 6
+DELTA = 3000  # 30 fps at the 90 kHz timescale Orange's recorder writes
+TIMESCALE = 90000
+
+
+# --- a minimal MP4 index -------------------------------------------------------
+
+
+def _atom(kind: bytes, payload: bytes = b"") -> bytes:
+    return (8 + len(payload)).to_bytes(4, "big") + kind + payload
+
+
+def _table(entries: list[tuple[int, ...]]) -> bytes:
+    body = b"".join(value.to_bytes(4, "big") for entry in entries for value in entry)
+    return b"\x00" * 4 + len(entries).to_bytes(4, "big") + body
+
+
+def _write_mp4_index(
+    path: Path,
+    *,
+    stts: list[tuple[int, int]],
+    keyframes: list[int] | None,
+    ctts: bool = False,
+    edit_media_time: int | None = None,
+) -> Path:
+    """An MP4 holding only the index the reader uses (no sample data).
+
+    ``stts`` is the list of (sample count, duration) runs; ``keyframes`` are
+    0-based frame numbers, or None for a track without ``stss``.
+    """
+
+    stbl = _atom(b"stts", _table(stts))
+    if keyframes is not None:
+        stbl += _atom(b"stss", _table([(index + 1,) for index in keyframes]))
+    if ctts:
+        stbl += _atom(b"ctts", _table([(1, 0)]))
+    mdia = (
+        _atom(b"hdlr", b"\x00" * 8 + b"vide" + b"\x00" * 12)
+        + _atom(b"mdhd", b"\x00" * 12 + TIMESCALE.to_bytes(4, "big") + b"\x00" * 8)
+        + _atom(b"minf", _atom(b"stbl", stbl))
+    )
+    trak = _atom(b"mdia", mdia)
+    if edit_media_time is not None:
+        entry = (
+            (0).to_bytes(4, "big")
+            + edit_media_time.to_bytes(4, "big", signed=True)
+            + b"\x00\x01\x00\x00"
+        )
+        elst = b"\x00" * 4 + (1).to_bytes(4, "big") + entry
+        trak = _atom(b"edts", _atom(b"elst", elst)) + trak
+    path.write_bytes(_atom(b"ftyp", b"isom") + _atom(b"moov", _atom(b"trak", trak)))
+    return path
+
+
+# --- a fake PyNvVideoCodec ----------------------------------------------------
+
+
+def _surface(frame_index: int) -> torch.Tensor:
+    """The NV12 surface of one frame: a Y plane unique to the frame, then chroma."""
+
+    rng = np.random.default_rng(1000 + frame_index)
+    luma = rng.integers(0, 256, size=(HEIGHT, WIDTH), dtype=np.uint8)
+    luma[0, 0] = frame_index % 256
+    chroma = np.full((HEIGHT // 2, WIDTH), 128, dtype=np.uint8)
+    return torch.from_numpy(np.concatenate([luma, chroma], axis=0))
+
+
+class _Packet:
+    def __init__(self, frame_index: int | None, pts: int = 0, key: bool = False) -> None:
+        self.frame_index = frame_index
+        self.pts = pts
+        self.key = int(key)
+        self.bsl = 0 if frame_index is None else 1
+
+
+class _FakeNvc:
+    """Behaves as PyNvVideoCodec 2.1.0's demuxer was measured to behave.
+
+    ``TimestampFromFrame`` returns the frame number, ``Seek`` lands on the
+    keyframe at or before it, ``isSeekDone`` compares a packet time with the
+    frame number times the demuxer's own frame duration, and ``Demux`` returns
+    an empty packet once the samples run out. The decoder returns each frame
+    ``latency`` packets late and returns the rest for the empty packet.
+    """
+
+    def __init__(
+        self,
+        *,
+        frame_count: int,
+        keyframes: list[int],
+        latency: int = 0,
+        demuxer_delta: int = DELTA,
+        packet_pts: list[int] | None = None,
+    ) -> None:
+        self.frame_count = frame_count
+        self.keyframes = keyframes
+        self.latency = latency
+        self.demuxer_delta = demuxer_delta
+        self.packet_pts = packet_pts or [index * DELTA for index in range(frame_count)]
+        self.decoders_created = 0
+        self.packets_demuxed = 0
+
+    def CreateDemuxer(self, *, filename: str) -> "_FakeDemuxer":  # noqa: N802
+        return _FakeDemuxer(self)
+
+    def CreateDecoder(self, *, gpuid: int, codec: Any, usedevicememory: bool) -> "_FakeDecoder":  # noqa: N802
+        assert usedevicememory is True
+        self.decoders_created += 1
+        return _FakeDecoder(self.latency)
+
+
+class _FakeDemuxer:
+    def __init__(self, nvc: _FakeNvc) -> None:
+        self.nvc = nvc
+        self.position = 0
+
+    def Height(self) -> int:  # noqa: N802
+        return HEIGHT
+
+    def Width(self) -> int:  # noqa: N802
+        return WIDTH
+
+    def FrameRate(self) -> float:  # noqa: N802
+        return 30.0
+
+    def GetNvCodecId(self) -> str:  # noqa: N802
+        return "hevc"
+
+    def TimestampFromFrame(self, frame: int) -> int:  # noqa: N802
+        return int(frame)
+
+    def Seek(self, timestamp: int) -> None:  # noqa: N802
+        wanted_pts = int(timestamp) * self.nvc.demuxer_delta
+        at_or_before = [
+            index for index in self.nvc.keyframes if self.nvc.packet_pts[index] <= wanted_pts
+        ]
+        self.position = at_or_before[-1]
+
+    def Demux(self) -> _Packet:  # noqa: N802
+        if self.position >= self.nvc.frame_count:
+            return _Packet(None)
+        index = self.position
+        self.position += 1
+        self.nvc.packets_demuxed += 1
+        return _Packet(index, self.nvc.packet_pts[index], key=index in self.nvc.keyframes)
+
+    def isSeekDone(self, pts: int, target: int) -> int:  # noqa: N802
+        wanted = int(target) * self.nvc.demuxer_delta
+        return (int(pts) > wanted) - (int(pts) < wanted)
+
+
+class _FakeDecoder:
+    def __init__(self, latency: int) -> None:
+        self.latency = latency
+        self.held: list[int] = []
+
+    def Decode(self, packet: _Packet) -> list[torch.Tensor]:  # noqa: N802
+        if packet.bsl == 0:
+            out, self.held = self.held, []
+            return [_surface(index) for index in out]
+        self.held.append(int(packet.frame_index))
+        if len(self.held) > self.latency:
+            return [_surface(self.held.pop(0))]
+        return []
+
+
+class _SequentialReader:
+    """The sequential reader over the same frames the fake demuxer holds."""
+
+    frame_count = 60
+
+    def __init__(self, video_path: Path, *, start_frame: int = 0, gpu_id: int = 0) -> None:
+        assert start_frame == 0
+        self.source_height = HEIGHT
+        self.source_width = WIDTH
+
+    def iter_frames(self):
+        for index in range(self.frame_count):
+            yield _surface(index)
+
+    def close(self) -> None:
+        pass
+
+
+def _no_sequential_reader(*args: Any, **kwargs: Any) -> Any:
+    raise AssertionError("exact_seek mode opened the sequential reader")
+
+
+def _no_seek_source(*args: Any, **kwargs: Any) -> Any:
+    raise AssertionError("the exact-seek source was opened")
+
+
+FRAME_COUNT = 60
+KEYFRAMES = [0, 25, 50]
+# Keyframes, the frames either side of them, the first and the last frame.
+SELECTED = [0, 1, 24, 25, 26, 37, 49, 50, 51, 58, 59]
+
+
+def _config(tmp_path: Path) -> Path:
+    config = tmp_path / "import.yaml"
+    config.write_text(
+        "import:\n  resolutions: both\n  batch_size: 3\n  downsampled:\n"
+        "    size: [2, 3]\n    method: nearest\n    preserve_aspect: false\n",
+        encoding="utf-8",
+    )
+    return config
+
+
+def _video(tmp_path: Path, **index: Any) -> Path:
+    index.setdefault("stts", [(FRAME_COUNT, DELTA)])
+    index.setdefault("keyframes", KEYFRAMES)
+    return _write_mp4_index(tmp_path / "Cam2010093_demo.mp4", **index)
+
+
+def _import(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    decode_mode: str,
+    nvc: _FakeNvc | None = None,
+    video: Path | None = None,
+    name: str = "training.zarr",
+    frame_list: list[int] | None = None,
+    **kwargs: Any,
+):
+    monkeypatch.setattr(import_mod, "probe_video_colorimetry_attrs", lambda path: {})
+    if decode_mode == "exact_seek":
+        kwargs.setdefault("reader_factory", _no_sequential_reader)
+        if nvc is not None:
+            kwargs.setdefault(
+                "exact_seek_source_factory",
+                lambda path, *, gpu_id: PynvvcExactSeekSource(
+                    path, gpu_id=gpu_id, nvc_module=nvc
+                ),
+            )
+    else:
+        kwargs.setdefault("reader_factory", _SequentialReader)
+        kwargs.setdefault("exact_seek_source_factory", _no_seek_source)
+    return import_sampled_training_pynvvc(
+        video_path=video or _video(tmp_path),
+        zarr_path=tmp_path / name,
+        source_frame_count=FRAME_COUNT,
+        frame_list=frame_list or SELECTED,
+        config_path=_config(tmp_path),
+        require_cuda=False,
+        decode_mode=decode_mode,
+        **kwargs,
+    )
+
+
+def _raw(tmp_path: Path, name: str = "training.zarr"):
+    return zarr.open_group(str(tmp_path / name), mode="r")["raw_video"]
+
+
+NEW_ATTRS = {"decode_mode_requested", "decode_mode_effective", "exact_seek_decode"}
+TIMING_ATTRS = {"import_timestamp", "import_duration_seconds"}
+
+
+# --- the two modes store the same thing ---------------------------------------
+
+
+@pytest.mark.parametrize("latency", [0, 2, 4])
+def test_exact_seek_stores_the_pixels_and_frame_numbers_sequential_stores(
+    tmp_path: Path, monkeypatch, latency: int
+) -> None:
+    nvc = _FakeNvc(frame_count=FRAME_COUNT, keyframes=KEYFRAMES, latency=latency)
+    video = _video(tmp_path)
+
+    sequential = _import(
+        tmp_path, monkeypatch, decode_mode="sequential", video=video, name="seq.zarr"
+    )
+    seek = _import(
+        tmp_path, monkeypatch, decode_mode="exact_seek", nvc=nvc, video=video, name="seek.zarr"
+    )
+
+    assert sequential.decode_mode == "sequential" and seek.decode_mode == "exact_seek"
+    assert seek.decode_backend == sequential.decode_backend == "pynvvc_luma"
+    raw_seq, raw_seek = _raw(tmp_path, "seq.zarr"), _raw(tmp_path, "seek.zarr")
+    assert raw_seek["original_frame_indices"][:].tolist() == SELECTED
+    for name in ("original_frame_indices", "images_full", "images_ds"):
+        assert raw_seek[name].dtype == raw_seq[name].dtype
+        assert raw_seek[name].chunks == raw_seq[name].chunks
+        np.testing.assert_array_equal(raw_seek[name][:], raw_seq[name][:])
+        assert dict(raw_seek[name].attrs) == dict(raw_seq[name].attrs)
+    # Row r is acquisition frame SELECTED[r]: the stored Y plane is that frame's.
+    for row, frame_index in enumerate(SELECTED):
+        np.testing.assert_array_equal(
+            raw_seek["images_full"][row], _surface(frame_index).numpy()[:HEIGHT]
+        )
+    # Every attribute sequential mode writes is written unchanged; the only
+    # additions are the decode-mode record.
+    seq_attrs, seek_attrs = dict(raw_seq.attrs), dict(raw_seek.attrs)
+    assert set(seek_attrs) - set(seq_attrs) == NEW_ATTRS
+    assert set(seq_attrs) - set(seek_attrs) == set()
+    for key in set(seq_attrs) - TIMING_ATTRS:
+        assert seek_attrs[key] == seq_attrs[key], key
+    assert seek_attrs["decode_backend"] == "pynvvc_luma"
+    assert seek_attrs["import_method"] == "pynvvc_luma_sampled_training"
+    root_seq = zarr.open_group(str(tmp_path / "seq.zarr"), mode="r")
+    root_seek = zarr.open_group(str(tmp_path / "seek.zarr"), mode="r")
+    assert {
+        key: value for key, value in root_seek.attrs.items() if key != "created_at_utc"
+    } == {key: value for key, value in root_seq.attrs.items() if key != "created_at_utc"}
+    plan = {"source_frame_count": FRAME_COUNT, "frame_step": None, "skip_tail_frames": 0}
+    validate_sampled_training_base(tmp_path / "seek.zarr", frame_list=SELECTED, **plan)
+
+
+def test_exact_seek_records_the_mode_the_decoder_and_the_seek_facts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    nvc = _FakeNvc(frame_count=FRAME_COUNT, keyframes=KEYFRAMES, latency=2)
+
+    _import(tmp_path, monkeypatch, decode_mode="exact_seek", nvc=nvc)
+
+    attrs = _raw(tmp_path).attrs
+    assert attrs["decode_mode_requested"] == "exact_seek"
+    assert attrs["decode_mode_effective"] == "exact_seek"
+    record = attrs["exact_seek_decode"]
+    # Frame 59 is the last frame and 58 the one before: with two packets of
+    # decoder latency both need the end-of-stream flush. Frame 49 is 25
+    # packets from keyframe 25 and needs two more for the latency.
+    packets = {0: 3, 1: 4, 24: 27, 25: 3, 26: 4, 37: 15, 49: 27, 50: 3, 51: 4, 58: 10, 59: 10}
+    assert record == {
+        "schema_id": "palette.sampled_training_exact_seek_decode",
+        "schema_version": 1,
+        "decoder_function": EXACT_SEEK_DECODER_FUNCTION,
+        "decoder_version": EXACT_SEEK_DECODER_VERSION,
+        "exact_frame_proof": "demuxer_isSeekDone_exact_monotonic_pts_ordered_display_queue",
+        "frame_index_check": seek_mod.EXACT_SEEK_FRAME_INDEX_CHECK,
+        "decoder_per_frame": "new_decoder_for_every_frame",
+        "max_packets_per_seek": 256,
+        "seek_count": len(SELECTED),
+        "packets_decoded_total": sum(packets.values()),
+        "packets_decoded_max_for_one_frame": 27,
+        "target_packet_number_max": 25,
+        "decoder_latency_packets_max": 2,
+        "end_of_stream_flush_count": 2,
+        "container": {
+            "timescale": TIMESCALE,
+            "sample_delta": DELTA,
+            "sample_count": FRAME_COUNT,
+            "sync_sample_count": 3,
+            "max_sync_sample_interval": 25,
+        },
+    }
+    assert nvc.decoders_created == len(SELECTED)
+    assert nvc.packets_demuxed == sum(packets.values())
+    # The pixel contract is the sequential one, untouched.
+    assert json.loads(attrs["pixel_contract"])["decode_backend"] == "pynvvc_luma"
+    assert attrs["source_decode_surface"] == "nv12_y_plane_uint8"
+
+
+def test_sequential_mode_records_nothing_new_and_reads_no_index(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def no_index(path: Path) -> Any:
+        raise AssertionError("sequential mode read the MP4 index")
+
+    monkeypatch.setattr(import_mod, "video_track_sync_samples", no_index)
+    video = tmp_path / "Cam2010093_demo.mp4"
+    video.write_bytes(b"placeholder")
+
+    result = _import(tmp_path, monkeypatch, decode_mode="sequential", video=video)
+
+    assert result.decode_mode == "sequential"
+    assert NEW_ATTRS.isdisjoint(_raw(tmp_path).attrs)
+    root = zarr.open_group(str(tmp_path / "training.zarr"), mode="r")
+    assert not any("decode_mode" in key or "exact_seek" in key for key in root.attrs)
+
+
+def test_a_fixed_step_base_can_be_decoded_by_exact_seek(tmp_path: Path, monkeypatch) -> None:
+    nvc = _FakeNvc(frame_count=FRAME_COUNT, keyframes=KEYFRAMES, latency=1)
+    monkeypatch.setattr(import_mod, "probe_video_colorimetry_attrs", lambda path: {})
+
+    import_sampled_training_pynvvc(
+        video_path=_video(tmp_path),
+        zarr_path=tmp_path / "training.zarr",
+        source_frame_count=FRAME_COUNT,
+        frame_step=7,
+        skip_tail_frames=3,
+        config_path=_config(tmp_path),
+        require_cuda=False,
+        decode_mode="exact_seek",
+        reader_factory=_no_sequential_reader,
+        exact_seek_source_factory=lambda path, *, gpu_id: PynvvcExactSeekSource(
+            path, gpu_id=gpu_id, nvc_module=nvc
+        ),
+    )
+
+    raw = _raw(tmp_path)
+    expected = list(range(0, FRAME_COUNT - 3, 7))
+    assert raw["original_frame_indices"][:].tolist() == expected
+    assert raw["images_full"][:, 0, 0].tolist() == expected
+    assert raw.attrs["frame_step"] == 7
+
+
+# --- refusals, never a fallback -----------------------------------------------
+
+
+def _assert_refused_before_any_decoder(tmp_path: Path, monkeypatch, video: Path, reason: str, **kwargs: Any) -> None:
+    with pytest.raises(ExactSeekDecodeRefused) as raised:
+        _import(
+            tmp_path,
+            monkeypatch,
+            decode_mode="exact_seek",
+            video=video,
+            exact_seek_source_factory=_no_seek_source,
+            **kwargs,
+        )
+    message = str(raised.value)
+    assert reason in message
+    assert video.name in message and str(video.resolve()) in message
+    assert "exact_seek decode refused" in message
+    assert "--decode-mode sequential" in message
+    assert not list(tmp_path.glob("*.zarr*"))
+
+
+@pytest.mark.parametrize(
+    "index,reason",
+    [
+        # B-frames: presentation order differs from decode order.
+        ({"ctts": True}, "composition offsets (ctts)"),
+        # Variable frame rate: one frame lasts twice as long.
+        (
+            {"stts": [(30, DELTA), (1, 2 * DELTA), (29, DELTA)]},
+            "frame durations are not constant from time zero",
+        ),
+        # The track starts late: the edit list shifts every presentation time.
+        ({"edit_media_time": DELTA}, "non-identity edit list"),
+        # The index holds fewer frames than the selection reaches.
+        (
+            {"stts": [(40, DELTA)], "keyframes": [0, 25]},
+            "frame 49 is outside the 40 frames",
+        ),
+        # No keyframe before the first selected frame.
+        ({"keyframes": [10, 25, 50]}, "no keyframe at or before frame 0"),
+    ],
+)
+def test_a_video_whose_frame_numbers_cannot_be_proven_is_refused(
+    tmp_path: Path, monkeypatch, index: dict[str, Any], reason: str
+) -> None:
+    _assert_refused_before_any_decoder(tmp_path, monkeypatch, _video(tmp_path, **index), reason)
+
+
+def test_a_keyframe_interval_over_the_seek_limit_is_refused(tmp_path: Path, monkeypatch) -> None:
+    video = _write_mp4_index(
+        tmp_path / "Cam2010093_long_gop.mp4", stts=[(600, DELTA)], keyframes=[0, 300]
+    )
+    monkeypatch.setattr(import_mod, "probe_video_colorimetry_attrs", lambda path: {})
+
+    with pytest.raises(ExactSeekDecodeRefused) as raised:
+        import_sampled_training_pynvvc(
+            video_path=video,
+            zarr_path=tmp_path / "training.zarr",
+            source_frame_count=600,
+            frame_list=[10, 256, 300],
+            config_path=_config(tmp_path),
+            require_cuda=False,
+            decode_mode="exact_seek",
+            reader_factory=_no_sequential_reader,
+            exact_seek_source_factory=_no_seek_source,
+        )
+
+    message = str(raised.value)
+    assert "frame 256 is 257 packets from its keyframe 0" in message
+    assert "more than the 256-packet limit of one seek" in message
+    assert video.name in message and "--decode-mode sequential" in message
+    assert not list(tmp_path.glob("*.zarr*"))
+
+
+def test_a_file_that_is_not_an_mp4_is_refused(tmp_path: Path, monkeypatch) -> None:
+    video = tmp_path / "Cam2010093_demo.mp4"
+    video.write_bytes(b"not an mp4 container at all")
+
+    _assert_refused_before_any_decoder(tmp_path, monkeypatch, video, "Cam2010093_demo.mp4")
+
+
+def test_a_demuxer_that_maps_frame_numbers_to_other_packets_is_refused(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The demuxer believes frames last twice as long as the index says."""
+
+    nvc = _FakeNvc(frame_count=FRAME_COUNT, keyframes=KEYFRAMES, demuxer_delta=2 * DELTA)
+
+    with pytest.raises(ExactSeekDecodeRefused) as raised:
+        _import(tmp_path, monkeypatch, decode_mode="exact_seek", nvc=nvc, frame_list=[0, 3, 12])
+
+    message = str(raised.value)
+    assert "the seek to frame 3 did not read the packets the container index names" in message
+    assert "--decode-mode sequential" in message
+    assert not list(tmp_path.glob("*.zarr*"))
+
+
+def test_reordered_packet_times_at_decode_are_refused(tmp_path: Path, monkeypatch) -> None:
+    pts = [index * DELTA for index in range(FRAME_COUNT)]
+    pts[27], pts[28] = pts[28], pts[27]
+    nvc = _FakeNvc(frame_count=FRAME_COUNT, keyframes=KEYFRAMES, packet_pts=pts)
+
+    with pytest.raises(ExactSeekDecodeRefused, match="reordered/nonmonotonic packet PTS") as raised:
+        _import(tmp_path, monkeypatch, decode_mode="exact_seek", nvc=nvc, frame_list=[5, 30])
+
+    assert "--decode-mode sequential" in str(raised.value)
+    assert not list(tmp_path.glob("*.zarr*"))
+
+
+def test_decoder_latency_that_passes_the_packet_limit_is_refused(
+    tmp_path: Path, monkeypatch
+) -> None:
+    video = _write_mp4_index(
+        tmp_path / "Cam2010093_gop250.mp4", stts=[(600, DELTA)], keyframes=[0, 250, 500]
+    )
+    nvc = _FakeNvc(frame_count=600, keyframes=[0, 250, 500], latency=10)
+    monkeypatch.setattr(import_mod, "probe_video_colorimetry_attrs", lambda path: {})
+
+    with pytest.raises(ExactSeekDecodeRefused, match="exceeded 256 packets for frame 249"):
+        import_sampled_training_pynvvc(
+            video_path=video,
+            zarr_path=tmp_path / "training.zarr",
+            source_frame_count=600,
+            frame_list=[249],
+            config_path=_config(tmp_path),
+            require_cuda=False,
+            decode_mode="exact_seek",
+            reader_factory=_no_sequential_reader,
+            exact_seek_source_factory=lambda path, *, gpu_id: PynvvcExactSeekSource(
+                path, gpu_id=gpu_id, nvc_module=nvc
+            ),
+        )
+    assert not list(tmp_path.glob("*.zarr*"))
+
+
+@pytest.mark.parametrize("mode", ["auto", "seek", ""])
+def test_an_unknown_decode_mode_is_refused_before_anything_opens(
+    tmp_path: Path, monkeypatch, mode: str
+) -> None:
+    with pytest.raises(ValueError, match="decode_mode must be one of sequential, exact_seek"):
+        _import(
+            tmp_path,
+            monkeypatch,
+            decode_mode=mode,
+            reader_factory=_no_sequential_reader,
+            exact_seek_source_factory=_no_seek_source,
+        )
+    assert not list(tmp_path.glob("*.zarr*"))
+
+
+# --- publication --------------------------------------------------------------
+
+
+def _publish(
+    tmp_path: Path, monkeypatch, *, video: Path | None = None, **kwargs: Any
+) -> dict[str, Any]:
+    """The real publisher over the real importer; only the decoders are fakes."""
+
+    nvc = _FakeNvc(frame_count=FRAME_COUNT, keyframes=KEYFRAMES, latency=2)
+    defaults = import_sampled_training_pynvvc.__kwdefaults__
+    monkeypatch.setitem(defaults, "reader_factory", _SequentialReader)
+    monkeypatch.setitem(
+        defaults,
+        "exact_seek_source_factory",
+        lambda path, *, gpu_id: PynvvcExactSeekSource(path, gpu_id=gpu_id, nvc_module=nvc),
+    )
+    monkeypatch.setattr(import_mod, "probe_video_colorimetry_attrs", lambda path: {})
+    scratch = tmp_path / "node" / "job"
+    scratch.mkdir(parents=True)
+    recording = tmp_path / "recording"
+    recording.mkdir()
+    frame_list = tmp_path / "frames.json"
+    frame_list.write_text(
+        json.dumps(
+            {
+                "schema_id": "palette.sampled_training_frame_list",
+                "schema_version": 1,
+                "source_frame_indices": SELECTED,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return publication_mod.publish_sampled_training_base(
+        destination=tmp_path / "published" / "training.zarr",
+        scratch_root=scratch,
+        video_path=video or _video(tmp_path),
+        source_frame_count=FRAME_COUNT,
+        frame_step=None,
+        frame_list_path=frame_list,
+        skip_tail_frames=0,
+        config_path=_config(tmp_path),
+        camera_id=None,
+        recording_dir=recording,
+        h5_path=None,
+        require_cuda=False,
+        **kwargs,
+    )
+
+
+def test_publication_records_exact_seek_and_default_publication_does_not(
+    tmp_path: Path, monkeypatch
+) -> None:
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    default = _publish(tmp_path / "a", monkeypatch)
+    seek = _publish(tmp_path / "b", monkeypatch, decode_mode="exact_seek")
+
+    assert "decode_mode" not in default["import"]
+    assert seek["import"]["decode_mode"] == "exact_seek"
+    roots = {
+        name: zarr.open_group(
+            str(tmp_path / name / "published" / "training.zarr"),
+            mode="r",
+            use_consolidated=False,
+        )
+        for name in ("a", "b")
+    }
+    params = {
+        name: root.attrs["sampled_training_base_publication"]["run_provenance"]["params"]
+        for name, root in roots.items()
+    }
+    assert "decode_mode" not in params["a"]
+    assert params["b"]["decode_mode"] == "exact_seek"
+    # Apart from the mode, the two records hold the same parameters (the
+    # config path differs only by this test's two directories).
+    assert set(params["b"]) - set(params["a"]) == {"decode_mode"}
+    for key in set(params["a"]) - {"config_path"}:
+        assert params["b"][key] == params["a"][key], key
+    assert NEW_ATTRS.isdisjoint(roots["a"]["raw_video"].attrs)
+    assert roots["b"]["raw_video"].attrs["decode_mode_effective"] == "exact_seek"
+    for name in ("images_full", "images_ds", "original_frame_indices"):
+        np.testing.assert_array_equal(
+            roots["a"]["raw_video"][name][:], roots["b"]["raw_video"][name][:]
+        )
+
+
+def test_publication_refuses_an_unknown_decode_mode_before_the_importer(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def unexpected_import(**kwargs: Any) -> Any:
+        raise AssertionError("an unknown decode mode reached the importer")
+
+    monkeypatch.setattr(publication_mod, "import_sampled_training_pynvvc", unexpected_import)
+    with pytest.raises(ValueError, match="decode_mode must be one of"):
+        _publish(tmp_path, monkeypatch, decode_mode="auto")
+
+
+def test_publication_refuses_a_video_exact_seek_cannot_read_and_publishes_nothing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    with pytest.raises(ExactSeekDecodeRefused, match="composition offsets"):
+        _publish(
+            tmp_path,
+            monkeypatch,
+            video=_video(tmp_path, ctts=True),
+            decode_mode="exact_seek",
+        )
+    assert not (tmp_path / "published").exists()
+    assert not list((tmp_path / "node" / "job").iterdir())
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ({"decode_mode_requested": "sequential"}, "must name the same known decode mode"),
+        ({"decode_mode_effective": "auto", "decode_mode_requested": "auto"}, "known decode mode"),
+        ({"exact_seek_decode": None}, "one seek per stored frame"),
+        ({"exact_seek_decode": {"seek_count": 3}}, "one seek per stored frame"),
+    ],
+)
+def test_validation_holds_an_exact_seek_base_to_its_record(
+    tmp_path: Path, monkeypatch, change: dict[str, Any], reason: str
+) -> None:
+    nvc = _FakeNvc(frame_count=FRAME_COUNT, keyframes=KEYFRAMES)
+    _import(tmp_path, monkeypatch, decode_mode="exact_seek", nvc=nvc)
+    raw = zarr.open_group(str(tmp_path / "training.zarr"), mode="a")["raw_video"]
+    for key, value in change.items():
+        if value is None:
+            del raw.attrs[key]
+        elif isinstance(value, dict):
+            raw.attrs[key] = {**raw.attrs[key], **value}
+        else:
+            raw.attrs[key] = value
+
+    with pytest.raises(ValueError, match=reason):
+        validate_sampled_training_base(
+            tmp_path / "training.zarr",
+            source_frame_count=FRAME_COUNT,
+            frame_step=None,
+            skip_tail_frames=0,
+            frame_list=SELECTED,
+        )
+
+
+def test_validation_refuses_a_seek_record_on_a_sequential_base(tmp_path: Path, monkeypatch) -> None:
+    _import(tmp_path, monkeypatch, decode_mode="sequential")
+    raw = zarr.open_group(str(tmp_path / "training.zarr"), mode="a")["raw_video"]
+    raw.attrs.update(
+        {
+            "decode_mode_requested": "sequential",
+            "decode_mode_effective": "sequential",
+            "exact_seek_decode": {"seek_count": len(SELECTED)},
+        }
+    )
+
+    with pytest.raises(ValueError, match="only valid on a base decoded by exact seek"):
+        validate_sampled_training_base(
+            tmp_path / "training.zarr",
+            source_frame_count=FRAME_COUNT,
+            frame_step=None,
+            skip_tail_frames=0,
+            frame_list=SELECTED,
+        )
+
+
+def test_publisher_cli_decode_mode_is_explicit_and_defaults_to_sequential(tmp_path: Path) -> None:
+    base = [
+        "--destination", str(tmp_path / "out.zarr"),
+        "--scratch-root", str(tmp_path),
+        "--video-path", str(tmp_path / "video.mp4"),
+        "--source-frame-count", "10",
+        "--recording-dir", str(tmp_path),
+        "--frame-step", "3",
+    ]
+
+    assert cli_mod._parse_args(base).decode_mode == "sequential"  # noqa: SLF001
+    assert cli_mod._parse_args(base + ["--decode-mode", "exact_seek"]).decode_mode == "exact_seek"  # noqa: SLF001
+    with pytest.raises(SystemExit):
+        cli_mod._parse_args(base + ["--decode-mode", "auto"])  # noqa: SLF001
+
+
+# --- the shared exact-seek owner ----------------------------------------------
+
+
+def _seek(nvc: _FakeNvc, target: int, **kwargs: Any):
+    return decode_one_frame_from_preceding_keyframe(
+        demuxer=nvc.CreateDemuxer(filename="x"),
+        decoder=nvc.CreateDecoder(gpuid=0, codec="hevc", usedevicememory=True),
+        target_frame_index=target,
+        materialize_frame=lambda surface: surface.numpy()[:HEIGHT].copy(),
+        **kwargs,
+    )
+
+
+def test_the_last_frames_need_the_end_of_stream_flush_which_is_opt_in() -> None:
+    nvc = _FakeNvc(frame_count=FRAME_COUNT, keyframes=KEYFRAMES, latency=2)
+
+    # Unchanged default: a frame the decoder still holds when packets run out is refused.
+    with pytest.raises(RuntimeError, match="seek reached an empty packet"):
+        _seek(nvc, 59)
+
+    frame, proof = _seek(nvc, 59, flush_at_end_of_stream=True)
+    np.testing.assert_array_equal(frame, _surface(59).numpy()[:HEIGHT])
+    assert proof["end_of_stream_flush"] is True
+    assert proof["target_packet_number"] == 10
+    assert proof["packets_submitted_through_target_output"] == 10
+    assert proof["packets_after_target_for_decoder_latency"] == 0
+
+    # A frame returned before the packets run out carries no flush marker and
+    # the proof it always carried.
+    frame, proof = _seek(nvc, 30, flush_at_end_of_stream=True)
+    np.testing.assert_array_equal(frame, _surface(30).numpy()[:HEIGHT])
+    assert proof == {
+        "target_frame_index": 30,
+        "seek_timestamp": 30,
+        "keyframe_packet_pts": 25 * DELTA,
+        "target_packet_pts": 30 * DELTA,
+        "target_packet_number": 6,
+        "packets_submitted_through_target_output": 8,
+        "packets_after_target_for_decoder_latency": 2,
+        "exact_frame_proof": "demuxer_isSeekDone_exact_monotonic_pts_ordered_display_queue",
+    }
+
+
+def test_the_flush_never_stands_in_for_a_target_packet_that_was_not_read() -> None:
+    """The demuxer runs out before the target: refused with or without the flush."""
+
+    nvc = _FakeNvc(frame_count=FRAME_COUNT, keyframes=KEYFRAMES, demuxer_delta=2 * DELTA)
+
+    with pytest.raises(ExactSeekError, match="seek reached an empty packet"):
+        _seek(nvc, 40, flush_at_end_of_stream=True)
+
+
+def test_exact_seek_errors_are_runtime_errors_for_existing_callers() -> None:
+    assert issubclass(ExactSeekError, RuntimeError)
+
+
+def test_the_plan_names_each_frames_keyframe_and_times() -> None:
+    plan = plan_container_verified_exact_seek(
+        frame_indices=[0, 24, 25, 59],
+        sync_sample_indices=KEYFRAMES,
+        sample_count=FRAME_COUNT,
+        uniform_sample_delta=DELTA,
+    )
+
+    assert [
+        (item.frame_index, item.keyframe_index, item.target_packet_number) for item in plan
+    ] == [(0, 0, 1), (24, 0, 25), (25, 25, 1), (59, 50, 10)]
+    assert [item.keyframe_pts for item in plan] == [0, 0, 25 * DELTA, 50 * DELTA]
+    assert [item.target_pts for item in plan] == [0, 24 * DELTA, 25 * DELTA, 59 * DELTA]
+    with pytest.raises(ExactSeekError, match="frame durations are not constant"):
+        plan_container_verified_exact_seek(
+            frame_indices=[0],
+            sync_sample_indices=KEYFRAMES,
+            sample_count=FRAME_COUNT,
+            uniform_sample_delta=None,
+        )
+    with pytest.raises(ExactSeekError, match="2-packet limit"):
+        plan_container_verified_exact_seek(
+            frame_indices=[2],
+            sync_sample_indices=KEYFRAMES,
+            sample_count=FRAME_COUNT,
+            uniform_sample_delta=DELTA,
+            max_packets_per_seek=2,
+        )
+
+
+@pytest.mark.parametrize(
+    "stts,keyframes,expected_delta,expected_sync",
+    [
+        ([(60, DELTA)], [0, 25, 50], DELTA, (0, 25, 50)),
+        # The last sample's own duration places no frame.
+        ([(59, DELTA), (1, 7)], [0, 25, 50], DELTA, (0, 25, 50)),
+        # Split into runs of the same duration.
+        ([(20, DELTA), (40, DELTA)], [0], DELTA, (0,)),
+        # A gap: frames after it are later than their number says.
+        ([(30, DELTA), (1, 2 * DELTA), (29, DELTA)], [0, 25, 50], None, (0, 25, 50)),
+        # No stss: every sample is a sync sample.
+        ([(4, DELTA)], None, DELTA, (0, 1, 2, 3)),
+    ],
+)
+def test_the_mp4_index_says_whether_frame_number_and_time_agree(
+    tmp_path: Path,
+    stts: list[tuple[int, int]],
+    keyframes: list[int] | None,
+    expected_delta: int | None,
+    expected_sync: tuple[int, ...],
+) -> None:
+    index = video_track_sync_samples(
+        _write_mp4_index(tmp_path / "index.mp4", stts=stts, keyframes=keyframes)
+    )
+
+    assert index.timescale == TIMESCALE
+    assert index.sample_count == sum(count for count, _ in stts)
+    assert index.uniform_sample_delta == expected_delta
+    assert index.sync_sample_indices == expected_sync
+    assert len(index.sync_sample_pts) == len(expected_sync)
+    if expected_delta is not None:
+        assert index.sync_sample_pts == tuple(i * expected_delta for i in expected_sync)
+
+
+# --- the real demuxer (CPU), a fake decoder -----------------------------------
+
+
+@pytest.mark.parametrize("latency", [0, 4])
+def test_the_real_demuxer_reads_the_packets_the_index_names_for_every_frame(
+    tmp_path: Path, latency: int
+) -> None:
+    """PyNvVideoCodec's demuxer needs no GPU, so its frame-number mapping is checked here.
+
+    Every frame of a GOP-8 video is sought in increasing and then decreasing
+    order (so seeks follow an end of stream), with a decoder that returns each
+    frame ``latency`` packets late and the rest at end of stream.
+    """
+
+    nvc = pytest.importorskip("PyNvVideoCodec")
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("ffmpeg is required to synthesize the test video")
+    video = tmp_path / "gop8.mp4"
+    completed = subprocess.run(
+        [
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=30", "-frames:v", "43",
+            "-c:v", "mpeg4", "-q:v", "2", "-g", "8", "-bf", "0", "-pix_fmt", "yuv420p",
+            str(video),
+        ],
+        check=False, capture_output=True, text=True,
+    )
+    if completed.returncode != 0:
+        pytest.skip(f"ffmpeg could not synthesize the test video: {completed.stderr[-200:]}")
+    index = video_track_sync_samples(video)
+    assert index.sample_count == 43 and index.sync_sample_indices == (0, 8, 16, 24, 32, 40)
+    plan = plan_container_verified_exact_seek(
+        frame_indices=range(index.sample_count),
+        sync_sample_indices=index.sync_sample_indices,
+        sample_count=index.sample_count,
+        uniform_sample_delta=index.uniform_sample_delta,
+    )
+
+    class LatencyDecoder:
+        """Returns the presentation time of each packet, ``latency`` packets late."""
+
+        def __init__(self) -> None:
+            self.held: list[int] = []
+
+        def Decode(self, packet: Any) -> list[int]:  # noqa: N802
+            if int(packet.bsl) <= 0:
+                out, self.held = self.held, []
+                return out
+            self.held.append(int(packet.pts))
+            return [self.held.pop(0)] if len(self.held) > latency else []
+
+    demuxer = nvc.CreateDemuxer(filename=str(video))
+    flushes = 0
+    for expectation in plan + plan[::-1]:
+        decoded_pts, proof = decode_one_frame_from_preceding_keyframe(
+            demuxer=demuxer,
+            decoder=LatencyDecoder(),
+            target_frame_index=expectation.frame_index,
+            materialize_frame=lambda frame: frame,
+            flush_at_end_of_stream=True,
+        )
+        seek_mod.check_exact_seek_proof(expectation, proof)
+        assert decoded_pts == expectation.target_pts
+        flushes += bool(proof.get("end_of_stream_flush"))
+    # Only the last ``latency`` frames need the flush, once in each direction.
+    assert flushes == 2 * latency
+
+
+# --- real NVDEC: the two modes agree byte for byte -----------------------------
+
+
+GPU_GOP = 8
+GPU_FRAMES = 43
+GPU_SHAPE = (192, 256)
+
+
+def _write_gop_video(tmp_path: Path) -> Path:
+    """An HEVC (else H.264) video with predicted frames and no B-frames."""
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("ffmpeg is required to synthesize the test video")
+    height, width = GPU_SHAPE
+    rng = np.random.default_rng(5)
+    base = rng.integers(0, 256, size=(height, width), dtype=np.uint8)
+    raw = tmp_path / "frames.yuv"
+    with raw.open("wb") as handle:
+        for index in range(GPU_FRAMES):
+            # A different picture every frame, so a wrong frame cannot match.
+            frame = np.roll(base, shift=(3 * index, 5 * index), axis=(0, 1)).copy()
+            frame[:16, :16] = (index * 5) % 256
+            handle.write(frame.tobytes())
+            handle.write(np.full((height // 2, width // 2), 128, dtype=np.uint8).tobytes() * 2)
+    video = tmp_path / "gop.mp4"
+    head = [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s:v", f"{width}x{height}", "-r", "30",
+        "-i", str(raw), "-frames:v", str(GPU_FRAMES),
+    ]
+    tail = ["-pix_fmt", "yuv420p", str(video)]
+    gop = str(GPU_GOP)
+    encoders = (
+        # The codec and GOP shape Orange's recorder writes: HEVC, no B-frames.
+        ["-c:v", "hevc_nvenc", "-g", gop, "-bf", "0"],
+        [
+            "-c:v", "libx265", "-x265-params",
+            f"keyint={gop}:min-keyint={gop}:bframes=0:scenecut=0:log-level=error",
+        ],
+        ["-c:v", "libx264", "-g", gop, "-keyint_min", gop, "-bf", "0", "-sc_threshold", "0"],
+    )
+    errors = []
+    for encoder in encoders:
+        completed = subprocess.run(
+            head + encoder + tail, check=False, capture_output=True, text=True
+        )
+        if completed.returncode == 0:
+            return video
+        errors.append(completed.stderr.strip()[-200:])
+    pytest.skip(f"ffmpeg could not synthesize a GOP test video: {errors}")
+
+
+@pytest.mark.gpu
+def test_real_exact_seek_pixels_equal_real_sequential_pixels(tmp_path: Path, monkeypatch) -> None:
+    video = _write_gop_video(tmp_path)
+    index = video_track_sync_samples(video)
+    keyframes = list(index.sync_sample_indices)
+    assert index.sample_count == GPU_FRAMES and index.uniform_sample_delta
+    # Predicted frames exist between keyframes.
+    assert 2 < len(keyframes) < GPU_FRAMES and max(np.diff(keyframes)) > 1
+    try:
+        from fisheye.shared.pynvvc_luma_rgb import PynvvcLumaRgbReader
+
+        probe = PynvvcLumaRgbReader(video, start_frame=0, gpu_id=0)
+        next(probe.iter_frames())
+        probe.close()
+    except Exception as exc:
+        pytest.skip(f"PyNvVideoCodec GPU reader is unavailable: {exc}")
+
+    last = GPU_FRAMES - 1
+    selected = sorted(
+        {0, 1, last - 1, last}
+        | {frame for key in keyframes for frame in (key - 1, key, key + 1) if 0 <= frame <= last}
+        | {keyframes[1] + GPU_GOP // 2}
+    )
+    config = tmp_path / "import.yaml"
+    config.write_text(
+        "import:\n  resolutions: both\n  downsampled:\n    size: [96, 128]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(import_mod, "probe_video_colorimetry_attrs", lambda path: {})
+    for mode in ("sequential", "exact_seek"):
+        import_sampled_training_pynvvc(
+            video_path=video,
+            zarr_path=tmp_path / f"{mode}.zarr",
+            source_frame_count=GPU_FRAMES,
+            frame_list=selected,
+            config_path=config,
+            decode_mode=mode,
+        )
+
+    sequential = zarr.open_group(str(tmp_path / "sequential.zarr"), mode="r")["raw_video"]
+    seek = zarr.open_group(str(tmp_path / "exact_seek.zarr"), mode="r")["raw_video"]
+    assert seek["original_frame_indices"][:].tolist() == selected
+    for name in ("original_frame_indices", "images_full", "images_ds"):
+        np.testing.assert_array_equal(seek[name][:], sequential[name][:])
+    full = seek["images_full"][:]
+    assert full.shape == (len(selected), *GPU_SHAPE)
+    # The selected frames are all different pictures.
+    assert len({frame.tobytes() for frame in full}) == len(selected)
+    record = seek.attrs["exact_seek_decode"]
+    assert record["seek_count"] == len(selected)
+    assert record["target_packet_number_max"] == max(
+        frame - max(key for key in keyframes if key <= frame) + 1 for frame in selected
+    )
+    assert record["target_packet_number_max"] > 1
+    assert record["container"]["sync_sample_count"] == len(keyframes)
+    assert seek.attrs["decode_backend"] == sequential.attrs["decode_backend"] == "pynvvc_luma"
+    assert NEW_ATTRS.isdisjoint(sequential.attrs)
+    print("exact_seek_decode", json.dumps(record, sort_keys=True))
