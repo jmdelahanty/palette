@@ -299,6 +299,49 @@ def test_drawing_the_missing_caudal_chamber_marks_it_edited(tmp_path) -> None:
     assert bool(run["seed_valid"][EMPTY_CAUDAL_ROW, 3]) is False  # the seed's own record is untouched
 
 
+# --- the absent mark on the new parts (PR #666's mark, the user's decision of 2026-12-24) ---
+
+
+def test_the_three_new_parts_can_be_marked_absent_and_the_body_cannot(tmp_path) -> None:
+    from fisheye.shared import subject_mask_seed_validity as sv
+
+    store = _store(tmp_path)
+    source, refined = _editable(store)
+    run = refined.group
+    row = EMPTY_CAUDAL_ROW
+    assert not sv.refined_run_row_validity(run)[row, 3]  # empty seed, nobody drew: not a label
+
+    def apply(component, flags, masks=None):
+        edited = np.asarray(run["masks_roi"][row:row + 1], dtype=np.uint8).copy()
+        if masks is not None:
+            edited[0, LABELS.index(component)] = masks
+        return review._apply_refined_subject_roi_rows(
+            source=source, refined=refined, roi_indices=[row], edited_masks_batch=edited,
+            component_names=(component,), marked_absent=flags,
+        )
+
+    # The caudal chamber the seed left empty: marked absent, it becomes a label.
+    apply("swim_bladder_caudal", [True])
+    assert sv.marked_absent_cells(run, None, "swim_bladder_caudal", [row]) == [True]
+    assert sv.refined_run_row_validity(run)[row, 3]
+    assert run.attrs[sv.MARKED_ABSENT_CONTRACT_ATTR]["markable_components"] == [
+        "eyes_both", "swim_bladder_rostral", "swim_bladder_caudal"]
+    # Rostral chamber and both eyes: a mark needs the empty mask.
+    for component in ("swim_bladder_rostral", "eyes_both"):
+        with pytest.raises(sv.MarkedAbsentError, match="not empty"):
+            apply(component, [True])
+        apply(component, [True], masks=np.zeros((fx.SIZE, fx.SIZE), dtype=np.uint8))
+        assert sv.marked_absent_cells(run, None, component, [row]) == [True]
+    # The body cannot be marked, here as on a v1 run.
+    with pytest.raises(sv.MarkedAbsentError, match="cannot be marked absent"):
+        apply("subject_body", [True], masks=np.zeros((fx.SIZE, fx.SIZE), dtype=np.uint8))
+    assert np.asarray(run["masks_roi"][row, 0]).any()
+    # Drawing the chamber clears its mark.
+    apply("swim_bladder_caudal", None, masks=fx.disk((16, 32), 4).astype(np.uint8))
+    assert sv.marked_absent_cells(run, None, "swim_bladder_caudal", [row]) == [False]
+    assert sv.refined_run_row_validity(run)[row, 3]  # valid by the edit now
+
+
 # --- a v1 name on the new schema is refused, never mapped to a chamber -----------
 
 

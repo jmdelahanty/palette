@@ -101,7 +101,8 @@ EMPTY = np.zeros_like(DISK)
 
 def test_the_names_are_the_contracts():
     assert sv.MARKED_ABSENT_ARRAY == "marked_absent"
-    assert sv.MARKED_ABSENT_COMPONENTS == ("eye_left", "eye_right", "swim_bladder")
+    assert sv.MARKED_ABSENT_COMPONENTS == (
+        "eye_left", "eye_right", "swim_bladder", "eyes_both", "swim_bladder_rostral", "swim_bladder_caudal")
     assert sv.MARKED_ABSENT_CONTRACT_ATTR == "marked_absent_contract"
     assert sv.MARKED_ABSENT_SCHEMA == "palette.refined_subject_mask_marked_absent.v1"
     # The recorded rule of every existing seeded store is not renamed.
@@ -127,7 +128,8 @@ def test_the_array_is_created_only_by_the_first_true_mark(store, policy):
     contract = group.attrs[sv.MARKED_ABSENT_CONTRACT_ATTR]
     assert contract["schema"] == sv.MARKED_ABSENT_SCHEMA and contract["array"] == "marked_absent"
     assert contract["components"] == LABELS and contract["rule"] == sv.MARKED_ABSENT_RULE
-    assert contract["markable_components"] == list(sv.MARKED_ABSENT_COMPONENTS)
+    # A subject_v1_lr run records its own markable parts, as before the new schema's names were added.
+    assert contract["markable_components"] == ["eye_left", "eye_right", "swim_bladder"]
     # The seed validity record of the run is untouched.
     assert group.attrs["seed_validity"]["export_rule"] == "supervised_where_seed_valid_or_edit_applied"
 
