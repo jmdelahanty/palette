@@ -1257,6 +1257,46 @@ def test_refined_run_mismatch_is_refused(tmp_path, monkeypatch) -> None:
         _resolve(_open(source), V7, eye_geometry_run=GEOMETRY_RUN)
 
 
+def test_public_subject_shape_refined_binding_reads_returns_none_and_refuses(
+    tmp_path, monkeypatch
+) -> None:
+    """Pin the public binding reader on the v7 fixture's subject-shape run."""
+
+    source = tmp_path / "source.zarr"
+    build_v7_source(monkeypatch, source)
+    shape = _open(source, "a")[tm._SHAPE_RUN_PATH]
+    # None: the fixture's subject shape is not bundle-sourced.
+    assert eye_writer.SUBJECT_SHAPE_SOURCE_BINDING_ATTR not in shape.attrs
+    assert eye_writer.subject_shape_refined_binding(shape) is None
+
+    # Returns the sealed authorities as stored (leading "/" kept).
+    binding = {
+        "authorities": {
+            "refined_run_path": f"/refined_subject_masks_runs/{REFINED_RUN}",
+            "refined_manifest_payload_digest": "8" * 64,
+            "other": "ignored",
+        }
+    }
+    shape.attrs["subject_shape_source_binding"] = binding
+    shape.attrs["subject_shape_source_binding_sha256"] = canonical_json_sha256(binding)
+    assert eye_writer.subject_shape_refined_binding(shape) == {
+        "refined_run_path": f"/refined_subject_masks_runs/{REFINED_RUN}",
+        "refined_manifest_payload_digest": "8" * 64,
+    }
+
+    # Refuses: the record does not reproduce its digest.
+    shape.attrs["subject_shape_source_binding_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="does not reproduce its digest"):
+        eye_writer.subject_shape_refined_binding(shape)
+
+    # Refuses: the digest matches but the record names no authorities mapping.
+    unbound = {"authorities": None}
+    shape.attrs["subject_shape_source_binding"] = unbound
+    shape.attrs["subject_shape_source_binding_sha256"] = canonical_json_sha256(unbound)
+    with pytest.raises(ValueError, match="names no refined-run authority"):
+        eye_writer.subject_shape_refined_binding(shape)
+
+
 def test_refined_path_mismatch_is_refused_even_when_digests_agree(tmp_path, monkeypatch) -> None:
     """The refined-run path is compared on its own, not only through the digest."""
 
