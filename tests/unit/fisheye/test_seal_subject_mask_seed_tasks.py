@@ -77,7 +77,7 @@ def test_the_sealed_task_has_exactly_the_chain_keys_and_the_registered_model(wor
     assert mfx.sha(world["registry"]) == before  # read-only
     task = _task(world)
     values = task["values"]
-    assert set(values) == set(DEFINITION.task_keys) and len(values) == 22
+    assert set(values) == set(DEFINITION.task_keys) and len(values) == 23
     assert task["chain_id"] == "subject_mask_seed" and task["recording_id"] == "recA_training"
     assert values["training_zarr"] == str(world["store_a"])
     assert values["model_run_id"] == mfx.RUN_ID
@@ -98,7 +98,16 @@ def test_the_sealed_task_has_exactly_the_chain_keys_and_the_registered_model(wor
     assert values["crop_pixel_contract"] == report["pixel_contract"] == mfx.CONTRACT
     assert values["crop_source_compression"] == sfx.NOT_RECORDED_COMPRESSION_JSON
     assert report["crop_source_compression"] == "unknown"
+    # The declaration covers every row, and the sealed row naming says the
+    # name was declared, not read by row.
+    assert values["crop_row_naming"] == sfx.row_naming_json(5)
+    assert report["crop_row_naming"] == sfx.row_naming(5) and report["crop_row_naming_note"] == ""
+    assert report["crop_row_naming"]["named_by"] == "declared_roi_pixel_contract"
     assert report["crop_source_compression_record"] == json.loads(sfx.NOT_RECORDED_COMPRESSION_JSON)
+    assert report["crop_source_compression_detail"] == sfx.NOT_RECORDED_COMPRESSION_DETAIL
+    # A declared-contract crop run is not of the acquisition-hybrid provider: the
+    # crop publication validator does not apply, and the report says so.
+    assert report["crop_run_publication"] == sfx.PUBLICATION_NOT_THIS_PROVIDER
     assert report["model_trained_on_compression"] == "not_recorded_by_model_registration"
     assert report["compression_note"] == (
         "the store's crop run records no compression for its crops; the model registration "
@@ -312,10 +321,17 @@ def test_a_lossless_store_seals_with_the_lossless_record_and_no_note(world, caps
     assert json.loads(values["crop_source_compression"]) == sfx.LOSSLESS_COMPRESSION
     # Canonical: sorted keys, no whitespace.
     assert values["crop_source_compression"] == json.dumps(
-        sfx.LOSSLESS_COMPRESSION, sort_keys=True, separators=(",", ":"))
+        sfx.LOSSLESS_COMPRESSION, sort_keys=True, separators=(",", ":")) == sfx.LOSSLESS_COMPRESSION_JSON
     assert report["pixel_contract_source"] == "authoritative"
     assert report["crop_source_compression"] == "lossless"
     assert report["crop_source_compression_record"] == sfx.LOSSLESS_COMPRESSION
+    # The encoder description is in the report, not in the sealed value.
+    assert report["crop_source_compression_detail"] == sfx.LOSSLESS_COMPRESSION_DETAIL
+    assert report["crop_run_publication"] == sfx.PUBLICATION_VALIDATED
+    # Every row of a run the whole-run reader names is named.
+    assert values["crop_row_naming"] == sfx.row_naming_json(5, named_by="authoritative")
+    assert report["crop_row_naming"]["unnamed_row_count"] == 0
+    assert report["crop_row_naming"]["unnamed_row_reasons"] == {}
     assert report["model_trained_on_compression"] == "not_recorded_by_model_registration"
     assert report["compression_note"] == "" and "note:" not in captured.err
 
@@ -333,8 +349,10 @@ def test_a_constant_qp_store_seals_with_its_qp_and_rule_and_the_note_is_printed(
     assert values["crop_pixel_contract"] == mfx.CONTRACT  # the same name as a lossless run
     record = json.loads(values["crop_source_compression"])
     assert record == sfx.cqp_compression(29)
-    assert (record["qp"], record["rule"], record["resolved_gop_length"]) == (
-        29, "palette.orange_crop_cqp_gop1.v1", 1)
+    assert values["crop_source_compression"] == (
+        '{"kind":"constant_qp","qp":29,"rule":"palette.orange_crop_cqp_gop1.v1","status":"recorded"}')
+    assert report["crop_source_compression_detail"] == sfx.cqp_compression_detail(29)
+    assert report["crop_run_publication"] == sfx.PUBLICATION_VALIDATED
     note = ("store crops are constant QP 29 (palette.orange_crop_cqp_gop1.v1); the model "
             "registration records no compression for its training crops")
     assert report["compression_note"] == note
@@ -359,8 +377,18 @@ def test_an_authoritative_contract_withheld_for_its_compression_is_refused(world
     # The bare resolver names the contract; the sealer no longer takes it alone.
     assert authoritative_crop_roi_pixel_contract(crop, run_id=sfx.CROP_RUN)["name"] == mfx.CONTRACT
     status = reason[len("compression_"):]
-    with pytest.raises(sealer.SealRefused, match=rf"withheld \({reason}\).*status '{status}'"):
+    with pytest.raises(sealer.SealRefused, match=rf"withheld \({reason}\).*status '{status}'") as refusal:
         _seal(world)
+    message = str(refusal.value)
+    # The advice depends on the reason: a missing record can be added, a wrong one must be corrected.
+    if record is None:
+        assert "records no compression for its source crops" in message
+        assert "have the compression recorded on the crop run" in message
+        assert "or build a new crop run" in message and "must be corrected" not in message
+    else:
+        assert "is not an admitted rule: source_crop_compression names no admitted rule" in message
+        assert "the record itself must be corrected" in message
+        assert "have the compression recorded" not in message and "cannot be read" not in message
     assert not (world["campaign"] / "tasks").exists()
 
 
@@ -378,8 +406,26 @@ def test_a_declared_contract_run_with_an_unadmitted_record_is_refused(world) -> 
     # Review of PR #667 (S4): sealed, its record would be all nulls, so a change of the
     # crops' compression between sealing and seeding could not be seen.
     _crop(world["store_a"]).attrs["source_crop_compression"] = {"rule": "someone_elses_rule"}
-    with pytest.raises(sealer.SealRefused, match="not an admitted rule"):
+    with pytest.raises(sealer.SealRefused, match=(
+            "declares pixel contract .* and records a compression that is not an admitted rule: "
+            "source_crop_compression names no admitted rule.*the record itself must be corrected")) as refusal:
         _seal(world)
+    assert "cannot be read" not in str(refusal.value)
+    assert not (world["campaign"] / "tasks").exists()
+
+
+def test_a_run_with_no_contract_and_an_unadmitted_record_is_told_about_the_contract_first(world) -> None:
+    crop = _crop(world["store_a"])
+    del crop.attrs["roi_pixel_contract"]
+    crop.attrs["source_crop_compression"] = {"rule": "someone_elses_rule"}
+    with pytest.raises(sealer.SealRefused) as refusal:
+        _seal(world)
+    message = str(refusal.value)
+    assert message.startswith(f"crop_runs/{sfx.CROP_RUN} declares no pixel contract")
+    assert "compression status 'not_admitted'" in message
+    assert message.index("declares no pixel contract") < message.index(
+        "It also records a compression that is not an admitted rule: source_crop_compression names")
+    assert message.endswith("that record must be corrected as well")
     assert not (world["campaign"] / "tasks").exists()
 
 
@@ -396,7 +442,10 @@ def test_adding_a_consistent_compression_record_to_a_crop_run_does_not_change_th
         "summary_path": crop.attrs["acquisition_crop_summary_path"], "summary_sha256": summary_sha256}
     after = sealer.crop_run_facts(world["store_a"], sfx.CROP_RUN)
     assert after["compression"] == before["compression"] and "summary_sha256" not in after["compression"]
-    assert after["compression_json"] == before["compression_json"]
+    assert after["compression_json"] == before["compression_json"] == sfx.LOSSLESS_COMPRESSION_JSON
+    assert "summary_sha256" not in after["compression_detail"]
+    # The record is not part of the crop run's publication binding: the run still validates.
+    assert after["crop_run_publication"] == sfx.PUBLICATION_VALIDATED
 
 
 def _run_chain_to_seed(world: dict, values: dict) -> list[str]:
@@ -430,13 +479,16 @@ def test_a_constant_qp_task_drives_the_chain_and_the_seed_run_carries_the_record
     recorded = zarr.open_group(values["training_zarr"], mode="r", use_consolidated=False)[
         "subject_mask_runs/seed_001"].attrs["seed_crop_source"]
     assert recorded == {
-        "schema": "palette.subject_mask_seed_crop_source.v1",
+        "schema": "palette.subject_mask_seed_crop_source.v2",
         "crop_run": sfx.CROP_RUN,
         "pixel_contract": mfx.CONTRACT,
         "pixel_contract_source": "authoritative",
         "crop_source_compression": sfx.cqp_compression(29),
+        "crop_source_compression_detail": sfx.cqp_compression_detail(29),
         "model_trained_on_compression": "not_recorded_by_model_registration",
         "compression_note": report["compression_note"],
+        "row_naming": json.loads(values["crop_row_naming"]),
+        "crop_run_publication": sfx.PUBLICATION_VALIDATED,
         "compared_to_sealed_task": True,
     }
     command = chain.job_argv(editable, values)
@@ -462,16 +514,23 @@ def test_the_seed_step_refuses_a_crop_run_whose_compression_changed_after_sealin
     assert not (world["store_a"] / "subject_mask_runs").exists()
 
 
+@pytest.mark.parametrize("absent, count", [
+    (("crop_pixel_contract", "crop_source_compression", "crop_row_naming"), 20),
+    (("crop_row_naming",), 22),
+])
 def test_a_task_sealed_before_the_crop_source_keys_is_never_driven_again_and_its_done_steps_stay_done(
-    world,
+    world, absent, count
 ) -> None:
-    """The 16 November 2026 tasks hold the 20 keys of the earlier definition and are complete."""
+    """The 16 November 2026 tasks hold the 20 keys of the earlier definition and are complete.
+
+    A task of the 22-key definition (the crop source keys without the row
+    naming; none was ever sealed) is handled the same way.
+    """
 
     _seal(world)
     path = world["campaign"] / "tasks" / "recA_training.json"
-    values = {key: value for key, value in _task(world)["values"].items()
-              if key not in ("crop_pixel_contract", "crop_source_compression")}
-    assert len(values) == 20
+    values = {key: value for key, value in _task(world)["values"].items() if key not in absent}
+    assert len(values) == count
     path.write_text(json.dumps(chain.seal_task("subject_mask_seed", "recA_training", values)))
     config = chain.parse_config(
         {"schema": chain.CONFIG_SCHEMA, "chain_id": "subject_mask_seed", "campaign_id": "c1",
