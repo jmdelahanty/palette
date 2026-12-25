@@ -115,6 +115,8 @@ def _values(tmp_path: Path, store: Path) -> dict[str, str]:
     return {
         "training_zarr": str(store),
         "crop_run": fx.CROP_RUN,
+        "crop_pixel_contract": fx.PIXEL_CONTRACT,
+        "crop_source_compression": fx.NOT_RECORDED_COMPRESSION_JSON,
         "seed_intermediate": str(tmp_path / "jobs" / "seed.npz"),
         "seed_run": "seed_001",
         "seed_run_path": str(store / "subject_mask_runs" / "seed_001"),
@@ -174,6 +176,9 @@ def test_each_step_runs_from_its_chain_command_line_and_passes_its_check(tmp_pat
     # Review finding S6: the seed check is bound to the sealed model identity and to infer's output.
     for key, wrong in (("model_base_weights_sha256", "c" * 64), ("sam3_identity_sha256", "d" * 64),
                        ("prompt_recipe_id", "sam3_text_prompts_v9"),
+                       ("crop_pixel_contract", "decord_rgb_channel_mean_uint8"),
+                       ("crop_source_compression", json.dumps(fx.LOSSLESS_COMPRESSION, sort_keys=True,
+                                                              separators=(",", ":"))),
                        ("seed_intermediate", str(tmp_path / "jobs" / "other.npz"))):
         with pytest.raises(probes.ProbeNotSatisfied):
             chain._validated(seed, {**values, key: wrong}, None)

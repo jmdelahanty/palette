@@ -57,11 +57,21 @@ from fisheye.shared.zarr.metadata_equivalence import (
     validate_direct_consolidated_subtree,
 )
 from fisheye.shared.zarr.merged_keypoint_training_storage import (
+    LEGACY_SCHEMA_ID,
+    LEGACY_SCHEMA_VERSION,
     PlannedTrainingArray,
     create_planned_training_array,
+    newer_storage_version_problem,
     plan_merged_keypoint_training_arrays,
     storage_plan_manifest,
     validate_merged_keypoint_training_storage,
+)
+from fisheye.shared.zarr.merged_keypoint_visibility import (
+    KEYPOINT_VISIBILITY_ARRAY,
+    KEYPOINT_VISIBILITY_SEMANTICS,
+    VISIBILITY_PLACED,
+    storage_requires_visibility,
+    visibility_errors,
 )
 from fisheye.shared.zarr.crop_consumer import authoritative_crop_roi_pixel_contract
 from fisheye.shared.zarr.training_crop_materialization import (
@@ -80,6 +90,7 @@ from fisheye.shared.zarr.materialized_pose_training_source import (
     inspect_recovered_pose_crop_source,
 )
 from fisheye.utils import export_keypoint_source_digests as source_digests
+from fisheye.utils import export_keypoint_visibility as export_visibility
 from fisheye.utils import prepare_keypoint_training_from_registry as prepare_pose
 from fisheye.shared.system_metadata import build_invocation_record
 from fisheye.training.config import PoseConfig
@@ -2598,9 +2609,17 @@ def _ensure_writable_destination(path: Path, *, overwrite: bool) -> None:
 
 
 def _pose_bbox_from_keypoints_px(
-    keypoints_px: np.ndarray, *, roi_h: int, roi_w: int
+    keypoints_px: np.ndarray,
+    *,
+    roi_h: int,
+    roi_w: int,
+    placed: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Compute pose-training bbox (xywhn) from keypoints in ROI pixel coordinates."""
+    """Compute pose-training bbox (xywhn) from keypoints in ROI pixel coordinates.
+
+    ``placed`` (N,K) says which points have a position; the box is the
+    envelope of those. Without it every point counts, as before.
+    """
     if keypoints_px.ndim != 3 or int(keypoints_px.shape[2]) != 2:
         raise ValueError(
             f"keypoints_px must have shape (N,K,2), got {tuple(keypoints_px.shape)}."
@@ -2614,8 +2633,20 @@ def _pose_bbox_from_keypoints_px(
     keypoints_norm[..., 0] /= float(roi_w)
     keypoints_norm[..., 1] /= float(roi_h)
     keypoints_norm = np.clip(keypoints_norm, 0.0, 1.0)
-
-    finite_mask = np.isfinite(keypoints_norm).all(axis=(1, 2))
+    if placed is not None:
+        placed_mask = np.asarray(placed, dtype=np.bool_)
+        if placed_mask.shape != tuple(keypoints_norm.shape[:2]):
+            raise ValueError(
+                f"placed must have shape (N,K) {tuple(keypoints_norm.shape[:2])}, "
+                f"got {tuple(placed_mask.shape)}."
+            )
+        # A point with no position takes no part in the envelope.
+        keypoints_norm[~placed_mask] = np.nan
+        finite_mask = (
+            np.isfinite(keypoints_norm).all(axis=2) | ~placed_mask
+        ).all(axis=1) & placed_mask.any(axis=1)
+    else:
+        finite_mask = np.isfinite(keypoints_norm).all(axis=(1, 2))
     if not np.all(finite_mask):
         bad = int(np.sum(~finite_mask))
         raise ValueError(
@@ -3026,6 +3057,17 @@ def _export_merged(
         dtype=np.bool_,
         chunks=vector_chunks,
     )
+    # 2 = the point was placed; 0 = it has no position: NaN in keypoints_roi
+    # for a point marked not visible, 0 on a box-only row
+    # (fisheye.shared.zarr.merged_keypoint_visibility).
+    visibility_dest = _create_numeric_array(
+        keypoint_group,
+        name="keypoint_visibility",
+        path=f"keypoints_runs/{run_name}/keypoint_visibility",
+        shape=(total_samples, int(keypoint_shape[0])),
+        dtype=np.uint8,
+        chunks=(vector_chunks[0], int(keypoint_shape[0])),
+    )
     src_dataset_idx_dest = _create_numeric_array(
         source_index_group,
         name="source_dataset_idx",
@@ -3246,7 +3288,26 @@ def _export_merged(
                 source_detect_row_index = np.full(
                     spec.source_sample_count, -1, dtype=np.int32
                 )
+                # Every kept row has visibility 2 at every point (checked above).
+                not_visible_all = np.zeros(
+                    (spec.source_sample_count, int(spec.keypoint_shape[0])),
+                    dtype=np.bool_,
+                )
+                origin_state = export_visibility.MATERIALIZED_ORIGIN_STATE
             else:
+                # Points a person marked not visible in the run the keypoints
+                # are read from; told to the source record as read or absent.
+                not_visible_all, origin_state = (
+                    export_visibility.read_source_not_visible_points(
+                        annotation_group,
+                        run_path=annotation_group_path,
+                        reads=reads,
+                        store=label_store,
+                        rows=spec.source_sample_count,
+                        points=int(spec.keypoint_shape[0]),
+                        source_zarr=spec.annotation_zarr,
+                    )
+                )
                 success_all = np.asarray(
                     reads.take(
                         spec.success_path,
@@ -3322,9 +3383,19 @@ def _export_merged(
             if pad_top:
                 finite_y = np.isfinite(keypoints_export[..., 1])
                 keypoints_export[..., 1][finite_y] += float(pad_top)
-            if np.any(box_only_mask):
-                # Placeholder finite coordinates; loader maps these rows to visibility=0.
-                keypoints_export[box_only_mask] = 0
+            # Box-only rows (coordinates 0) and points marked not visible
+            # (coordinates NaN) get visibility 0; any other non-finite point
+            # of a row that keeps its keypoints refuses the source.
+            keypoints_export, visibility_export = (
+                export_visibility.export_rows_with_visibility(
+                    keypoints_export,
+                    marked=not_visible_all[selected],
+                    box_only=box_only_mask,
+                    source_rows=selected,
+                    origin_state=origin_state,
+                    source_zarr=spec.annotation_zarr,
+                )
+            )
 
             pose_bbox = np.zeros((local_total, 4), dtype=np.float32)
             full_idx = np.where(full_mask)[0]
@@ -3333,6 +3404,16 @@ def _export_merged(
                     keypoints_export[full_idx],
                     roi_h=roi_h,
                     roi_w=roi_w,
+                    placed=visibility_export[full_idx] == VISIBILITY_PLACED,
+                )
+                # A row with a marked point needs a box the trainer can use.
+                export_visibility.require_boxes_above_floor(
+                    pose_bbox_full,
+                    visibility=visibility_export[full_idx],
+                    source_rows=selected[full_idx],
+                    roi_h=roi_h,
+                    roi_w=roi_w,
+                    source_zarr=spec.annotation_zarr,
                 )
                 pose_bbox[full_idx] = pose_bbox_full
             if recovered_materialized:
@@ -3480,6 +3561,7 @@ def _export_merged(
             crop_bbox_dest[offset : offset + local_total] = crop_bbox
             success_dest[offset : offset + local_total] = success
             box_only_dest[offset : offset + local_total] = box_only_mask
+            visibility_dest[offset : offset + local_total] = visibility_export
             frame_idx_dest[offset : offset + local_total] = np.arange(
                 offset, offset + local_total, dtype=np.int64
             )
@@ -3923,6 +4005,7 @@ def _export_merged(
                 "false": "full_keypoint_supervision",
                 "true": "box_only_no_keypoint_coordinates",
             },
+            "keypoint_visibility_semantics": dict(KEYPOINT_VISIBILITY_SEMANTICS),
         }
     )
 
@@ -4055,8 +4138,9 @@ def _export_merged(
             storage_plan_manifest(storage_plans)
             if storage_plans is not None
             else {
-                "schema_id": "palette.legacy_merged_keypoint_training_storage",
-                "schema_version": 1,
+                "schema_id": LEGACY_SCHEMA_ID,
+                # 2: the export carries keypoints_runs/<run>/keypoint_visibility.
+                "schema_version": LEGACY_SCHEMA_VERSION,
                 "profile_id": "legacy_per_array_chunks",
             }
         ),
@@ -4473,6 +4557,13 @@ def validate_merged_keypoint_training_zarr(
         storage_declaration.get("schema_id") == "palette.merged_keypoint_training"
         and int(storage_declaration.get("schema_version") or 0) >= 3
     )
+    # A set written under a storage version newer than this code knows is not
+    # validated on a guess of what that version holds.
+    newer_version = newer_storage_version_problem(storage_declaration)
+    if newer_version is not None:
+        raise ValueError(
+            f"Merged keypoint zarr validation failed:\n- {newer_version}"
+        )
     train_input_format = expected_input_format
     if train_input_format is None:
         if isinstance(training_export, dict):
@@ -4529,6 +4620,29 @@ def validate_merged_keypoint_training_zarr(
     if keypoint_box_only.ndim == 1 and int(keypoint_box_only.shape[0]) != total_samples:
         errors.append(
             f"keypoint_box_only length mismatch ({keypoint_box_only.shape[0]} != {total_samples})."
+        )
+    # An export from before the array carries none: every point of a full row
+    # is placed. From the storage version that introduced it, it is required.
+    keypoint_visibility: Optional[np.ndarray] = None
+    if KEYPOINT_VISIBILITY_ARRAY in kp:
+        keypoint_visibility = np.asarray(kp[KEYPOINT_VISIBILITY_ARRAY][:])
+        errors.extend(
+            visibility_errors(
+                keypoint_visibility,
+                keypoints=keypoints,
+                box_only=keypoint_box_only,
+                boxes_xywhn=bbox,
+                roi_hw=(
+                    (int(roi.shape[1]), int(roi.shape[2])) if roi.ndim >= 3 else None
+                ),
+            )
+        )
+    elif storage_requires_visibility(storage_declaration):
+        errors.append(
+            f"missing required array keypoints_runs/{keypoint_latest}/"
+            f"{KEYPOINT_VISIBILITY_ARRAY} for storage "
+            f"{storage_declaration.get('schema_id')} version "
+            f"{storage_declaration.get('schema_version')}."
         )
 
     if frame_indices.ndim != 1:
@@ -4914,6 +5028,8 @@ def validate_merged_keypoint_training_zarr(
         if path not in root:
             errors.append(f"missing required array {path}.")
 
+    # The source index is read only when nothing above failed.
+    source_index_read = not errors
     if not errors:
         source_dataset_idx = np.asarray(root[src_dataset_idx_path][:])
         source_frame_idx = np.asarray(root[src_frame_idx_path][:])
@@ -5240,6 +5356,12 @@ def validate_merged_keypoint_training_zarr(
         if isinstance(training_export, Mapping)
         else None
     )
+    if not source_index_read and isinstance(materialized_contract, Mapping):
+        # The lineage checks below use the source index, which was not read
+        # because of the errors above; report those instead of failing on it.
+        raise ValueError(
+            "Merged keypoint zarr validation failed:\n- " + "\n- ".join(errors)
+        )
     if isinstance(materialized_contract, Mapping):
         materialized_contract_version = int(
             materialized_contract.get("schema_version") or 1
@@ -5298,6 +5420,18 @@ def validate_merged_keypoint_training_zarr(
                         errors.append(
                             "materialized source row provenance or supervision invalid"
                         )
+                if (
+                    keypoint_visibility is not None
+                    and keypoint_visibility.shape[:1] == (total_samples,)
+                    and np.any(
+                        keypoint_visibility[materialized_rows | recovered_rows]
+                        != VISIBILITY_PLACED
+                    )
+                ):
+                    errors.append(
+                        f"{KEYPOINT_VISIBILITY_ARRAY} must be 2 for every point of a "
+                        "materialized pose-crop row"
+                    )
                 if materialized_contract_version >= 2 and np.any(recovered_rows):
                     normalized_boxes = np.asarray(
                         root["source_index/source_bbox_norm_coords"][:]

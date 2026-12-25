@@ -23,6 +23,30 @@ Purpose: define row-level inclusion semantics for merged pose training exports.
 - `raw_success_plus_box_only`: use raw `detection_success` and also include
   `fish_present_no_keypoints` rows as box-only supervision (`keypoint_box_only=true`).
 
+## Points without a position (2026-12-24)
+
+Row inclusion is unchanged: a row is exported when the policy selects it. A
+selected row may hold points a person marked not visible. The export does not
+drop such a row and does not turn it into a box-only row. It writes
+`keypoints_runs/<run>/keypoint_visibility` (uint8, rows by points; 2 placed,
+0 no position), keeps a marked point empty (NaN) in `keypoints_roi`, and
+computes the row's box from its placed points. Every point of a
+`keypoint_box_only` row is 0 in the array and keeps its coordinates of 0.
+
+A selected row that keeps its keypoints refuses the whole source when it has
+a point without a position that is not marked `manual_not_visible` in a run
+that declares the code, a marked point that still has coordinates, marked
+points and fewer than two placed points, or marked points and a box from the
+placed points under 8 crop pixels in width or height. The loader takes each
+point's visibility from the array, gives a point with no position finite
+coordinates with visibility 0, and must not drop the row.
+
+Exports made before the array existed have none; every point of their full
+rows is placed. The loader and the validator refuse a set whose storage
+version is newer than the newest they know. Details:
+`docs/training_data_workflow.md`, "Points without a position in a merged
+keypoint export".
+
 ## Provenance requirements
 
 Merged keypoint run attrs must include:
@@ -31,6 +55,8 @@ Merged keypoint run attrs must include:
 - `row_gate_applied = true`
 - `row_gate_policy = <policy|mixed>`
 - `row_gate_counts = { ... }`
+- `keypoint_visibility_semantics = {"0": "no_position_nan_where_marked_not_visible_0_on_box_only_rows", "2": "placed"}`
+  (exports that carry `keypoint_visibility`)
 
 Merged manifest/summary should include:
 

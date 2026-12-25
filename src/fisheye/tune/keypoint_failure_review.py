@@ -383,7 +383,15 @@ def _mark_edit_applied(edit_applied_arr: Optional[zarr.Array], roi_idx: int) -> 
     return True
 
 
-def _build_manual_reason(existing: str, *, geom_ok: bool) -> str:
+# Reason tag of a saved row that is not usable because it has a point marked
+# not visible and fewer than two placed points (see
+# ``keypoint_review_backend.placed_points_rule_fails``).
+TOO_FEW_PLACED_POINTS_REASON = "fewer_than_two_placed_points"
+
+
+def _build_manual_reason(
+    existing: str, *, geom_ok: bool, too_few_placed: bool = False
+) -> str:
     existing_tags = [tag for tag in existing.split("|") if tag]
     drop_tags = {
         "detection_failed",
@@ -393,11 +401,14 @@ def _build_manual_reason(existing: str, *, geom_ok: bool) -> str:
         "detection_issue",
         "manual_correction",
         "geometry_issue",
+        TOO_FEW_PLACED_POINTS_REASON,
     }
     kept_tags = [tag for tag in existing_tags if tag not in drop_tags]
     tags = kept_tags + ["manual_correction"]
     if not geom_ok:
         tags.append("geometry_issue")
+    if too_few_placed:
+        tags.append(TOO_FEW_PLACED_POINTS_REASON)
     unique: list[str] = []
     seen = set()
     for tag in tags:

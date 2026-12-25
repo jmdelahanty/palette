@@ -9,7 +9,10 @@ crop run (``crop.frame_indices[source_crop_row_ids] == frame_indices``),
 dense masks and probabilities, per-row per-component validity and its
 consistency with the masks, per-component provenance, the completion marker,
 the payload digest the writer sealed, and that the run was made by the model
-the task sealed. It returns a 64-hex digest of what it checked.
+the task sealed. For a run of the current method it also checks the recorded
+crop source (``seed_crop_source``: pixel contract and the compression of the
+crops) against the crop run and, when given, against the sealed task. It
+returns a 64-hex digest of what it checked.
 """
 
 from __future__ import annotations
@@ -25,6 +28,13 @@ from .promptable_mask_prompt_recipes import (
     UnknownPromptRecipe,
     effective_inference_parameters,
     prompt_recipe,
+)
+from .subject_mask_seed_crop_source import (
+    SEED_CROP_SOURCE_ATTR,
+    SeedCropSourceRefused,
+    compression_record_json,
+    seed_crop_source,
+    seed_crop_source_record,
 )
 from ..shared.subject_mask_seed_validity import (
     SEED_METHOD_PREFIX,
@@ -47,7 +57,13 @@ SEED_MASK_LABELS = ("subject_body", "eye_left", "eye_right", "swim_bladder")
 # fallback seeds no eye (heading_reference_fallback), and the eye rule refuses
 # ambiguous geometry with the recipe's three limits (eyes_overlap,
 # heading_too_short, eyes_not_across_heading). v2 runs were scratch only.
-SEED_METHOD = f"{SEED_METHOD_PREFIX}v3"
+# v4 (2026-12-24): the seeding rules are v3's, unchanged. A v4 run also
+# records the crop run's pixel contract and the compression of its crops
+# (``seed_crop_source``), and the validator requires that record. v3 runs
+# exist in production stores (the 16 November 2026 stores) without it; they
+# stay valid as written and are not required to carry it.
+SEED_METHOD = f"{SEED_METHOD_PREFIX}v4"
+SEED_METHODS_WITHOUT_CROP_SOURCE = (f"{SEED_METHOD_PREFIX}v3",)
 # Applied against the accepted body only, before the count rules.
 PART_OUTSIDE_BODY_RULE = "drop_eye_and_swim_bladder_instances_with_outside_body_fraction_above_max"
 SEED_MODEL_BINDING_ATTR = "seed_model_binding"
@@ -166,6 +182,50 @@ def require_published_run_view(store: Path | str, *, stage: str, run_name: str) 
     return "consolidated_view_complete"
 
 
+def _checked_crop_source(
+    recorded: Any,
+    crop: Any,
+    *,
+    label: str,
+    crop_run: str,
+    crop_pixel_contract: str | None,
+    crop_source_compression: str | None,
+) -> dict[str, Any]:
+    """The run's ``seed_crop_source`` record, equal to the crop run's and the sealed task's."""
+
+    if not isinstance(recorded, Mapping):
+        _fail(f"{label} carries no {SEED_CROP_SOURCE_ATTR} (the crop run's pixel contract and "
+              "the compression of its crops)")
+    recorded = dict(recorded)
+    try:
+        source = seed_crop_source(crop, run_id=crop_run)
+    except SeedCropSourceRefused as exc:
+        _fail(f"{label}: its crop run can no longer be read as a seed source: {exc}")
+    compared = recorded.get("compared_to_sealed_task")
+    if not isinstance(compared, bool):
+        _fail(f"{label} {SEED_CROP_SOURCE_ATTR} does not say whether it was compared to a sealed task")
+    expected = seed_crop_source_record(source, crop_run=crop_run, compared_to_sealed_task=compared)
+    if recorded != expected:
+        differing = sorted(key for key in set(recorded) | set(expected)
+                           if recorded.get(key) != expected.get(key))
+        _fail(f"{label} {SEED_CROP_SOURCE_ATTR} differs from crop_runs/{crop_run} in {differing}: "
+              f"recorded {({key: recorded.get(key) for key in differing})!r}, the crop run gives "
+              f"{({key: expected.get(key) for key in differing})!r}")
+    if (crop_pixel_contract is None) != (crop_source_compression is None):
+        _fail("the sealed crop pixel contract and crop source compression go together")
+    if crop_source_compression is not None:
+        if recorded["pixel_contract"] != str(crop_pixel_contract):
+            _fail(f"{label} records pixel contract {recorded['pixel_contract']!r}; the task sealed "
+                  f"{str(crop_pixel_contract)!r}")
+        recorded_json = compression_record_json(recorded["crop_source_compression"])
+        if recorded_json != str(crop_source_compression):
+            _fail(f"{label} records crop source compression {recorded_json}; the task sealed "
+                  f"{crop_source_compression}")
+        if not compared:
+            _fail(f"{label} was written without the sealed crop source to compare against")
+    return recorded
+
+
 def validate_subject_mask_seed_run(
     store: Path | str,
     *,
@@ -180,6 +240,8 @@ def validate_subject_mask_seed_run(
     environment_identity_sha256: str | None = None,
     prompt_recipe_id: str | None = None,
     intermediate_path: Path | str | None = None,
+    crop_pixel_contract: str | None = None,
+    crop_source_compression: str | None = None,
 ) -> str:
     """Return the evidence digest of a valid seed run, or raise why not.
 
@@ -196,6 +258,14 @@ def validate_subject_mask_seed_run(
     task's: the run must record exactly those, and every valid eye and swim
     bladder seed must lie in a valid body within that fraction. Left out,
     they are the defaults of the prompt recipe the run records.
+
+    A run of the current method must record ``seed_crop_source`` equal to
+    what the crop run gives now. ``crop_pixel_contract`` and
+    ``crop_source_compression`` (canonical JSON), when given, are the sealed
+    task's: the record must hold exactly those and say the writer compared
+    them. A v3 run (``SEED_METHODS_WITHOUT_CROP_SOURCE``) carries no such
+    record and validates as it always did; it cannot satisfy a task that
+    sealed a crop source.
     """
 
     from ..shared.zarr_helpers import open_zarr_group_direct
@@ -220,8 +290,10 @@ def validate_subject_mask_seed_run(
     published_view = require_published_run_view(store, stage="subject_mask_runs", run_name=str(run))
     if attrs.get("stage_selector_eligible") is not False:
         _fail(f"{label} must be selector-ineligible (a seed is a candidate)")
-    if attrs.get("method") != SEED_METHOD or attrs.get("run_semantics") != SEED_RUN_SEMANTICS:
-        _fail(f"{label} is not a promptable seed run (method {attrs.get('method')!r})")
+    method = attrs.get("method")
+    if (method != SEED_METHOD and method not in SEED_METHODS_WITHOUT_CROP_SOURCE) or (
+            attrs.get("run_semantics") != SEED_RUN_SEMANTICS):
+        _fail(f"{label} is not a promptable seed run (method {method!r})")
     if attrs.get("label_schema_id") != SEED_LABEL_SCHEMA_ID:
         _fail(f"{label} label_schema_id is {attrs.get('label_schema_id')!r}, not {SEED_LABEL_SCHEMA_ID!r}")
     if [str(v) for v in attrs.get("mask_labels") or []] != list(SEED_MASK_LABELS):
@@ -268,7 +340,7 @@ def validate_subject_mask_seed_run(
     if binding.get("eye_rule_limits") != recipe.eye_rule_limits():
         _fail(f"{label} records eye-rule limits {binding.get('eye_rule_limits')!r}, not recipe "
               f"{recipe.recipe_id!r}'s {recipe.eye_rule_limits()!r}")
-    if binding.get("seed_method") != SEED_METHOD or binding.get("part_outside_body_rule") != PART_OUTSIDE_BODY_RULE:
+    if binding.get("seed_method") != method or binding.get("part_outside_body_rule") != PART_OUTSIDE_BODY_RULE:
         _fail(f"{label} records seed method {binding.get('seed_method')!r} and part rule "
               f"{binding.get('part_outside_body_rule')!r}, not this validator's")
     max_outside = float(part_outside_body_max_fraction)
@@ -302,6 +374,17 @@ def validate_subject_mask_seed_run(
         if file_digest.hexdigest() != str(intermediate["file_sha256"]):
             _fail(f"the sealed intermediate now has sha256 {file_digest.hexdigest()}; {label} was made "
                   f"from {intermediate['file_sha256']}")
+
+    # Crop source: pixel contract and the compression of the crops.
+    crop_source: dict[str, Any] | None = None
+    sealed_given = crop_pixel_contract is not None or crop_source_compression is not None
+    if method == SEED_METHOD:
+        crop_source = _checked_crop_source(
+            attrs.get(SEED_CROP_SOURCE_ATTR), crop, label=label, crop_run=str(crop_run),
+            crop_pixel_contract=crop_pixel_contract, crop_source_compression=crop_source_compression,
+        )
+    elif sealed_given:
+        _fail(f"{label} was written by {method!r}, which records no crop source; the task sealed one")
 
     # Shapes and row identity against the crop run.
     if "roi_images" not in crop or "frame_indices" not in crop:
@@ -392,6 +475,8 @@ def validate_subject_mask_seed_run(
         provenance[component] = recorded
 
     return _digest({
+        # Present only for runs that record it, so a v3 run's digest is unchanged.
+        **({"crop_source": crop_source} if crop_source is not None else {}),
         "run": str(run),
         "crop_run": str(crop_run),
         "rows": rows,
@@ -412,6 +497,7 @@ __all__ = [
     "SEED_LABEL_SCHEMA_ID",
     "SEED_MASK_LABELS",
     "SEED_METHOD",
+    "SEED_METHODS_WITHOUT_CROP_SOURCE",
     "SEED_MODEL_BINDING_ATTR",
     "SEED_PAYLOAD_DIGEST_ATTR",
     "SEED_REASON_CODES",

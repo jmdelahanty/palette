@@ -31,6 +31,15 @@ from ..shared.refined_detect_curation import (
     has_curated_refined_detect_surface,
     has_sparse_curated_refined_detect_instances_arrays,
 )
+from ..shared.zarr.merged_keypoint_training_storage import (
+    newer_storage_version_problem,
+)
+from ..shared.zarr.merged_keypoint_visibility import (
+    MIN_PLACED_POINTS,
+    VISIBILITY_NO_POSITION,
+    VISIBILITY_PLACED,
+    read_keypoint_visibility,
+)
 from ..shared.zarr_run_completion import resolve_authoritative_run_name
 from ..shared.zarr_metadata import get_downsample_array_path, get_downsample_formats
 from .detection_frame_supervision import (
@@ -1536,6 +1545,16 @@ class ZarrYOLODataset(Dataset):
         else:
             for zarr_path in self.zarr_roots.keys():
                 root = self.zarr_roots[zarr_path]
+                # A merged keypoint set written under a storage version newer
+                # than this loader knows is refused, not read on a guess.
+                training_export = root.attrs.get("training_export")
+                newer_version = newer_storage_version_problem(
+                    training_export.get("storage")
+                    if isinstance(training_export, dict)
+                    else None
+                )
+                if newer_version is not None:
+                    raise ValueError(f"{Path(zarr_path).name}: {newer_version}")
                 latest_crop = _latest_complete(root['crop_runs'])
                 if latest_crop is None:
                     raise KeyError(f"No complete crop run available for {Path(zarr_path).name}.")
@@ -1575,8 +1594,25 @@ class ZarrYOLODataset(Dataset):
                 else:
                     kp_box_only = np.zeros(kp_roi.shape[0], dtype=bool)
                 self.kp_box_only_cache[zarr_path] = kp_box_only
+                # Per point: 2 placed, 0 no position (stored x, y are then
+                # NaN for a point marked not visible, 0 on a box-only row).
+                # None for a run without the array: every point of a full row
+                # is placed, as before the array existed.
+                kp_visibility = read_keypoint_visibility(
+                    kp_group,
+                    rows=int(kp_roi.shape[0]),
+                    points=int(kp_roi.shape[1]),
+                    where=f"{Path(zarr_path).name}: keypoints_runs/{kp_run_name}",
+                )
 
-                finite_mask = np.isfinite(kp_roi).all(axis=(1, 2))
+                # A point with no position is judged by the array, not by
+                # what its coordinates hold.
+                no_position = (
+                    kp_visibility == VISIBILITY_NO_POSITION
+                    if kp_visibility is not None
+                    else np.zeros(kp_roi.shape[:2], dtype=bool)
+                )
+                finite_mask = (np.isfinite(kp_roi).all(axis=2) | no_position).all(axis=1)
                 full_supervision_mask = ~kp_box_only
                 valid_full_mask = kp_success & finite_mask & full_supervision_mask
                 self.kp_roi_norm_cache[zarr_path] = np.zeros_like(kp_roi, dtype=np.float32)
@@ -1611,6 +1647,22 @@ class ZarrYOLODataset(Dataset):
                 full_idx = np.where(valid_full_mask)[0]
                 if full_idx.size > 0:
                     kpts_valid = kpts[full_idx]
+                    if kp_visibility is not None:
+                        # The box is the envelope of the placed points, as the
+                        # exporter computed it.
+                        placed = kp_visibility[full_idx] == VISIBILITY_PLACED
+                        short = full_idx[
+                            (~placed).any(axis=1)
+                            & (placed.sum(axis=1) < MIN_PLACED_POINTS)
+                        ]
+                        if short.size > 0:
+                            raise ValueError(
+                                f"{Path(zarr_path).name}: rows {short[:20].tolist()} have "
+                                f"fewer than {MIN_PLACED_POINTS} placed points in "
+                                "keypoint_visibility; no box can be computed for them."
+                            )
+                        kpts_valid = kpts_valid.copy()
+                        kpts_valid[~placed] = np.nan
                     min_xy = np.nanmin(kpts_valid, axis=1)
                     max_xy = np.nanmax(kpts_valid, axis=1)
                     span = max_xy - min_xy
@@ -1625,9 +1677,15 @@ class ZarrYOLODataset(Dataset):
                 self.kp_bbox_cache[zarr_path] = bboxes
 
                 visibility = np.full((kp_roi_norm.shape[0], kp_roi_norm.shape[1], 1), 2.0, dtype=np.float32)
+                if kp_visibility is not None:
+                    visibility[..., 0] = kp_visibility.astype(np.float32)
                 if np.any(kp_box_only):
                     visibility[kp_box_only, :, :] = 0.0
                 kp_for_labels = kp_roi_norm.copy()
+                if kp_visibility is not None:
+                    # The label of a point with no position carries visibility 0
+                    # and finite coordinates, whatever the export stores there.
+                    kp_for_labels[no_position] = 0.0
                 if np.any(kp_box_only):
                     # Box-only rows should not carry NaNs because _get_pose_data rejects NaN labels.
                     kp_for_labels[kp_box_only] = np.nan_to_num(
@@ -2136,7 +2194,11 @@ class ZarrYOLODataset(Dataset):
             out_img,
             out_cls,
             out_boxes,
-            out_keypoints.reshape(out_keypoints.shape[0], -1),
+            # An explicit width: augmentation can filter out every label, and
+            # (0, -1) cannot be inferred for an empty array.
+            out_keypoints.reshape(
+                out_keypoints.shape[0], len(self.keypoint_labels) * 3
+            ),
         )
 
     def _get_bbox_data(self, zarr_path: str, det_idx: int) -> Dict:

@@ -79,6 +79,20 @@ FIXTURE_NUMERICAL_ENVIRONMENT = {
 
 # One digest record (base commit, numeric golden name and every pinned
 # digest), rewritten only by ``--recapture``.
+#
+# Re-pinned 2026-12-24 by hand (no recapture; base_commit and the numeric
+# golden are unchanged): v7 now admits the pixel-edge eye-geometry recipe v2,
+# and the admitted list (ellipse_source.admission.admitted_recipe_ids) is part
+# of the source contract, so every digest of it moved.  Nothing else in the
+# hashed documents changed.  Previous values (captured from 4ee9d4d68):
+#   plan            69c258c2ad8a126fedbb25d3934a463594cd75f7e1c55318d8728282ad0b74f8
+#   plan_receipt    92886f91584c44524be3b9d63b00136f0d036cbf10da73161631a070f30373e2
+#   receipt         [92886f91584c44524be3b9d63b00136f0d036cbf10da73161631a070f30373e2,
+#                    de6575968595d9d1da286349959e675870d24a17a03c5751d2e979744d1e55e4]
+#   run_serial_driver / run_dask_worker_chunks
+#                   313cf3f96a547ccd481d5b4adb7d8ad503879658329136becfd4d5e3a44d9148
+# ``--recapture`` from a base without the v2 admission reproduces the previous
+# values, not these.
 GOLDEN_RECORD = numeric_golden.GOLDEN_DIR / "eye_angle_v7_ungated_preservation.json"
 CAPTURE_ENV = "PALETTE_CAPTURE_V7_GOLDEN"
 
@@ -215,6 +229,7 @@ def test_ungated_v7_direct_run_is_preserved(tmp_path, monkeypatch, backend: str)
     if _capture_base():
         _record(f"run_{backend}", digest)
     else:
+        # Moved with the v2 admission (see GOLDEN_RECORD); was 313cf3f9...d9148.
         assert digest == _golden()["run_serial_driver"]
     numeric_golden.assert_matches(arrays, golden, policy=tv6._run_tolerance_policy(arrays))
     assert run.attrs["method_version"] == V7
@@ -229,6 +244,7 @@ def test_v3_staged_receipt_bytes_are_preserved_for_ungated_v7(tmp_path, monkeypa
     if _capture_base():
         _record("receipt", digests)
     else:
+        # Moved with the v2 admission (see GOLDEN_RECORD); was [92886f91...373e2, de657596...e55e4].
         assert digests == _golden()["receipt"]
 
 
@@ -238,6 +254,8 @@ def test_ungated_v7_plan_and_receipt_are_preserved(tmp_path, monkeypatch) -> Non
         _record("plan", fingerprint["plan_digest"])
         _record("plan_receipt", fingerprint["receipt"])
     else:
+        # Moved with the v2 admission (see GOLDEN_RECORD); was plan 69c258c2...0b74f8,
+        # plan_receipt 92886f91...373e2.
         assert fingerprint["plan_digest"] == _golden()["plan"]
         assert fingerprint["receipt"] == _golden()["plan_receipt"]
     assert fingerprint["plan"]["eye_angle_method_version"] == V7
