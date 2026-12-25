@@ -31,6 +31,15 @@ RECEIPT_DIGEST_FIELD = "receipt_sha256"
 CURRENT_RECORDING_IMPORT_PRODUCER_ID = (
     "fisheye.utils.import_recording_analysis.process_recording_import"
 )
+# The importer of a recording made with another Orange version
+# (docs/design/2026-12-24-external-orange-intake). It issues the same v2
+# witness under its own name, so a reader can tell which route produced a
+# receipt. Receipts of the sealed route are unchanged.
+EXTERNAL_RECORDING_IMPORT_PRODUCER_ID = "fisheye.intake.external_import.import_external"
+RECORDING_IMPORT_PRODUCER_IDS = (
+    CURRENT_RECORDING_IMPORT_PRODUCER_ID,
+    EXTERNAL_RECORDING_IMPORT_PRODUCER_ID,
+)
 MAX_RECEIPT_BYTES = 256 * 1024
 RECEIPT_RELATIVE_DIRECTORY = ".imports"
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -154,7 +163,7 @@ class RecordingImportReceipt:
     def __post_init__(self) -> None:
         if self.identity_profile != SOURCE_RECORDING_IDENTITY_PROFILE:
             raise RecordingImportReceiptError("identity_profile is unsupported")
-        if self.producer_id != CURRENT_RECORDING_IMPORT_PRODUCER_ID:
+        if self.producer_id not in RECORDING_IMPORT_PRODUCER_IDS:
             raise RecordingImportReceiptError(
                 "producer.id is not the current recording importer"
             )
@@ -324,6 +333,8 @@ def publish_recording_import_receipt(
 
 __all__ = [
     "CURRENT_RECORDING_IMPORT_PRODUCER_ID",
+    "EXTERNAL_RECORDING_IMPORT_PRODUCER_ID",
+    "RECORDING_IMPORT_PRODUCER_IDS",
     "MAX_RECEIPT_BYTES", "RECEIPT_DIGEST_FIELD", "RECEIPT_RELATIVE_DIRECTORY",
     "RECEIPT_SCHEMA_ID",
     "RecordingImportReceipt", "RecordingImportReceiptError",
