@@ -101,7 +101,9 @@ also filled for `analysis/subject_shape_runs` rows, from the run's method
 `continuous_pixel_edge`, older methods blank), with or without `--no-resolve`.
 A cell starting `error:` there means the run's own `stored_point_convention`
 attr and its method disagree; report it to the owner of subject-shape runs and
-do not hand that run over.
+do not hand that run over. This is catalogue schema v5 (2026-12-25): no new
+column, but in a v4 catalogue the cell is blank for every shape run, so do
+not read a v4 blank as "not established".
 
 ## Step 2: verify
 

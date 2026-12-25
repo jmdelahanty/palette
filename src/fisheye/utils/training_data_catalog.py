@@ -60,8 +60,12 @@ from fisheye.shared.orange_crop_compression import crop_run_source_compression
 
 # v2 (2026-12-23) adds the MASK_DERIVATION_COLUMNS to runs.csv; v3 (same day)
 # adds the MASK_SEED_COLUMNS; v4 (2026-12-24) adds the CROP_COMPRESSION_COLUMNS.
-# Nothing else changed.
-CATALOG_SCHEMA = "palette.training_data_catalog.v4"
+# v5 (2026-12-25) adds no column: stored_point_convention, until then filled
+# only for mask-derived keypoint versions, is also filled for
+# analysis/subject_shape_runs rows (see subject_shape_point_convention), so a
+# blank cell on such a row means something different from v4. Nothing else
+# changed.
+CATALOG_SCHEMA = "palette.training_data_catalog.v5"
 MASK_RUN_FAMILIES = ("subject_mask_runs", "refined_subject_masks_runs")
 DEFAULT_REGISTRY = Path("/groups/johnson/johnsonlab/jeremy/registries/palette_registry.sqlite")
 DEFAULT_RECORDINGS_ROOT = Path("/groups/johnson/johnsonlab/jeremy/recordings")
