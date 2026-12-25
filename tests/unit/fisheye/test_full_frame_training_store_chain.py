@@ -29,6 +29,14 @@ from fisheye.shared.acquisition_frame_count_proof import (
     acquisition_frame_count_proof_record,
 )
 from fisheye.shared.coordinate_record import stamp_and_bind_persisted_coordinate_record
+from fisheye.shared.detect_review_basis import recheck_accepted_review_basis, written_boxes_record
+from fisheye.shared.detect_review_box_binding import (
+    BOUND_BY_ACCEPTANCE,
+    BOX_BINDING_ATTR,
+    BOX_BINDING_SCHEMA_ID,
+    row_digests,
+    write_box_binding_at_acceptance,
+)
 from fisheye.shared.pixel_frame_authority import (
     stamp_acquisition_camera_frame,
     stamp_acquisition_import_ownership,
@@ -42,6 +50,12 @@ from fisheye.shared.refined_detect_from_scratch import (
 )
 from fisheye.shared.sampled_training_frame_list import read_sampled_training_frame_list_document
 from fisheye.shared.zarr import training_dataset_composition as composition
+from fisheye.shared.zarr.detect_training_box_source import (
+    BOXES_COMPARED_WITH_ACCEPTANCE,
+    NamedRefinedRunError,
+    admit_named_refined_detect_run,
+)
+from fisheye.shared.zarr.training_crop_materialization import bind_training_crop_materialization
 from fisheye.training import training_base_publication as publication_mod
 from fisheye.training import training_crop_materialization_publication as crop_publication
 from fisheye.training.uniform_random_frame_selection import (
@@ -57,6 +71,7 @@ from fisheye.utils import seal_full_frame_training_store_tasks as seal
 from fisheye.utils import seal_training_store_tasks as crop_stream_seal
 from fisheye.utils import start_refined_detect_from_scratch as start_tool
 
+from tests.unit.fisheye import test_prepare_detect_training_named_run as named_run_fixtures
 from tests.unit.fisheye import test_training_store_chain as crop_stream_chain
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -1174,3 +1189,269 @@ def test_a_store_with_a_detector_run_is_held_to_its_detector_run_as_before(
         with pytest.raises(composition.TrainingDatasetCompositionError,
                            match="must contain detect_runs and refined_detect_runs"):
             composition.validate_training_detection_review_base(store, **arguments)
+
+
+# --- the approval is bound to the boxes, as on the detector route ------------------------
+#
+# accept_detect_review writes a box binding beside the status of every run it
+# approves (fisheye.shared.detect_review_box_binding). A from-scratch run is
+# always accepted through it, so it always carries one, and the gate compares
+# the run's boxes with it on this route as it does for a detector-run store.
+
+
+def _run_group(values: dict[str, str], mode: str = "r") -> zarr.Group:
+    return zarr.open_group(values["refined_run_path"], mode=mode, use_consolidated=False)
+
+
+def _move_a_box(values: dict[str, str], row: int = 1) -> None:
+    boxes = _run_group(values, "r+")["instances/bbox_norm_coords"]
+    moved = np.asarray(boxes[row])
+    moved[0] += 0.01
+    boxes[row] = moved
+
+
+def test_accepting_a_from_scratch_run_binds_its_boxes_beside_the_status(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    values = _store_with_base(tmp_path, monkeypatch)
+    _start_boxes(values, tmp_path, capsys)
+    session = _open_review(values, monkeypatch)
+    _review_every_frame(session, values)
+    # Drawing boxes binds nothing; the acceptance does.
+    assert BOX_BINDING_ATTR not in _run_group(values).attrs
+
+    assert _accept(values) == 0
+    capsys.readouterr()
+
+    run = _run_group(values)
+    status = dict(run.attrs["detect_review_status"])
+    binding = dict(run.attrs[BOX_BINDING_ATTR])
+    receipt = status["selector_ineligible_candidate_receipt"]
+    frames = np.asarray(run["instances/frame_indices"][:])
+    boxes = np.asarray(run["instances/bbox_norm_coords"][:])
+    assert (binding["schema_id"], binding["bound_by"]) == (BOX_BINDING_SCHEMA_ID, BOUND_BY_ACCEPTANCE)
+    assert binding["source_refined_detect_run"] == values["refined_run"] and "evidence" not in binding
+    # The rows as stored, in stored order: by frame and row id, not by key.
+    assert binding["boxes"] == written_boxes_record(frames, boxes)
+    assert binding["boxes"]["row_count"] == 6 and binding["row_sha256_16"] == row_digests(frames, boxes)
+    # The review it belongs to.
+    assert binding["review_status_sha256"] == composition.canonical_json_sha256(status)
+    assert binding["candidate_receipt_sha256"] == composition.canonical_json_sha256(dict(receipt))
+    assert binding["frame_decision_digest"] == receipt["frame_decision_digest"]
+    # Beside the status and beside the from-scratch record, in neither.
+    assert not {"boxes", "box_binding", BOX_BINDING_ATTR} & set(status)
+    assert run.attrs[FROM_SCRATCH_START_ATTR] == from_scratch_start_record(reason=REASON, frame_count=6)
+    assert len(probes.from_scratch_detection_review_approved(values)) == 64
+    assert len(probes.from_scratch_refined_detect_run(values)) == 64
+
+
+def test_a_box_of_a_from_scratch_run_moved_after_acceptance_is_refused_by_the_gate(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    values = _reviewed_from_scratch_store(tmp_path, monkeypatch, capsys)
+    gate = probes.from_scratch_detection_review_approved(values)
+    _publish_crops(values, tmp_path, capsys)
+    assert probes.full_frame_training_store_crop_run({**values, probes.GATE_EVIDENCE_KEY: gate})
+
+    _move_a_box(values)
+
+    run_path = f"refined_detect_runs/{values['refined_run']}"
+    refused = (f"{run_path}: its boxes are not the boxes bound to its approval: "
+               "1 of 6 rows differ, starting with rows \\[1\\]")
+    with pytest.raises(composition.TrainingDatasetCompositionError, match=refused):
+        composition.validate_training_detection_review_base(
+            values["training_zarr"], refined_run_id=values["refined_run"])
+    with pytest.raises(probes.ProbeNotSatisfied, match=refused):
+        probes.from_scratch_detection_review_approved(values)
+    with pytest.raises(probes.ProbeNotSatisfied, match=refused):
+        probes.full_frame_training_store_crop_run({**values, probes.GATE_EVIDENCE_KEY: gate})
+    # The moved box is still a drawn box: only the binding refuses it.
+    assert len(probes.from_scratch_refined_detect_run(values)) == 64
+    # The crop step refuses too, before it copies anything.
+    with pytest.raises(composition.TrainingDatasetCompositionError, match=refused):
+        crop_cli.main([values["training_zarr"], "--sampled-images-full", "--roi-size", str(CROP),
+                       "--refined-detect-run", values["refined_run"],
+                       "--run-id", "crop_dan_v2", "--scratch-root", str(_scratch(tmp_path))])
+    assert not (Path(values["training_zarr"]) / "crop_runs" / "crop_dan_v2").exists()
+
+
+def test_a_from_scratch_binding_does_not_outlive_the_review_it_was_made_for(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    values = _reviewed_from_scratch_store(tmp_path, monkeypatch, capsys)
+    group = _run_group(values, "r+")
+    status = dict(group.attrs["detect_review_status"])
+
+    # Approved again by writing the status, without accept_detect_review.
+    group.attrs["detect_review_status"] = {**status, "notes": "second approval"}
+    with pytest.raises(probes.ProbeNotSatisfied, match="box binding was made for another review"):
+        probes.from_scratch_detection_review_approved(values)
+    # Accepted again with the command: bound again, and the gate holds.
+    assert _accept(values) == 0
+    capsys.readouterr()
+    assert len(probes.from_scratch_detection_review_approved(values)) == 64
+
+
+def test_a_from_scratch_run_without_its_binding_is_taken_by_the_gate_as_on_the_detector_route(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """The gate compares a binding that is there; it does not require one.
+
+    That is the detector route's rule, kept for stores accepted before
+    bindings existed. No from-scratch run was accepted before then, so here a
+    missing binding can only have been removed; the gate still passes it, and
+    only the detection export's named-run admission refuses it.
+    """
+
+    values = _reviewed_from_scratch_store(tmp_path, monkeypatch, capsys)
+    del _run_group(values, "r+").attrs[BOX_BINDING_ATTR]
+
+    assert len(probes.from_scratch_detection_review_approved(values)) == 64
+    root = zarr.open_group(values["training_zarr"], mode="r", use_consolidated=False)
+    with pytest.raises(NamedRefinedRunError, match="carries no box binding"):
+        admit_named_refined_detect_run(
+            root, values["refined_run"], archive_path=values["training_zarr"])
+
+
+def test_a_from_scratch_run_names_no_review_basis_and_the_gate_checks_one_if_named(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    values = _reviewed_from_scratch_store(tmp_path, monkeypatch, capsys)
+    store = values["training_zarr"]
+    root = zarr.open_group(store, mode="r", use_consolidated=False)
+    run = root[f"refined_detect_runs/{values['refined_run']}"]
+
+    # Accepted after a review session: no basis, so nothing to check again.
+    assert "review_basis" not in run.attrs["detect_review_status"]
+    assert recheck_accepted_review_basis(root, run) is None
+    # It cannot be accepted on a basis: it carries no record of a basis's tool.
+    assert accept_detect_review.main([
+        store, "--refined-run", values["refined_run"], "--strict", "--state", "approved",
+        "--intended-use", "training", "--reviewer", "tester", "--method", "manual",
+        "--selector-ineligible-candidate", "--review-basis", "recovered_historical_review",
+        "--notes", "tester, 2026-12-25: on the earlier review", "--json",
+    ]) == 1
+    assert "carries no palette.refined_detect_recovered_boxes record" in capsys.readouterr().out
+    assert len(probes.from_scratch_detection_review_approved(values)) == 64
+
+    # A status given a basis by hand, with the binding redone for that status
+    # so that only the basis is left to refuse it: the gate checks the basis
+    # on this route too.
+    group = _run_group(values, "r+")
+    group.attrs["detect_review_status"] = {
+        **dict(group.attrs["detect_review_status"]), "review_basis": "recovered_historical_review"}
+    write_box_binding_at_acceptance(group, values["refined_run"])
+    with pytest.raises(probes.ProbeNotSatisfied, match="its review basis no longer holds"):
+        probes.from_scratch_detection_review_approved(values)
+
+
+# --- accepting again on a from-scratch store that already has crops ----------------------
+
+
+def test_accepting_again_on_a_from_scratch_store_that_has_crops_leaves_the_root_file_alone(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    values = _store_with_base(tmp_path, monkeypatch)
+    store = Path(values["training_zarr"])
+    _start_boxes(values, tmp_path, capsys)
+    session = _open_review(values, monkeypatch)
+    _review_every_frame(session, values)
+    # The first acceptance marks the store, before any crops exist.
+    before = (store / "zarr.json").read_bytes()
+    assert _accept(values) == 0
+    capsys.readouterr()
+    assert (store / "zarr.json").read_bytes() != before
+    assert zarr.open_group(str(store), mode="r", use_consolidated=False).attrs[
+        "training_artifact_status"] == "review_complete"
+    gate = probes.from_scratch_detection_review_approved(values)
+    _publish_crops(values, tmp_path, capsys)
+    root_file = (store / "zarr.json").read_bytes()
+    binding = dict(bind_training_crop_materialization(store, run_id=values["crop_run"]).binding)
+    assert json.loads(root_file)["consolidated_metadata"]
+
+    # The review is accepted again, as it is after a reopened review.
+    assert _accept(values) == 0
+    capsys.readouterr()
+
+    # The root file, with its consolidated metadata, is byte for byte what it
+    # was, and the crop run, which was not touched, still binds.
+    assert (store / "zarr.json").read_bytes() == root_file
+    assert dict(bind_training_crop_materialization(
+        store, run_id=values["crop_run"]).binding) == binding
+    # The crops were cut for the earlier approval, and the crop check says so
+    # instead of failing on missing consolidated metadata.
+    again = probes.from_scratch_detection_review_approved(values)
+    assert again != gate
+    with pytest.raises(probes.ProbeNotSatisfied, match="composition receipt is absent or stale"):
+        probes.full_frame_training_store_crop_run({**values, probes.GATE_EVIDENCE_KEY: again})
+
+
+# --- the detection export's named-run admission ------------------------------------------
+
+
+def test_the_detection_export_takes_a_named_from_scratch_run_and_holds_it_to_its_boxes(
+    tmp_path: Path, monkeypatch, no_registry: Path, capsys
+) -> None:
+    """What ``prepare_detect_training --refined-run`` and the merged export do with a from-scratch run.
+
+    The named-run admission (``fisheye.shared.zarr.detect_training_box_source``)
+    was not changed for this route. It calls the crop gate's validator with
+    the detector run the box run names, which for a from-scratch run is none:
+    so the run is taken by the from-scratch rule and held to its box binding.
+    """
+
+    values = _reviewed_from_scratch_store(tmp_path, monkeypatch, capsys)
+    store = Path(values["training_zarr"])
+    name = values["refined_run"]
+    run_path = f"refined_detect_runs/{name}"
+
+    def admit() -> dict:
+        root = zarr.open_group(str(store), mode="r", use_consolidated=False)
+        return admit_named_refined_detect_run(root, name, archive_path=store)
+
+    record = admit()
+    assert record["refined_run"] == name and record["selector_eligible"] is False
+    assert record["review"]["method"] == "manual" and "review_basis" not in record["review"]
+    assert record["boxes_bound_to_approval"] == BOXES_COMPARED_WITH_ACCEPTANCE
+    assert record["box_binding"]["bound_by"] == BOUND_BY_ACCEPTANCE
+    assert record["boxes"]["row_count"] == 6
+    assert (record["frame_decision"]["positive_frame_count"],
+            record["frame_decision"]["negative_frame_count"]) == (5, 1)
+    # Not a rule, a gap: the record names no detector run, and nothing in it
+    # says the boxes were drawn from scratch. (A crop run's composition
+    # record does, as box_start.)
+    assert "source_detect_run" not in record and "box_rule" not in record
+
+    # The real preflight and the real merged export.
+    manifest_path = named_run_fixtures._prepare(tmp_path, [store], "--refined-run", name)
+    assert json.loads(manifest_path.read_text())["datasets"][0]["box_source"] == record
+    merged = named_run_fixtures._export(tmp_path, manifest_path)
+    capsys.readouterr()
+    export_record = merged.attrs["training_export"]
+    assert export_record["box_sources"]["sources"][0]["refined_run"] == name
+    assert (export_record["positive_frame_count"], export_record["negative_frame_count"]) == (5, 1)
+    # The set's rows are the run's rows in stored order (by frame, then row
+    # id; not key order), with its boxes as float32.
+    labels = merged[export_record["canonical_label_path"]]
+    table = _instances(values)
+    assert np.asarray(labels["frame_indices"][:]).tolist() == [0, 1, 1, 3, 4, 5]
+    assert np.asarray(labels["instance_key"][:]).tolist() == np.asarray(table["instance_key"][:]).tolist()
+    assert np.array_equal(
+        np.asarray(labels["bbox_norm_coords"][:], dtype=np.float32),
+        np.asarray(table["bbox_norm_coords"][:], dtype=np.float32),
+    )
+    assert not no_registry.exists()
+
+    # A box moved after the approval: refused by the admission, the preflight
+    # and the export's re-admission, naming the run once.
+    _move_a_box(values)
+    with pytest.raises(NamedRefinedRunError, match="1 of 6 rows differ") as refused:
+        admit()
+    assert str(refused.value).startswith(f"{run_path}: its approval does not hold")
+    assert str(refused.value).count(run_path) == 1
+    with pytest.raises(ValueError, match="1 of 6 rows differ"):
+        named_run_fixtures._prepare(tmp_path, [store], "--refined-run", name, out="moved")
+    assert not (tmp_path / "moved").exists()
+    with pytest.raises(NamedRefinedRunError, match="1 of 6 rows differ"):
+        named_run_fixtures._export(tmp_path, manifest_path, out="export_moved")
+    assert not (tmp_path / "export_moved").exists()

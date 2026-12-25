@@ -410,7 +410,8 @@ def validate_selector_ineligible_candidate_receipt(
     run_names = {refined_run_id}
     parents = [refined_parent]
     if detect_run_id is not None:
-        # A recovered store has no detector run; a sampled store names its own.
+        # A recovered store, and a store whose boxes were drawn from scratch,
+        # have no detector run; any other sampled store names its own.
         run_names.add(detect_run_id)
         parents.insert(0, root["detect_runs"])
     for parent in parents:

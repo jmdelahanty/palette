@@ -417,6 +417,15 @@ to take such a run past the gate without its detector run. Everything else
 (approved for training, the acceptance receipt, every frame decided, boxes
 inside the frame, unique keys, rows in frame order) is the same.
 
+The approval is bound to the boxes as on the detector route ("The box
+binding: which boxes an approval is of" below). A from-scratch run is always
+accepted through `accept_detect_review`, so it always carries
+`detect_review_box_binding`, and the gate compares the run's rows, in stored
+order, with it. A box moved after the approval is refused by the gate, by the
+crop step and by the crop run's check, each naming the run, until the run is
+accepted again. Accepting again on a store that already has crops leaves the
+root `zarr.json` byte for byte as it was, as for a detector-run store.
+
 One rule differs. The reviewed table of a detector-run store must be ordered
 by frame and then by `instance_key`. A from-scratch table is read in the order
 the review writer stores it, by frame and then by row id, because a drawn
