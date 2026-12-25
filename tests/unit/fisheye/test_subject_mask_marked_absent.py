@@ -196,6 +196,19 @@ def test_the_single_row_writeback_clears_the_mark_of_the_row_it_draws(store):
     assert not terms.marked_absent[3, 0] and terms.edit_applied[3, 0] and terms.valid[3, 0]
 
 
+def test_the_single_row_writeback_refuses_a_malformed_stored_array_before_it_writes(store):
+    """Review of PR #666: this writer wrote the pixel and ``edit_applied`` and then raised."""
+
+    group = _run(store, "r+")
+    group.create_array(sv.MARKED_ABSENT_ARRAY, data=np.zeros((5, len(LABELS)), dtype=np.uint8))
+    before = _state(store)
+    with pytest.raises(sv.MarkedAbsentError, match="bool"):
+        review.write_refined_subject_mask_edit(
+            store, refined_run=RUN, component_name="eye_left", roi_index=2, mask=DISK,
+        )
+    assert _state(store) == before
+
+
 def test_a_metadata_sync_that_rewrites_unchanged_pixels_keeps_the_mark(store):
     _apply(store, "eye_left", [2], marked_absent=[True])
     review.sync_refined_subject_mask_metadata(store, refined_run=RUN, component_name="eye_left", roi_indices=[0, 2])

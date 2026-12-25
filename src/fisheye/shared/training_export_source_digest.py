@@ -22,7 +22,11 @@ and none is added later.
 
 A part is unchanged (:func:`recompute_source_part`) only when every recorded
 array re-reads to the recorded digest, no path recorded absent exists now, and
-every recorded attribute has the presence and value it had. That says nothing
+every recorded attribute has the presence and value it had. A recorded array,
+run, absent path or attribute that can no longer be read at all (a chunk
+that does not decode, a compact mask surface whose parts are gone or
+inconsistent, metadata that does not parse) is a change, reported with the
+error in words; it is never raised to the caller. That says nothing
 about content the exporter never looked at, attributes it did not record,
 rows of per-row arrays it did not read, or edits made while it was exporting.
 
@@ -804,6 +808,37 @@ def store_node(store_root: Any, path: str) -> Any | None:
         return None
 
 
+def error_text(error: BaseException) -> str:
+    """``<class>: <message>`` of an error met while re-reading a source, on one line.
+
+    Whatever a store raises while it is re-read is reported as a change, not
+    raised: the classes are not a closed list (a codec's own error for a chunk
+    that does not decode, an index error for a truncated array, a key error
+    for a missing part of a compact surface). Only running out of memory is
+    raised again: that says nothing about the source.
+    """
+
+    if isinstance(error, MemoryError):
+        raise error
+    message = " ".join(str(error).split())
+    return f"{type(error).__name__}: {message}" if message else type(error).__name__
+
+
+def probe_node(store_root: Any, path: str) -> tuple[Any | None, str | None]:
+    """``(node, None)``; ``(None, None)`` when nothing is at ``path``; ``(None, why)`` when it cannot be read.
+
+    For re-reading a source: a node whose metadata no longer parses is there,
+    and is a change to report, not an error to raise (:func:`error_text`).
+    """
+
+    try:
+        return store_root[str(path)], None
+    except KeyError:
+        return None, None
+    except Exception as exc:  # noqa: BLE001 - see error_text
+        return None, error_text(exc)
+
+
 def _is_array(node: Any) -> bool:
     return node is not None and hasattr(node, "dtype") and hasattr(node, "shape")
 
@@ -886,6 +921,19 @@ def recompute_source_part(
     of the values now in the store. ``notes`` holds remarks that are not
     changes. Raises :class:`SourceDigestError` only for a malformed record,
     missing ``selected_rows`` or a missing ``annotation_store_root``.
+
+    Unreadable means every way the re-read can fail, at any step: the node's
+    metadata does not parse; the mask store cannot be opened; a block cannot
+    be read or decoded (a chunk that does not decompress, run lengths that do
+    not add up to the mask, a compact surface whose component, ``counts`` or
+    ``indptr`` is gone or too short); or what is read no longer has the shape
+    the store declares. Each is listed in ``array_differences`` with the
+    error in words (:func:`error_text`). A chunk that is simply missing reads
+    as the array's fill value, which shows as a digest difference (or, for
+    run lengths, as masks that cannot be decoded). A path recorded absent
+    that is there but unreadable counts as present, as does one under a group
+    that cannot be read; an attribute of a node that cannot be read counts as
+    differing.
     """
 
     _validate_part(part_record, where=str(part))
@@ -917,20 +965,30 @@ def recompute_source_part(
         mask_store = None
         if read == READ_MASK_STORE_DENSE:
             run_path, _, surface = path.rpartition("/")
-            run_group = store_node(root, run_path) if run_path else None
+            run_group, unreadable = probe_node(root, run_path) if run_path else (None, None)
+            if unreadable is not None:
+                differences.append(f"{label}: run {run_path!r} can no longer be read ({unreadable})")
+                continue
             if run_group is None or _is_array(run_group):
                 differences.append(f"{label}: run {run_path!r} is absent")
                 continue
             try:
                 mask_store = opener(run_group, run_path)
+                now_dtype, full_shape = _MASK_STORE_DENSE_DTYPE, [int(v) for v in mask_store.shape]
+                now_surface = str(mask_store.storage_surface)
             except ValueError as exc:  # MaskStoreError is a ValueError
                 differences.append(f"{label}: the run's masks cannot be read ({exc})")
                 continue
-            now_dtype, full_shape = _MASK_STORE_DENSE_DTYPE, [int(v) for v in mask_store.shape]
-            if str(mask_store.storage_surface) != surface:
-                notes.append(f"{label}: masks are now read from {run_path}/{mask_store.storage_surface}")
+            except Exception as exc:  # noqa: BLE001 - see error_text
+                differences.append(f"{label}: the run's masks cannot be read ({error_text(exc)})")
+                continue
+            if now_surface != surface:
+                notes.append(f"{label}: masks are now read from {run_path}/{now_surface}")
         else:
-            array = store_node(root, path)
+            array, unreadable = probe_node(root, path)
+            if unreadable is not None:
+                differences.append(f"{label}: the array can no longer be read ({unreadable})")
+                continue
             if not _is_array(array):
                 differences.append(f"{label}: array is absent")
                 continue
@@ -940,7 +998,11 @@ def recompute_source_part(
                     differences.append(f"{label}: was strings, is {now_dtype.str} {full_shape}")
                     continue
                 # Its encoded size is known only from its values: read it whole, once.
-                array = strings_as_bytes(array[...])
+                try:
+                    array = strings_as_bytes(array[...])
+                except Exception as exc:  # noqa: BLE001 - see error_text
+                    differences.append(f"{label}: the array can no longer be read ({error_text(exc)})")
+                    continue
                 now_dtype, full_shape = array.dtype, [int(v) for v in array.shape]
         if rows == ROWS_SELECTED:
             if not full_shape:
@@ -965,35 +1027,69 @@ def recompute_source_part(
             continue
         if differences:
             continue  # no digest can be given any more; keep listing what differs
-        hasher.begin(path, recorded_dtype, recorded_shape, rows=rows, read=read, store=store)
-        if not now_shape:
-            hasher.update(np.asarray(array[...]))
-        else:
-            for start, stop in _row_blocks(now_shape[0], _byte_size(now_dtype, now_shape[1:])):
-                if rows == ROWS_SELECTED:
-                    block_rows = selection[start:stop]
-                    block = (mask_store.read_dense(rows=block_rows) if mask_store is not None
-                             else _read_selected(array, block_rows))
-                else:
-                    block = (mask_store.read_dense(rows=slice(start, stop)) if mask_store is not None
-                             else array[start:stop])
-                hasher.update(np.asarray(block))
-        hasher.end()
+        # Reading the values can fail in as many ways as the store has parts. Any of
+        # them is a change of the source; the hasher is not used again after one.
+        try:
+            hasher.begin(path, recorded_dtype, recorded_shape, rows=rows, read=read, store=store)
+            if not now_shape:
+                hasher.update(np.asarray(array[...]))
+            else:
+                for start, stop in _row_blocks(now_shape[0], _byte_size(now_dtype, now_shape[1:])):
+                    if rows == ROWS_SELECTED:
+                        block_rows = selection[start:stop]
+                        block = (mask_store.read_dense(rows=block_rows) if mask_store is not None
+                                 else _read_selected(array, block_rows))
+                    else:
+                        block = (mask_store.read_dense(rows=slice(start, stop)) if mask_store is not None
+                                 else array[start:stop])
+                    hasher.update(np.asarray(block))
+            hasher.end()
+        except Exception as exc:  # noqa: BLE001 - see error_text
+            what = "the run's masks can no longer be decoded" if mask_store is not None else (
+                "the array can no longer be read")
+            differences.append(f"{label}: {what} ({error_text(exc)})")
+            continue
     sha256, byte_count = None, 0
     if not differences:
         result = hasher.result()
         sha256, byte_count = result["sha256"], result["byte_count"]
         if sha256 != part_record["sha256"]:
             differences.append(f"the {part} values read differ from the digest taken at export")
-    now_present = [
-        f"{named(path, store)} is now present; it was absent at export"
-        for path, store in (_absent_entry(item, where=str(part)) for item in part_record["absent"])
-        if store_node(root_of(store, path), path) is not None
-    ]
+    now_present: list[str] = []
+    for path, store in (_absent_entry(item, where=str(part)) for item in part_record["absent"]):
+        node, unreadable = probe_node(root_of(store, path), path)
+        if unreadable is not None:
+            now_present.append(
+                f"{named(path, store)} is now present but cannot be read ({unreadable}); it was absent at export"
+            )
+        elif node is not None:
+            now_present.append(f"{named(path, store)} is now present; it was absent at export")
+        else:
+            # Nothing is at the path. A group above it that cannot be read leaves that an open question.
+            parent = path.rpartition("/")[0]
+            while parent:
+                above, unreadable = probe_node(root_of(store, path), parent)
+                if unreadable is not None:
+                    now_present.append(
+                        f"{named(path, store)} was absent at export; {parent} above it can no longer be read "
+                        f"({unreadable})"
+                    )
+                if above is not None or unreadable is not None:
+                    break
+                parent = parent.rpartition("/")[0]
     attribute_differences: list[str] = []
     for entry in part_record["attributes"]:
         path, name, store = str(entry["path"]), str(entry["name"]), entry.get(STORE_KEY)
-        present, value = _attribute_now(root_of(store, f"{path} {name}"), path, name)
+        try:
+            present, value = _attribute_now(root_of(store, f"{path} {name}"), path, name)
+        except SourceDigestError:
+            raise  # a missing annotation_store_root, not a state of the source
+        except Exception as exc:  # noqa: BLE001 - see error_text
+            attribute_differences.append(
+                f"{named(path or '(store root)', store)} {name} was "
+                f"{_attribute_text(entry['present'], entry['value'])}, can no longer be read ({error_text(exc)})"
+            )
+            continue
         if present != entry["present"] or _canonical(value) != _canonical(entry["value"]):
             attribute_differences.append(
                 f"{named(path or '(store root)', store)} {name} was "
@@ -1040,7 +1136,9 @@ __all__ = [
     "build_source_record",
     "build_source_run_digests",
     "component_review_states",
+    "error_text",
     "is_string_array",
+    "probe_node",
     "recompute_source_part",
     "run_reference",
     "run_reference_for_arrays",
