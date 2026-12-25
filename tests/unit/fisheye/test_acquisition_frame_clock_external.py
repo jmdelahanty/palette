@@ -42,7 +42,6 @@ from fisheye.shared.external_producer_profiles import (
 )
 from tests.unit.fisheye.test_acquisition_frame_clock import _write_ptp_summary
 from tests.unit.fisheye.test_acquisition_frame_clock_sealed_route_preservation import (
-    GOLDEN,
     SEALED_SYSTEM_SURFACE,
     _fix_mtimes,
     _rob_minimal_shaped,
@@ -100,7 +99,7 @@ def _rows(count: int = ROWS, *, camera_t0: int = CAMERA_T0, system_t0: int = SYS
 def _recording(tmp_path: Path, rows: list[list[int]] | None = None, *,
                header: str = HEADER) -> tuple[Path, Path]:
     recording = tmp_path / "recording"
-    recording.mkdir()
+    recording.mkdir(parents=True)
     (recording / f"Cam{SERIAL}.mp4").write_bytes(b"placeholder video bytes")
     table = recording / f"Cam{SERIAL}_meta.csv"
     table.write_text(
@@ -311,19 +310,30 @@ def test_numbers_that_look_like_tai_do_not_upgrade_the_camera_surface(tmp_path: 
 
 
 def test_the_lab_oranges_ptp_evidence_is_refused_not_used(tmp_path: Path) -> None:
-    recording, table = _recording(tmp_path, _tai_like_rows())
-    _write_ptp_summary(recording, camera_id=SERIAL)
-
-    # The sealed route infers TAI from exactly these files and numbers ...
+    video = f"Cam{SERIAL}.mp4"
+    # The sealed route infers TAI from exactly these files and numbers when
+    # the table has the lab Orange's columns ...
+    lab, _table = _recording(
+        tmp_path / "lab", [row[:3] for row in _tai_like_rows()],
+        header="frame_id,timestamp,timestamp_sys",
+    )
+    _write_ptp_summary(lab, camera_id=SERIAL)
     sealed = load_acquisition_frame_clock_source(
-        recording, camera_id=SERIAL, video_path=recording / f"Cam{SERIAL}.mp4",
-        expected_frame_count=ROWS,
+        lab, camera_id=SERIAL, video_path=lab / video, expected_frame_count=ROWS
     )
     assert sealed.clock_surfaces["camera_timestamp_ns"]["timescale"] == "IEEE-1588_PTP_TAI"
-    # ... and the external loader does not read them: such a recording is not
-    # this producer's, and its clock is the sealed route's.
+
+    # ... and the external loader does not read them: a recording that carries
+    # them is not this producer's. With this producer's columns as well, the
+    # recording is neither route's and no clock is published for it.
+    recording, table = _recording(tmp_path / "mixed", _tai_like_rows())
+    _write_ptp_summary(recording, camera_id=SERIAL)
     with pytest.raises(AcquisitionFrameClockError, match="belongs to the sealed route"):
         _load(recording, table)
+    with pytest.raises(AcquisitionFrameClockError, match="another Orange version"):
+        load_acquisition_frame_clock_source(
+            recording, camera_id=SERIAL, video_path=recording / video, expected_frame_count=ROWS
+        )
 
 
 def test_a_recording_with_the_lab_oranges_session_manifest_is_refused(tmp_path: Path) -> None:
@@ -434,50 +444,61 @@ def test_an_empty_table_is_refused(tmp_path: Path) -> None:
         _load(recording, table, frames=1)
 
 
-# ------------------------------------------------------------ the trap, documented
+# ------------------------------------------------------------ the sealed route refuses the table
 
 
-def test_the_sealed_route_without_a_profile_still_states_a_wall_clock(tmp_path: Path) -> None:
-    """The trap of the design: the same table read with no profile gets the lab
-    Orange's statement, which is false for this producer. The sealed route is
-    not changed to guess; an external import must call the external loader."""
+def test_the_sealed_route_refuses_the_table_and_the_external_loader_reads_it(
+    tmp_path: Path,
+) -> None:
+    """The same table read with no profile used to get the lab Orange's
+    statement, false for this producer. The sealed route now refuses its
+    columns; only the external loader, with the profile named, reads it."""
 
     recording, video, camera_id, frames = _rob_minimal_shaped(tmp_path)
-    _fix_mtimes(recording)
     table = video.with_name(f"{video.stem}_meta.csv")
 
-    sealed = load_acquisition_frame_clock_source(
-        recording, camera_id=camera_id, video_path=video, expected_frame_count=frames
-    )
+    with pytest.raises(AcquisitionFrameClockError, match=PROFILE):
+        load_acquisition_frame_clock_source(
+            recording, camera_id=camera_id, video_path=video, expected_frame_count=frames
+        )
+    with pytest.raises(AcquisitionFrameClockError, match="another Orange version"):
+        import_acquisition_frame_clock(
+            _root(recording), recording_dir=recording, camera_id=camera_id, video_path=video,
+            expected_frame_count=frames,
+        )
+    assert "analysis" not in _root(recording)
+
     external = _load(recording, table, frames=frames, camera_id=camera_id)
-
-    golden = GOLDEN["rob_minimal_shaped_without_a_profile"][2]
-    assert sealed.clock_surfaces["system_timestamp_ns"] == SEALED_SYSTEM_SURFACE
-    assert sealed.system_timestamp_valid.all() and sealed.source_kind == "orange_camera_metadata_csv"
-    for version in (1, 2):
-        assert acquisition_frame_clock_source_sha256(sealed, schema_version=version) == golden[version]
-        assert acquisition_frame_clock_source_sha256(external, schema_version=version) != golden[version]
     assert external.clock_surfaces["system_timestamp_ns"] == SYSTEM_SURFACE
-
-    published = import_acquisition_frame_clock(
-        _root(recording), recording_dir=recording, camera_id=camera_id, video_path=video,
-        expected_frame_count=frames,
-    )
-    assert published.record_sha256 == golden[2]
-    assert published.record["clock_surfaces"]["system_timestamp_ns"]["clock_role"] == "host_wall_clock"
+    assert external.clock_surfaces["system_timestamp_ns"] != SEALED_SYSTEM_SURFACE
 
 
 # ------------------------------------------------------------ neither route replaces the other
 
 
-def test_a_sealed_route_import_cannot_replace_a_published_external_clock(tmp_path: Path) -> None:
-    """Without this refusal a later sealed-route import of the same recording
-    (the recording importer, or the training-store base publisher) would select
-    a second clock stating the start-up counter as a wall clock."""
+def _both_forms(tmp_path: Path) -> tuple[Path, Path, Path, str, int]:
+    """One recording holding a lab-form table beside the video (what the sealed
+    route finds) and the other Orange's table under another name. The column
+    refusal does not see this; the publisher's refusal is what holds."""
 
     recording, video, camera_id, frames = _rob_minimal_shaped(tmp_path)
+    conventional = video.with_name(f"{video.stem}_meta.csv")
+    external_table = recording / "other_orange_frame_table.csv"
+    conventional.rename(external_table)
+    lines = external_table.read_text().splitlines()
+    conventional.write_text(
+        "frame_id,timestamp,timestamp_sys\n"
+        + "".join(",".join(line.split(",")[:3]) + "\n" for line in lines[1:])
+    )
     _fix_mtimes(recording)
-    table = video.with_name(f"{video.stem}_meta.csv")
+    return recording, video, external_table, camera_id, frames
+
+
+def test_a_sealed_route_import_cannot_replace_a_published_external_clock(tmp_path: Path) -> None:
+    """Without this refusal a later sealed-route import into the same store
+    would select a second clock stating the start-up counter as a wall clock."""
+
+    recording, video, table, camera_id, frames = _both_forms(tmp_path)
     first = publish_acquisition_frame_clock(
         _root(recording), _load(recording, table, frames=frames, camera_id=camera_id)
     )
@@ -500,13 +521,12 @@ def test_a_sealed_route_import_cannot_replace_a_published_external_clock(tmp_pat
 
 
 def test_an_external_source_cannot_replace_a_published_sealed_route_clock(tmp_path: Path) -> None:
-    recording, video, camera_id, frames = _rob_minimal_shaped(tmp_path)
-    _fix_mtimes(recording)
-    table = video.with_name(f"{video.stem}_meta.csv")
+    recording, video, table, camera_id, frames = _both_forms(tmp_path)
     sealed = import_acquisition_frame_clock(
         _root(recording), recording_dir=recording, camera_id=camera_id, video_path=video,
         expected_frame_count=frames,
     )
+    assert sealed.record["clock_surfaces"]["system_timestamp_ns"] == SEALED_SYSTEM_SURFACE
 
     with pytest.raises(AcquisitionFrameClockError, match="never replace each other"):
         publish_acquisition_frame_clock(

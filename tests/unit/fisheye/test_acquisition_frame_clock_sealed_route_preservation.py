@@ -5,8 +5,15 @@ loader for recordings made with another Orange version
 (docs/design/2026-12-24-external-orange-intake, rollout step 2). They are the
 proof that the new loader changed nothing for the lab's own Orange: the record
 and its sha256 under schema v1 and v2, for each kind of camera surface the
-sealed route produces, and for a table shaped like the other Orange's when it
-is read with no producer profile.
+sealed route produces.
+
+One case captured then is no longer a record: a table with the other Orange's
+columns, read by the sealed route with no producer profile, used to publish
+under the lab Orange's statements (v1 06e675b25514..., v2 d7cbe63b0942...).
+That record was false for its producer, and the sealed route now refuses the
+table. This is a deliberate tightening, tested at the end of this file; no
+frame table in the lab's recording store has those columns (1,026 tables read
+on 2026-12-25, six distinct headers, listed in LAB_FRAME_TABLE_HEADERS).
 
 A digest here changes only when the sealed route's persisted clock grammar
 changes, which needs its own versioned decision.
@@ -14,6 +21,7 @@ changes, which needs its own versioned decision.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -22,11 +30,13 @@ import zarr
 
 from fisheye.shared import acquisition_frame_clock as clock
 from fisheye.shared.acquisition_frame_clock import (
+    AcquisitionFrameClockError,
     acquisition_frame_clock_sha256,
     acquisition_frame_clock_source_sha256,
     import_acquisition_frame_clock,
     load_acquisition_frame_clock_source,
 )
+from fisheye.shared.external_producer_profiles import PRODUCER_PROFILES
 from tests.unit.fisheye.test_acquisition_frame_clock_v2 import (
     CAMERA,
     _declaration,
@@ -123,15 +133,31 @@ GOLDEN = {
             2: "34d8cf9262d2a00164f10aad9348d62adcebc339b22d1fc3a8386e44c26a7a62",
         },
     ),
-    "rob_minimal_shaped_without_a_profile": (
-        _rob_minimal_shaped,
-        "producer_passthrough_epoch_not_established",
-        {
-            1: "06e675b2551489eaf6e607952ec66c50a1d550c61983c03ffdbed30a7acce215",
-            2: "d7cbe63b0942a5b1890d7cb012d0f455ac0f09fb49a017a1a523e79199b6dcb0",
-        },
-    ),
 }
+
+# Every distinct frame-table header in the lab's recording store on 2026-12-25
+# (1,026 full-frame and crop tables). None is a producer profile's.
+_CROP_COLUMNS = (
+    "camera_frame_id,timestamp,timestamp_sys,has_detection,blank_frame,detection_confidence,"
+    "crop_x,crop_y,crop_w,crop_h,detection_x,detection_y,detection_w,detection_h"
+)
+_RECT_COLUMNS = (
+    ",crop_video_frame_index,crop_state,crop_rect_valid,crop_rect_coordinate_space,"
+    "crop_rect_layout,crop_rect_semantics,detection_rect_valid,"
+    "detection_rect_coordinate_space,detection_rect_layout,detection_rect_semantics,"
+    "detection_source,selection_policy"
+)
+LAB_FRAME_TABLE_HEADERS = (
+    "frame_id,timestamp,timestamp_sys",
+    "frame_id,timestamp,timestamp_sys,recording_frame_id,local_frame_id,gop_index,"
+    "frame_index_within_gop,source_gpu_id,assigned_gpu_id,assigned_shard_id,bytes",
+    "recording_frame_id,local_frame_id," + _CROP_COLUMNS,
+    "recording_frame_id,local_frame_id," + _CROP_COLUMNS + _RECT_COLUMNS,
+    "recording_frame_id,local_frame_id," + _CROP_COLUMNS + _RECT_COLUMNS
+    + ",session_crop_video_frame_index",
+    "recording_frame_id,stream_frame_id," + _CROP_COLUMNS + _RECT_COLUMNS
+    + ",session_crop_video_frame_index",
+)
 
 
 def _source(tmp_path: Path, case: str):
@@ -183,3 +209,97 @@ def test_the_sealed_route_publishes_that_record(tmp_path: Path, case: str) -> No
     assert resolved.record_sha256 == digests[2]
     assert resolved.run_name == f"acquisition_frame_clock_{digests[2][:16]}"
     assert resolved.record["clock_surfaces"]["system_timestamp_ns"] == SEALED_SYSTEM_SURFACE
+
+
+# ------------------------------------------------------------ the deliberate tightening
+
+
+def _declare_in_manifest(recording: Path, video: Path) -> None:
+    table = video.with_name(f"{video.stem}_meta.csv")
+    declared = table.with_name("declared_clock.csv")
+    table.rename(declared)
+    (recording / "recording_manifest.json").write_text(json.dumps({
+        "video_streams": {"streams": {"full": {
+            "video": video.name, "frame_clock_metadata": declared.name,
+        }}},
+    }))
+
+
+@pytest.mark.parametrize("declared_in_manifest", [False, True])
+def test_the_sealed_route_refuses_a_table_with_another_oranges_columns(
+    tmp_path: Path, declared_in_manifest: bool
+) -> None:
+    """Before, this table published with ``timestamp_sys`` stated as a wall
+    clock. Both ways the sealed route finds a CSV refuse it, and nothing is
+    published."""
+
+    recording, video, camera_id, frames = _rob_minimal_shaped(tmp_path)
+    if declared_in_manifest:
+        _declare_in_manifest(recording, video)
+    root = zarr.open_group(str(recording / "zarr" / "a.zarr"), mode="a", zarr_format=3)
+
+    with pytest.raises(AcquisitionFrameClockError, match="orange_rob_minimal_v1"):
+        load_acquisition_frame_clock_source(
+            recording, camera_id=camera_id, video_path=video, expected_frame_count=frames
+        )
+    with pytest.raises(AcquisitionFrameClockError, match="another Orange version"):
+        import_acquisition_frame_clock(
+            root, recording_dir=recording, camera_id=camera_id, video_path=video,
+            expected_frame_count=frames,
+        )
+    assert "analysis" not in root
+
+
+def test_the_refusal_reads_the_columns_as_the_parser_does(tmp_path: Path) -> None:
+    """The parser strips the names, so spaces around them do not get past."""
+
+    recording, video, camera_id, frames = _rob_minimal_shaped(tmp_path)
+    table = video.with_name(f"{video.stem}_meta.csv")
+    lines = table.read_text().splitlines(keepends=True)
+    table.write_text(" frame_id , timestamp, timestamp_sys ,ptp_offset \r\n" + "".join(lines[1:]))
+
+    with pytest.raises(AcquisitionFrameClockError, match="orange_rob_minimal_v1"):
+        load_acquisition_frame_clock_source(
+            recording, camera_id=camera_id, video_path=video, expected_frame_count=frames
+        )
+
+
+@pytest.mark.parametrize("columns", [
+    ("frame_id", "timestamp", "timestamp_sys", "ptp_offset", "extra"),
+    ("frame_id", "timestamp", "timestamp_sys", "ptp_offset_ns"),
+    ("frame_id", "timestamp", "ptp_offset", "timestamp_sys"),
+])
+def test_only_the_exact_columns_of_a_profile_are_refused(
+    tmp_path: Path, columns: tuple[str, ...]
+) -> None:
+    recording, video, camera_id, frames = _rob_minimal_shaped(tmp_path)
+    table = video.with_name(f"{video.stem}_meta.csv")
+    rows = [dict(zip(("frame_id", "timestamp", "timestamp_sys", "ptp_offset"), line.split(",")))
+            for line in table.read_text().splitlines()[1:]]
+    table.write_text(",".join(columns) + "\n" + "".join(
+        ",".join(row.get(name, "0") for name in columns) + "\n" for row in rows
+    ))
+
+    source = load_acquisition_frame_clock_source(
+        recording, camera_id=camera_id, video_path=video, expected_frame_count=frames
+    )
+    assert source is not None and source.source_kind == "orange_camera_metadata_csv"
+
+
+def test_no_producer_profile_has_the_columns_of_a_lab_frame_table() -> None:
+    """A profile whose columns equalled a lab form would make the sealed route
+    refuse the lab's own recordings. Such a producer needs another way to be
+    told apart, decided before its profile is added."""
+
+    assert [len(header.split(",")) for header in LAB_FRAME_TABLE_HEADERS] == [3, 11, 16, 28, 29, 29]
+    profile_headers = {",".join(profile.frame_table_header) for profile in PRODUCER_PROFILES.values()}
+    assert profile_headers and not profile_headers & set(LAB_FRAME_TABLE_HEADERS)
+
+
+@pytest.mark.parametrize("header", LAB_FRAME_TABLE_HEADERS)
+def test_no_lab_frame_table_header_is_refused_as_another_oranges(
+    tmp_path: Path, header: str
+) -> None:
+    table = tmp_path / "Cam1_meta.csv"
+    table.write_text(header + "\n")
+    clock._refuse_external_producer_frame_table(table)

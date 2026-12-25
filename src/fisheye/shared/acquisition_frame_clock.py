@@ -804,12 +804,39 @@ def parse_acquisition_frame_clock_csv(path: str | Path) -> ParsedFrameClockCsv:
     )
 
 
+def _refuse_external_producer_frame_table(path: Path) -> None:
+    """Refuse, on the sealed route, a table in another Orange version's form.
+
+    ``_clock_semantics`` states what the lab Orange's code does. A table whose
+    columns are exactly those of a known producer profile was written by other
+    code, and those statements are false for it (its ``timestamp_sys`` is not
+    a wall clock). Only the column names are compared, as the parser reads
+    them; no value is read and nothing is inferred. A producer whose columns
+    equal one of the lab Orange's own forms cannot be told apart here.
+    """
+
+    # Imported at call time: loading this module never loads the profiles.
+    from fisheye.shared.external_producer_profiles import PRODUCER_PROFILES
+
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        fields = tuple(str(value).strip() for value in next(csv.reader(handle), ()))
+    for profile in PRODUCER_PROFILES.values():
+        if fields == tuple(profile.frame_table_header):
+            raise AcquisitionFrameClockError(
+                f"Frame table {path.name} has the columns of producer profile "
+                f"{profile.profile_id}, another Orange version. The lab Orange's clock "
+                "statements do not describe it; its clock is loaded with "
+                "load_external_acquisition_frame_clock_source and that profile."
+            )
+
+
 def _load_csv_source(
     path: Path,
     *,
     recording_dir: Path,
     camera_id: str,
 ) -> AcquisitionFrameClockSource:
+    _refuse_external_producer_frame_table(path)
     parsed = parse_acquisition_frame_clock_csv(path)
     if not parsed.recording_frame_id.size:
         raise AcquisitionFrameClockError(f"Frame-clock CSV has no data rows: {path}")
@@ -1011,7 +1038,9 @@ def load_acquisition_frame_clock_source(
     A manifest-declared path is fail-closed.  Conventional sibling CSVs are the
     single-video fallback; a recording-level Parquet index is used for clipped
     recordings.  H5 stimulus timestamps are intentionally not relabeled as
-    camera acquisition timestamps.
+    camera acquisition timestamps.  A CSV whose columns are those of another
+    Orange version's producer profile is refused, declared or conventional:
+    its clock is ``load_external_acquisition_frame_clock_source``'s.
     """
 
     root = Path(recording_dir).expanduser().resolve()
@@ -1117,8 +1146,7 @@ def load_external_acquisition_frame_clock_source(
     must have passed first.
     """
 
-    # Imported here so that an error in the profiles module cannot stop the
-    # sealed route, which loads this module and never needs a profile.
+    # Imported at call time: loading this module never loads the profiles.
     from fisheye.shared.external_producer_profiles import (
         PROFILE_SELECTION,
         producer_profile,
