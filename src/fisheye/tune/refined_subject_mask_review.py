@@ -3401,6 +3401,8 @@ def _write_refined_subject_mask_authority_row(
     """Persist only canonical pixels and minimal live-edit state."""
 
     run_group = context.refined.group
+    # Refused before the pixel is written, as in the batch writers.
+    check_marked_absent_target(run_group, component_name=context.component_name, flags=None)
     run_group["masks_roi"][int(roi_idx), int(context.comp_idx)] = np.asarray(binary_mask, dtype=np.uint8)
     run_group["edit_applied"][int(roi_idx), int(context.comp_idx)] = True
     write_marked_absent(run_group, component_name=context.component_name, rows=(int(roi_idx),))
