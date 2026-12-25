@@ -43,6 +43,7 @@ from ..tune.refined_subject_mask_review import (
 )
 from ..shared.mask_store import MaskStoreError, open_mask_store
 from ..shared.subject_mask_registry_status import emit_refined_subject_mask_stage_completion
+from ..shared.subject_mask_seed_validity import carried_marked_absent_flags
 from ..shared.zarr_io import open_zarr_root
 
 _REFINED_SUBJECT_MASKS_STATUS_SOURCE = "runtime_refine_subject_masks"
@@ -523,6 +524,8 @@ def refine_subject_masks(
                 edited_masks_batch=edited_masks_batch,
                 component_updates=component_updates[str(component_name)],
                 row_update_reason="batch_refined_subject_mask_edit",
+                # The stored pixels are rewritten unchanged, so the rows keep their absent marks.
+                marked_absent=carried_marked_absent_flags(refined.group, str(component_name), chunk_rows),
             )
 
     updated_at_utc = _finalize_refined_subject_apply(
