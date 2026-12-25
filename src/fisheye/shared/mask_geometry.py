@@ -10,7 +10,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import operator
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import numpy as np
@@ -439,6 +439,21 @@ def measure_mask_ellipse_moments(
 EYE_GEOMETRY_RECIPE_SCHEMA_ID = "palette.eye_geometry_recipe"
 EYE_GEOMETRY_RECIPE_SCHEMA_VERSION = 1
 DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID = "darkness_weighted_second_moments_in_refined_mask_v1"
+# The v1 values on the pixel-edge ruler (pixel-ruler plan step 3c): stored
+# ellipse centres are the v1 centres plus 0.5 px per axis.
+DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID = "darkness_weighted_second_moments_in_refined_mask_v2"
+
+# Rulers of stored mask-derived points (see the edge-ruler section below).
+# ``stored_point_convention`` is the recorded-recipe key that declares one, as
+# in the successor tail recipes (palette#637); a recipe record without it is
+# raster index.
+STORED_POINT_CONVENTION_KEY = "stored_point_convention"
+STORED_POINT_CONVENTION_RASTER_INDEX = "raster_index"
+STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE = "continuous_pixel_edge"
+STORED_POINT_CONVENTIONS = (
+    STORED_POINT_CONVENTION_RASTER_INDEX,
+    STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE,
+)
 
 # Failure reasons beyond the kernel's own (``empty_mask``,
 # ``ellipse_insufficient_foreground_support``, ``weights_zero`` and
@@ -473,10 +488,15 @@ def opencv_uint8_gaussian_kernel_size(sigma_px: float) -> int:
 class DarknessWeightedEyeGeometryRecipe:
     """Values of a darkness-weighted eye-geometry recipe.
 
-    Use a registered recipe (``DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1``);
-    a recipe built with other values must carry another ``recipe_id``.
-    ``record()`` states every mechanical choice, and ``digest`` is the
-    canonical JSON SHA-256 of that record.
+    Use a registered recipe (``DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1`` or
+    ``_V2``); a recipe built with other values must carry another
+    ``recipe_id``.  ``record()`` states every mechanical choice, and
+    ``digest`` is the canonical JSON SHA-256 of that record.
+
+    ``stored_point_convention`` is the ruler of the stored ellipse centre.
+    The default (raster index) is v1's and adds nothing to the record, so v1's
+    record and digest are unchanged; a pixel-edge recipe's record names the
+    edge kernel and its coordinates and carries ``stored_point_convention``.
     """
 
     recipe_id: str
@@ -490,10 +510,16 @@ class DarknessWeightedEyeGeometryRecipe:
     min_foreground_pixels: int
     min_axis_length_px: float
     uncalibrated_parameters: tuple[str, ...]
+    stored_point_convention: str = STORED_POINT_CONVENTION_RASTER_INDEX
 
     def __post_init__(self) -> None:
         if not isinstance(self.recipe_id, str) or not self.recipe_id:
             raise ValueError("recipe_id must be a non-empty string.")
+        if self.stored_point_convention not in STORED_POINT_CONVENTIONS:
+            raise ValueError(
+                f"stored_point_convention must be one of {list(STORED_POINT_CONVENTIONS)}, "
+                f"got {self.stored_point_convention!r}."
+            )
         for name in ("blur_sigma_px", "reference_percentile", "weight_floor", "min_axis_length_px"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -539,7 +565,7 @@ class DarknessWeightedEyeGeometryRecipe:
         """Every value and mechanical choice of the recipe, as canonical JSON data."""
 
         size = int(self.reference_growth_element_size_px)
-        return {
+        record = {
             "schema_id": EYE_GEOMETRY_RECIPE_SCHEMA_ID,
             "schema_version": EYE_GEOMETRY_RECIPE_SCHEMA_VERSION,
             "recipe_id": self.recipe_id,
@@ -608,6 +634,20 @@ class DarknessWeightedEyeGeometryRecipe:
             "failure_reasons": list(DARKNESS_WEIGHTED_FAILURE_REASONS),
             "uncalibrated_parameters": sorted(self.uncalibrated_parameters),
         }
+        if self.stored_point_convention == STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE:
+            # Only a pixel-edge recipe differs; the raster-index record (v1)
+            # is returned exactly as it was first sealed.
+            record["kernel"] = "fisheye.shared.mask_geometry.measure_mask_ellipse_darkness_weighted_edge"
+            record["moments"]["coordinates"] = (
+                "pixel_edge_pixel_row_r_col_c_spans_x_c_to_c_plus_1_y_r_to_r_plus_1_"
+                "centre_at_x_c_plus_0.5_y_r_plus_0.5"
+            )
+            record["moments"]["centre_conversion"] = (
+                "raster_index_weighted_centroid_plus_0.5_px_per_axis_float64_add_one_float32_"
+                "rounding_raster_index_points_to_pixel_edge_axes_theta_qc_unchanged"
+            )
+            record[STORED_POINT_CONVENTION_KEY] = STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE
+        return record
 
     @property
     def digest(self) -> str:
@@ -635,8 +675,21 @@ DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1 = DarknessWeightedEyeGeometryRecipe(
         "min_positive_weight_pixels",
     ),
 )
+DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2 = dataclasses.replace(
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1,
+    recipe_id=DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID,
+    stored_point_convention=STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE,
+)
 REGISTERED_EYE_GEOMETRY_RECIPES: dict[str, DarknessWeightedEyeGeometryRecipe] = {
     DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1.recipe_id: DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1,
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2.recipe_id: DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2,
+}
+# Ruler of each registered recipe's stored points, stated per id: the v1
+# record has no ``stored_point_convention`` key, so its raster-index ruler is
+# named here rather than inferred from the key's absence.
+EYE_GEOMETRY_RECIPE_STORED_POINT_CONVENTIONS: dict[str, str] = {
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID: STORED_POINT_CONVENTION_RASTER_INDEX,
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID: STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE,
 }
 
 
@@ -650,6 +703,23 @@ def registered_eye_geometry_recipe(recipe_id: str) -> DarknessWeightedEyeGeometr
             + ", ".join(sorted(REGISTERED_EYE_GEOMETRY_RECIPES))
         )
     return recipe
+
+
+def eye_geometry_recipe_stored_point_convention(recipe_id: str) -> str:
+    """Ruler of the points a registered recipe stores; refuse unknown ids.
+
+    ``STORED_POINT_CONVENTION_RASTER_INDEX`` for v1,
+    ``STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE`` for v2.
+    """
+
+    recipe = registered_eye_geometry_recipe(recipe_id)
+    convention = EYE_GEOMETRY_RECIPE_STORED_POINT_CONVENTIONS.get(recipe.recipe_id)
+    if convention is None or convention != recipe.stored_point_convention:
+        raise ValueError(
+            f"Eye-geometry recipe {recipe_id!r} has no stated stored point convention "
+            "matching its registered values."
+        )
+    return convention
 
 
 @dataclasses.dataclass(frozen=True)
@@ -830,10 +900,10 @@ def measure_mask_ellipse_darkness_weighted(
 # the crosswalk for stored raster-index outputs.  The originals and their
 # goldens are not changed; producers adopt these only through a named
 # successor version that records ``stored_point_convention``.
+# ``STORED_POINT_CONVENTION_*`` are defined above, with the eye-geometry
+# recipes that record them.
 # ---------------------------------------------------------------------------
 
-STORED_POINT_CONVENTION_RASTER_INDEX = "raster_index"
-STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE = "continuous_pixel_edge"
 RASTER_INDEX_TO_PIXEL_EDGE_OFFSET_PX = 0.5
 
 
@@ -953,3 +1023,24 @@ def measure_mask_ellipse_darkness_weighted_edge(
         ellipse=_ellipse_centre_to_pixel_edge(result.ellipse),
         centroid=raster_index_points_to_pixel_edge(result.centroid),
     )
+
+
+DarknessWeightedEyeGeometryKernel = Callable[..., DarknessWeightedEllipseResult]
+
+
+def eye_geometry_recipe_kernel(recipe: DarknessWeightedEyeGeometryRecipe) -> DarknessWeightedEyeGeometryKernel:
+    """The measuring function of a registered eye-geometry recipe.
+
+    ``measure_mask_ellipse_darkness_weighted`` for a raster-index recipe (v1),
+    ``measure_mask_ellipse_darkness_weighted_edge`` for a pixel-edge recipe
+    (v2).  Callers measure through this, never by choosing a kernel by hand.
+    Refuses a recipe whose values are not the registered recipe of its id.
+    """
+
+    if registered_eye_geometry_recipe(recipe.recipe_id) != recipe:
+        raise ValueError("Recipe values differ from the registered recipe of that id.")
+    kernels: dict[str, DarknessWeightedEyeGeometryKernel] = {
+        STORED_POINT_CONVENTION_RASTER_INDEX: measure_mask_ellipse_darkness_weighted,
+        STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE: measure_mask_ellipse_darkness_weighted_edge,
+    }
+    return kernels[eye_geometry_recipe_stored_point_convention(recipe.recipe_id)]
