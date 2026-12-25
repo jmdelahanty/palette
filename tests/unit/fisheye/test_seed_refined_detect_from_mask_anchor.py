@@ -1085,3 +1085,64 @@ def test_a_mask_basis_run_with_its_basis_removed_from_the_status_is_not_an_ordin
         named_fx._prepare(tmp_path, [store], "--refined-run", NEW_RUN)
     with pytest.raises(NamedRefinedRunError, match="carries no box binding"):
         admit_named_refined_detect_run(_open(store), NEW_RUN, archive_path=store)
+
+
+# --------------------------------------------------------------------------
+# accepting on a store that already has crops
+
+def test_accepting_on_the_masks_leaves_the_root_file_and_the_crop_run_as_they_were(
+    tmp_path, monkeypatch, no_registry, capsys
+) -> None:
+    """The November stores: reviewed boxes, crops cut from them, then masks.
+
+    The root file carries the consolidated metadata the published crop run is
+    read through. Accepting a second box run must not rewrite it.
+    """
+
+    from fisheye.flow import probes
+    from fisheye.shared.zarr.training_crop_materialization import (
+        bind_training_crop_materialization,
+    )
+    from fisheye.training.training_crop_materialization_publication import (
+        add_sampled_images_full_crops_to_training_store,
+    )
+
+    store, spec_path = chain_fx._store_with_detector_run(tmp_path, monkeypatch)
+    values = chain_fx._values(store, spec_path)
+    # The base's publication mark is on the root before anything is cut from it.
+    _open(store, "r+").attrs["sampled_training_base_publication"] = {"publication_status": "complete"}
+    chain_fx._seed_review(store)
+    chain_fx._review_and_accept(store, monkeypatch)
+    gate = probes.detection_review_approved(values)
+    add_sampled_images_full_crops_to_training_store(
+        training_zarr=store, run_id=chain_fx.CROP_RUN, refined_run_id=chain_fx.REFINED_RUN,
+        scratch_root=chain_fx._scratch("job"), roi_size_wh=(mask_fx.ROI, mask_fx.ROI),
+    )
+    # Masks seeded on the crops, reviewed, and boxes placed on their centres.
+    valid = mask_fx.write_seed_run(store, chain_fx.CROP_RUN)
+    mask_fx.write_editable_run(store, valid)
+    for row, rect in enumerate(SWIM_RECTS):
+        _draw_swim(store, row, rect)
+    mask_fx.approve_all(store)
+    _seed(store, apply=True)
+
+    def crop_binding() -> dict:
+        return dict(bind_training_crop_materialization(store, run_id=chain_fx.CROP_RUN).binding)
+
+    root_file, binding = (store / "zarr.json").read_bytes(), crop_binding()
+    crop_probe = probes.training_store_crop_run({**values, probes.GATE_EVIDENCE_KEY: gate})
+    assert json.loads(root_file)["consolidated_metadata"]
+    assert _open(store).attrs["training_artifact_status"] == "review_complete"
+
+    code, out = _accept(store, capsys)
+
+    assert code == 0, out
+    status = _status(store)
+    assert status["state"] == "approved" and status["review_basis"] == REVIEW_BASIS_DERIVED_FROM_MASKS
+    assert f"detect_frame_decision_runs/{NEW_RUN}" in _open(store)
+    # The root file, the crop run's binding, the first review's gate and the
+    # crop probe's result are exactly what they were.
+    assert (store / "zarr.json").read_bytes() == root_file
+    assert crop_binding() == binding
+    assert probes.detection_review_approved(values) == gate
+    assert probes.training_store_crop_run({**values, probes.GATE_EVIDENCE_KEY: gate}) == crop_probe

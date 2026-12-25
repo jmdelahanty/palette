@@ -793,6 +793,11 @@ row is refused, and so is an anchor run made before that digest was recorded
 (seed it again). A run a person edited is accepted the usual way, after a
 review session in the box app.
 
+A limit of the `derived_from_reviewed_keypoints` check, at acceptance and at
+every later re-check: it reads the box run's own record and the box run's
+boxes and does not read the keypoint run again, so keypoints edited, or a
+keypoint review withdrawn, after the box run was accepted are not seen by it.
+
 #### The anchor from a reviewed mask instead of a keypoint
 
 The maintainer's rule (2026-12-23): "I don't want the user/pipeline to *only*
@@ -1001,6 +1006,20 @@ reads: for `derived_from_reviewed_keypoints`, the run's record and the run's
 boxes. It does not read the keypoint run again, so keypoints edited, or a
 keypoint review withdrawn, after the box run was accepted are not seen by
 either consumer.
+
+An acceptance and the store's root file. The status, the box binding and the
+frame decisions are written on the run and beside it. The one root attribute
+an acceptance sets is the store's `training_artifact_status: review_complete`,
+and it is written only when the value changes. Writing a root attribute
+through a store opened without consolidated metadata makes zarr rewrite the
+root `zarr.json` without its consolidated metadata, even for an unchanged
+value; a published crop run is read through that metadata
+(`bind_training_crop_materialization`), so the crop gate and keypoint and mask
+inference on the crops would then refuse a store whose crop run was not
+touched. The first acceptance of a store writes the attribute, before any
+crops exist. Accepting again after a reopened review, or accepting a second
+run, on a store that is already `review_complete` leaves the root file byte
+for byte as it was.
 
 What the binding is not: it is not signed. A box changed by a tool that does
 not also accept the run again is caught; a box changed together with a

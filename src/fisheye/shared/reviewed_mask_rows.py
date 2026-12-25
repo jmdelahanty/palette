@@ -155,6 +155,10 @@ def mask_rows_record(component: str, rows: Sequence[int], digests: Sequence[str]
 
     ``rows`` are rows of the mask run, in the order of the boxes; ``row_sha256``
     is ``ROW_PIXEL_DIGEST_RULE`` over the component's pixels of each.
+    ``rows_sha256`` is one digest over both lists. The anchor record (schema
+    ``palette.refined_detect_mask_anchor_boxes`` version 1) repeats it at its
+    top level as ``mask_rows_sha256``; no version 1 record was ever written
+    to a real store without it.
     """
 
     rows = [int(row) for row in rows]

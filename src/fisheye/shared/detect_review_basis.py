@@ -10,7 +10,10 @@ and this module reads the evidence from the run's record or refuses.
   the recovery admitted them only from a set whose manifest required approved
   boxes. Recorded with method ``manual``, which is how they were reviewed.
 - ``derived_from_reviewed_keypoints``: each box is placed by a fixed rule on a
-  keypoint a person reviewed. Recorded with method ``algorithmic``.
+  keypoint a person reviewed. Recorded with method ``algorithmic``. Its check
+  reads the box run's own record and the box run's boxes; it does not read
+  the keypoint run again, so keypoints edited after the box run was accepted
+  are not seen by it.
 - ``derived_from_reviewed_masks``: each box is placed by the same rule on the
   centre of a mask a person reviewed. Recorded with method ``algorithmic``.
   Its run carries its own record (``source_mask_anchor``), so a mask-derived
@@ -88,6 +91,13 @@ ANCHOR_KEYPOINT_SOURCE_RECOVERED_POSE = "recovered_pose_rows"
 # the anchor is the centre of a reviewed subject mask, not a keypoint. It is a
 # record of its own, with its own schema, so that no reader of the keypoint
 # record can take a mask-derived run for a keypoint-derived one.
+#
+# Version 1 holds ``mask_rows`` (each mask row a box was placed on, with the
+# digest of its pixels) and ``mask_rows_sha256``, the one digest over them
+# (equal to ``mask_rows.rows_sha256``), which a training set's box rule
+# copies. ``mask_rows_sha256`` was added before any version 1 record existed
+# in a real store (only a scratch rehearsal copy held one without it), so the
+# version was not raised; a record without it is refused.
 SOURCE_MASK_ANCHOR_ATTR = "source_mask_anchor"
 MASK_ANCHOR_BOXES_SCHEMA_ID = "palette.refined_detect_mask_anchor_boxes"
 MASK_ANCHOR_BOXES_SCHEMA_VERSION = 1

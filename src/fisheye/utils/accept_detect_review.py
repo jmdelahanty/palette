@@ -1,4 +1,27 @@
 #!/usr/bin/env python3
+"""Accept, or otherwise set, the review status of a refined detect run.
+
+What an acceptance writes, and where. The status, the box binding beside it
+and the frame-review contract are attributes of the run; the frame decisions
+are a sibling group. None of these touches the store's root metadata file.
+
+One thing does: a training candidate's acceptance marks the store
+``training_artifact_status: review_complete``, a root attribute. Setting a
+root attribute through a store opened without consolidated metadata makes
+zarr rewrite the root ``zarr.json`` without its consolidated metadata, even
+when the value is the same. Readers that open a published crop run through
+consolidated metadata (``bind_training_crop_materialization``, and so the
+crop gate, keypoint and mask inference on the crops, and their publication)
+then refuse the store, although the crop run was not touched. So the
+attribute is written only when its value changes: the first acceptance of a
+store writes it, before any crops exist; an acceptance on a store that is
+already ``review_complete`` (a review accepted again, or a second run
+accepted) leaves the root file alone.
+
+A recovered store is different: it keeps the status its recovery published
+and its consolidated metadata is refreshed after every acceptance.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -640,7 +663,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             # Beside the status, never inside it: which boxes this approval is of.
             write_box_binding_at_acceptance(refined_run, refined_run_name)
             recovered_base = RECOVERED_BASE_PUBLICATION_ATTR in root.attrs
-            if args.selector_ineligible_candidate and not recovered_base:
+            if (
+                args.selector_ineligible_candidate
+                and not recovered_base
+                # Written only on change: any write of a root attribute drops
+                # the root's consolidated metadata (module docstring).
+                and root.attrs.get("training_artifact_status") != "review_complete"
+            ):
                 # A recovered store keeps the status its recovery published
                 # ("complete"), which that store's own validator requires.
                 root.attrs["training_artifact_status"] = "review_complete"

@@ -603,36 +603,107 @@ def test_an_acceptance_that_no_longer_matches_the_store_fails_the_review_gate(
     capsys.readouterr()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "accept_detect_review sets the store's training_artifact_status through a handle "
-        "opened without consolidated metadata; zarr then rewrites the root zarr.json "
-        "without its consolidated metadata, and bind_training_crop_materialization, which "
-        "reads the crop run through consolidated metadata, refuses the store. The first "
-        "acceptance comes before the crops and is not affected; an acceptance on a store "
-        "that already has crops is. Reported with PR #674; not fixed there."
-    ),
-)
-def test_accepting_on_a_store_that_has_crops_leaves_the_crop_run_readable(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
+# --- accepting on a store that already has crops ---------------------------------
+#
+# Setting a root attribute through a store opened without consolidated metadata
+# makes zarr rewrite the root zarr.json without its consolidated metadata, and
+# whatever reads the published crop run through consolidated metadata then
+# refuses the store. An acceptance therefore writes the store's
+# training_artifact_status only when the value changes.
+
+
+def _root_file(store: Path) -> bytes:
+    return (store / "zarr.json").read_bytes()
+
+
+def _crop_binding(store: Path) -> dict:
     from fisheye.shared.zarr.training_crop_materialization import bind_training_crop_materialization
 
+    return dict(bind_training_crop_materialization(store, run_id=CROP_RUN).binding)
+
+
+def test_the_first_acceptance_marks_the_store_review_complete(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
     store, _ = _store_with_detector_run(tmp_path, monkeypatch)
+    _seed_review(store)
+    root = zarr.open_group(str(store), mode="r", use_consolidated=False)
+    assert root.attrs["training_artifact_status"] == "awaiting_detection_review"
+    before = _root_file(store)
+
+    _review_and_accept(store, monkeypatch)
+    capsys.readouterr()
+
+    root = zarr.open_group(str(store), mode="r", use_consolidated=False)
+    assert root.attrs["training_artifact_status"] == "review_complete"
+    assert _root_file(store) != before
+
+
+def test_accepting_again_on_a_store_that_has_crops_leaves_the_crop_run_readable(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    store, spec_path = _store_with_detector_run(tmp_path, monkeypatch)
+    values = _values(store, spec_path)
     _seed_review(store)
     _review_and_accept(store, monkeypatch)
     _add_crops(store, tmp_path)
-    binding = bind_training_crop_materialization(store, run_id=CROP_RUN).binding
-    assert json.loads((store / "zarr.json").read_text())["consolidated_metadata"]
+    root_file, binding = _root_file(store), _crop_binding(store)
+    assert json.loads(root_file)["consolidated_metadata"]
 
     # The review is accepted again, as it is after a reopened review.
     _review_and_accept(store, monkeypatch)
     capsys.readouterr()
 
-    # The crop run was not touched, so whatever binds it still can.
-    assert json.loads((store / "zarr.json").read_text()).get("consolidated_metadata")
-    assert bind_training_crop_materialization(store, run_id=CROP_RUN).binding == binding
+    # The root file, with its consolidated metadata, is byte for byte what it
+    # was, and the crop run, which was not touched, still binds.
+    assert _root_file(store) == root_file
+    assert _crop_binding(store) == binding
+    # The crops were cut for the earlier approval, and the crop probe says so,
+    # instead of failing on missing consolidated metadata.
+    gate = probes.detection_review_approved(values)
+    with pytest.raises(probes.ProbeNotSatisfied, match="composition receipt is absent or stale"):
+        probes.training_store_crop_run({**values, probes.GATE_EVIDENCE_KEY: gate})
+
+
+def test_accepting_a_second_run_on_a_store_that_has_crops_changes_nothing_the_crops_rest_on(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    store, spec_path = _store_with_detector_run(tmp_path, monkeypatch)
+    values = _values(store, spec_path)
+    _seed_review(store)
+    _review_and_accept(store, monkeypatch)
+    gate = probes.detection_review_approved(values)
+    _add_crops(store, tmp_path)
+    # A second box run of the same store, seeded like the first.
+    second = "refined_detect_review_nov_v2"
+    config = yaml.safe_load((REPO_ROOT / seal.DEFAULT_REFINE_CONFIG).read_text())
+    refine_detect.create_refined_run(
+        zarr_path=str(store), detect_run=DETECT_RUN, config=config, per_frame_top_k=1,
+        refined_run_name=second, stage_selector_eligible=False, emit_completion_status=False,
+    )
+    root_file, binding = _root_file(store), _crop_binding(store)
+    crop_probe = probes.training_store_crop_run({**values, probes.GATE_EVIDENCE_KEY: gate})
+    assert json.loads(root_file)["consolidated_metadata"]
+
+    backend.resolve_review_context(str(store), refined_run=second, include_all=True)
+    assert accept_detect_review.main([
+        str(store), "--refined-run", second, "--strict", "--state", "approved",
+        "--intended-use", "training", "--reviewer", "tester",
+        "--selector-ineligible-candidate", "--json",
+    ]) == 0
+    capsys.readouterr()
+
+    accepted = zarr.open_group(str(store), mode="r", use_consolidated=False)[
+        f"refined_detect_runs/{second}"]
+    assert accepted.attrs["detect_review_status"]["state"] == "approved"
+    assert f"detect_frame_decision_runs/{second}" in zarr.open_group(
+        str(store), mode="r", use_consolidated=False)
+    # The root file, the crop run's binding, the first review's gate and the
+    # crop probe's result are exactly what they were.
+    assert _root_file(store) == root_file
+    assert _crop_binding(store) == binding
+    assert probes.detection_review_approved(values) == gate
+    assert probes.training_store_crop_run({**values, probes.GATE_EVIDENCE_KEY: gate}) == crop_probe
 
 
 def test_the_base_check_passes_on_a_published_base_and_follows_the_sealed_frame_list(
