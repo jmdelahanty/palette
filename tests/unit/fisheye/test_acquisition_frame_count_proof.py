@@ -544,24 +544,8 @@ def test_the_external_clock_kind_is_the_clock_modules_own() -> None:
     """The proof module spells the kind itself because it must not import the clock module."""
 
     clock = importlib.import_module("fisheye.shared.acquisition_frame_clock")
-    clock_kind = getattr(clock, "EXTERNAL_FRAME_TABLE_SOURCE_KIND", None)
-    literal = CLOCK_SOURCE_KIND_EXTERNAL_PRODUCER_FRAME_TABLE
-    elsewhere = sorted(
-        str(path.relative_to(SRC))
-        for path in SRC.rglob("*.py")
-        if path != Path(proof_module.__file__).resolve()
-        and literal in path.read_text(encoding="utf-8")
-    )
-    if clock_kind is not None:
-        # Since #696 the clock module names the kind; the two are one string.
-        assert clock_kind == literal
-        assert "fisheye/shared/acquisition_frame_clock.py" in elsewhere
-    else:
-        # #696 introduces EXTERNAL_FRAME_TABLE_SOURCE_KIND in the clock module.
-        # Until it is on this branch nothing else under src/ spells the kind;
-        # if this fails, the kind arrived under another name and the constant
-        # here must be held equal to it.
-        assert elsewhere == []
+    # The clock module names the kind (#696); the two are one string.
+    assert clock.EXTERNAL_FRAME_TABLE_SOURCE_KIND == CLOCK_SOURCE_KIND_EXTERNAL_PRODUCER_FRAME_TABLE
 
 
 # One fact, one form: what a version 1 record may hold.
