@@ -47,6 +47,7 @@ from ..shared.mask_geometry import (
     MASK_ELLIPSE_METHOD,
     batch_mask_spatial_metrics,
     measure_mask_ellipse as _measure_mask,
+    raster_index_points_to_pixel_edge,
 )
 from ..shared.row_lineage import copy_row_lineage_arrays
 from ..shared.proof_verification import (
@@ -80,9 +81,6 @@ from ..shared.subject_mask_chunks import (
 )
 from ..shared.system_metadata import get_environment_info, get_git_info
 from ..shared.subject_shape_coordinate_publication import (
-    CANONICAL_SUBJECT_SHAPE_BUNDLE_METHOD,
-    CANONICAL_SUBJECT_SHAPE_BUNDLE_METHOD_VERSION,
-    CANONICAL_SUBJECT_SHAPE_BUNDLE_RUN_SCHEMA_VERSION,
     CANONICAL_SUBJECT_SHAPE_COMPONENT_ORDER,
     CANONICAL_SUBJECT_SHAPE_METHOD,
     CANONICAL_SUBJECT_SHAPE_METHOD_VERSION,
@@ -93,6 +91,9 @@ from ..shared.subject_shape_coordinate_publication import (
     SUBJECT_SHAPE_BUNDLE_ACTIVE_AT_DERIVATION_ATTR,
     SUBJECT_SHAPE_BUNDLE_ID_ATTR,
     SUBJECT_SHAPE_BUNDLE_SOURCE_KIND,
+    SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR,
+    subject_shape_bundle_edge_maintained_profile_record,
+    subject_shape_run_is_bundle_edge_profile,
     SUBJECT_SHAPE_COMPUTING_UNBOUND_STATUS,
     SUBJECT_SHAPE_COORDINATE_CONTRACT,
     SUBJECT_SHAPE_COORDINATE_BINDING_STATUS_ATTR,
@@ -157,6 +158,12 @@ SUBJECT_SHAPE_SCHEMA_ID = CANONICAL_SUBJECT_SHAPE_RUN_SCHEMA_ID
 SUBJECT_SHAPE_SCHEMA_VERSION = CANONICAL_SUBJECT_SHAPE_RUN_SCHEMA_VERSION
 SOURCE_REFINED_SUBJECT_MASKS_SCHEMA_ID = "analysis.subject_shape.source_refined_subject_masks_v1"
 SUBJECT_SHAPE_METHOD = CANONICAL_SUBJECT_SHAPE_METHOD
+# The one profile this producer writes for recording-bundle sources: the
+# edge-ruler successor.  v12 runs are read, never written; a test reproduces
+# one by substituting the v12 profile record here.
+_BUNDLE_WRITE_PROFILE: Mapping[str, Any] = (
+    subject_shape_bundle_edge_maintained_profile_record()
+)
 SUBJECT_SHAPE_METHOD_VERSION = CANONICAL_SUBJECT_SHAPE_METHOD_VERSION
 SUBJECT_SHAPE_STAGE_NAME = "analysis.subject_shape_runs"
 COMPONENT_ORDER = CANONICAL_SUBJECT_SHAPE_COMPONENT_ORDER
@@ -1282,17 +1289,17 @@ def _prepare_subject_shape_run(
 
     bundle_bound = bundle_source is not None
     schema_version = (
-        CANONICAL_SUBJECT_SHAPE_BUNDLE_RUN_SCHEMA_VERSION
+        _BUNDLE_WRITE_PROFILE["run_schema_version"]
         if bundle_bound
         else SUBJECT_SHAPE_SCHEMA_VERSION
     )
     method = (
-        CANONICAL_SUBJECT_SHAPE_BUNDLE_METHOD
+        _BUNDLE_WRITE_PROFILE["method"]
         if bundle_bound
         else SUBJECT_SHAPE_METHOD
     )
     method_version = (
-        CANONICAL_SUBJECT_SHAPE_BUNDLE_METHOD_VERSION
+        _BUNDLE_WRITE_PROFILE["method_version"]
         if bundle_bound
         else SUBJECT_SHAPE_METHOD_VERSION
     )
@@ -1300,6 +1307,18 @@ def _prepare_subject_shape_run(
     if bundle_source is not None:
         source_binding_attrs = {
             SUBJECT_SHAPE_SOURCE_KIND_ATTR: SUBJECT_SHAPE_BUNDLE_SOURCE_KIND,
+            **(
+                {
+                    SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR: (
+                        _BUNDLE_WRITE_PROFILE[
+                            SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR
+                        ]
+                    )
+                }
+                if SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR
+                in _BUNDLE_WRITE_PROFILE
+                else {}
+            ),
             SUBJECT_SHAPE_BUNDLE_ID_ATTR: bundle_source.bundle_id,
             SUBJECT_SHAPE_BUNDLE_ACTIVE_AT_DERIVATION_ATTR: bundle_source.active,
             SUBJECT_SHAPE_SOURCE_BINDING_ATTR: json_attr_safe(
@@ -1573,14 +1592,60 @@ def _projection_offsets(
     return offsets
 
 
+def _stored_points_on_run_ruler(
+    run_group: zarr.Group,
+    points_xy: np.ndarray,
+    valid: np.ndarray,
+) -> np.ndarray:
+    """Return ROI-local points on the ruler the run's method version stores.
+
+    Every point this module computes is a raster-index value: the centre of
+    pixel ``i`` is at ``i``.  The path helpers round points back into mask
+    pixels, so the computation stays on that ruler.  The edge-ruler successor
+    converts once here, at the write boundary, on valid rows only; v11 and v12
+    runs get their input back unchanged.  Only positions may be passed:
+    never a vector, a length, an angle or a box.
+    """
+
+    if not subject_shape_run_is_bundle_edge_profile(run_group):
+        return points_xy
+    rows = np.asarray(valid, dtype=bool)
+    values = np.array(points_xy, dtype=np.float32, copy=True)
+    if rows.ndim != 1 or values.shape[0] != rows.shape[0] or values.shape[-1] != 2:
+        raise ValueError(
+            "Subject-shape stored points must be [row, ..., xy] with one "
+            "validity flag per row."
+        )
+    values[rows] = raster_index_points_to_pixel_edge(values[rows])
+    return values
+
+
 def _project_component_batch_for_write(
     batch: ComponentBatch,
     offsets_xy: np.ndarray | None,
+    *,
+    run_group: zarr.Group | None = None,
 ) -> ComponentBatch:
     offsets = _projection_offsets(
         offsets_xy,
         row_count=int(batch.mask_present.shape[0]),
     )
+    if run_group is not None and subject_shape_run_is_bundle_edge_profile(run_group):
+        ellipse_params = np.array(batch.ellipse_params, dtype=np.float32, copy=True)
+        ellipse_params[:, :2] = _stored_points_on_run_ruler(
+            run_group,
+            ellipse_params[:, :2],
+            batch.ellipse_success,
+        )
+        batch = replace(
+            batch,
+            centroid_xy=_stored_points_on_run_ruler(
+                run_group,
+                batch.centroid_xy,
+                batch.centroid_valid,
+            ),
+            ellipse_params=ellipse_params,
+        )
     if offsets is None:
         return batch
     return replace(
@@ -1874,14 +1939,19 @@ def _write_caudal_anchor_batch(
     group = components["swim_bladder"]
     if "caudal_contour_point_xy" not in group:
         return
+    stored_point_xy = _stored_points_on_run_ruler(
+        run_group,
+        batch.point_xy,
+        batch.valid,
+    )
     point_xy = (
         project_subject_shape_points(
-            batch.point_xy,
+            stored_point_xy,
             source_camera_offsets_xy,
             batch.valid,
         )
         if source_camera_offsets_xy is not None
-        else batch.point_xy
+        else stored_point_xy
     )
     group["caudal_contour_point_xy"][row_slice, :] = point_xy
     group["caudal_contour_projection_px"][row_slice] = batch.projection_px
@@ -1960,14 +2030,19 @@ def _write_snout_tip_batch(
     group = components["subject_body"]
     if "snout_tip_xy" not in group:
         return
+    stored_point_xy = _stored_points_on_run_ruler(
+        run_group,
+        batch.point_xy,
+        batch.valid,
+    )
     point_xy = (
         project_subject_shape_points(
-            batch.point_xy,
+            stored_point_xy,
             source_camera_offsets_xy,
             batch.valid,
         )
         if source_camera_offsets_xy is not None
-        else batch.point_xy
+        else stored_point_xy
     )
     group["snout_tip_xy"][row_slice, :] = point_xy
     group["snout_tip_valid"][row_slice] = batch.valid
@@ -2594,41 +2669,61 @@ def _write_centerline_batch(
     if "centerline_xy" not in group:
         return
     offsets = source_camera_offsets_xy
+    stored_centerline_xy = _stored_points_on_run_ruler(
+        run_group,
+        batch.centerline_xy,
+        batch.centerline_valid,
+    )
     centerline_xy = (
         project_subject_shape_points(
-            batch.centerline_xy,
+            stored_centerline_xy,
             offsets,
             batch.centerline_valid,
         )
         if offsets is not None
-        else batch.centerline_xy
+        else stored_centerline_xy
+    )
+    stored_head_endpoint_xy = _stored_points_on_run_ruler(
+        run_group,
+        batch.head_endpoint_xy,
+        batch.centerline_valid,
     )
     head_endpoint_xy = (
         project_subject_shape_points(
-            batch.head_endpoint_xy,
+            stored_head_endpoint_xy,
             offsets,
             batch.centerline_valid,
         )
         if offsets is not None
-        else batch.head_endpoint_xy
+        else stored_head_endpoint_xy
+    )
+    stored_tail_tip_xy = _stored_points_on_run_ruler(
+        run_group,
+        batch.tail_tip_xy,
+        batch.centerline_valid,
     )
     tail_tip_xy = (
         project_subject_shape_points(
-            batch.tail_tip_xy,
+            stored_tail_tip_xy,
             offsets,
             batch.centerline_valid,
         )
         if offsets is not None
-        else batch.tail_tip_xy
+        else stored_tail_tip_xy
+    )
+    stored_tail_base_xy = _stored_points_on_run_ruler(
+        run_group,
+        batch.tail_base_xy,
+        batch.tail_base_valid,
     )
     tail_base_xy = (
         project_subject_shape_points(
-            batch.tail_base_xy,
+            stored_tail_base_xy,
             offsets,
             batch.tail_base_valid,
         )
         if offsets is not None
-        else batch.tail_base_xy
+        else stored_tail_base_xy
     )
     group["centerline_xy"][row_slice, :, :] = centerline_xy
     group["centerline_valid"][row_slice] = batch.centerline_valid
@@ -2709,32 +2804,47 @@ def _write_subject_body_spline_batch(
     if "bspline_sample_xy" not in group:
         return
     offsets = source_camera_offsets_xy
+    stored_bspline_control_points_xy = _stored_points_on_run_ruler(
+        run_group,
+        batch.bspline_control_points_xy,
+        batch.bspline_valid,
+    )
     bspline_control_points_xy = (
         project_subject_shape_points(
-            batch.bspline_control_points_xy,
+            stored_bspline_control_points_xy,
             offsets,
             batch.bspline_valid,
         )
         if offsets is not None
-        else batch.bspline_control_points_xy
+        else stored_bspline_control_points_xy
+    )
+    stored_bspline_sample_xy = _stored_points_on_run_ruler(
+        run_group,
+        batch.bspline_sample_xy,
+        batch.bspline_valid,
     )
     bspline_sample_xy = (
         project_subject_shape_points(
-            batch.bspline_sample_xy,
+            stored_bspline_sample_xy,
             offsets,
             batch.bspline_valid,
         )
         if offsets is not None
-        else batch.bspline_sample_xy
+        else stored_bspline_sample_xy
+    )
+    stored_tail_sample_xy = _stored_points_on_run_ruler(
+        run_group,
+        batch.tail_sample_xy,
+        batch.tail_sample_valid,
     )
     tail_sample_xy = (
         project_subject_shape_points(
-            batch.tail_sample_xy,
+            stored_tail_sample_xy,
             offsets,
             batch.tail_sample_valid,
         )
         if offsets is not None
-        else batch.tail_sample_xy
+        else stored_tail_sample_xy
     )
     tail_tangent_xy = (
         mask_invalid_subject_shape_vectors(
@@ -2806,14 +2916,15 @@ def _write_relations(
             delta = left.centroid_xy[valid] - right.centroid_xy[valid]
             separation[valid] = np.linalg.norm(delta, axis=1).astype(np.float32, copy=False)
             midpoint[valid] = ((left.centroid_xy[valid] + right.centroid_xy[valid]) * 0.5).astype(np.float32)
+        stored_midpoint = _stored_points_on_run_ruler(run_group, midpoint, valid)
         persisted_midpoint = (
             project_subject_shape_points(
-                midpoint,
+                stored_midpoint,
                 source_camera_offsets_xy,
                 valid,
             )
             if source_camera_offsets_xy is not None
-            else midpoint
+            else stored_midpoint
         )
         group = relations["eye_pair"]
         group["separation_px"][row_slice] = separation
@@ -2926,7 +3037,11 @@ def _process_and_write_subject_shape_chunk_groups(
         compute_elapsed = float(time.perf_counter() - compute_start)
         compute_seconds += compute_elapsed
         write_start = time.perf_counter()
-        persisted_batch = _project_component_batch_for_write(batch, chunk_offsets)
+        persisted_batch = _project_component_batch_for_write(
+            batch,
+            chunk_offsets,
+            run_group=run_group,
+        )
         _write_component_batch(
             run_group,
             str(component_name),
@@ -3397,17 +3512,17 @@ def _validate_unbound_subject_shape_payload(
         raise ValueError("Unbound subject-shape run lacks a canonical owner UUID.")
     bundle_bound = expected_subject_mask_bundle_id is not None
     expected_schema_version = (
-        CANONICAL_SUBJECT_SHAPE_BUNDLE_RUN_SCHEMA_VERSION
+        _BUNDLE_WRITE_PROFILE["run_schema_version"]
         if bundle_bound
         else SUBJECT_SHAPE_SCHEMA_VERSION
     )
     expected_method = (
-        CANONICAL_SUBJECT_SHAPE_BUNDLE_METHOD
+        _BUNDLE_WRITE_PROFILE["method"]
         if bundle_bound
         else SUBJECT_SHAPE_METHOD
     )
     expected_method_version = (
-        CANONICAL_SUBJECT_SHAPE_BUNDLE_METHOD_VERSION
+        _BUNDLE_WRITE_PROFILE["method_version"]
         if bundle_bound
         else SUBJECT_SHAPE_METHOD_VERSION
     )
@@ -3426,6 +3541,8 @@ def _validate_unbound_subject_shape_payload(
             != SUBJECT_SHAPE_BUNDLE_SOURCE_KIND
             or run_group.attrs.get(SUBJECT_SHAPE_BUNDLE_ID_ATTR)
             != expected_subject_mask_bundle_id
+            or run_group.attrs.get(SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR)
+            != _BUNDLE_WRITE_PROFILE.get(SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR)
         ):
             raise ValueError("Unbound subject-shape bundle source identity is invalid.")
         archive = archive_identity(authoritative_root)

@@ -98,8 +98,8 @@ def _empty_seed_rows(source_path: str, refined_run: str, component: str, rows: l
 
 
 ROWS_LEFT_OUT_REASON = (
-    "their crop pixels have no named format, so the model was not run on them and a mask "
-    "drawn on them could not be exported"
+    "their crop pixels have no named format, so the model's result for them was discarded "
+    "and a mask drawn on them could not be exported"
 )
 
 
@@ -123,13 +123,21 @@ def _plan_masks(args: argparse.Namespace) -> int:
     record = plan_mask_selection(source, policy)
     selected_rows = [int(row["source_row"]) for row in record["rows"]]
     rows_left_out: list[int] = []
-    if tasks_output is not None and args.refined_run:
-        from fisheye.segmentation.subject_mask_seed_validation import rows_without_named_crop_pixels
+    if tasks_output is not None:
+        from fisheye.segmentation.subject_mask_seed_validation import (
+            rows_without_named_crop_pixels,
+            seed_rows_without_named_crop_pixels,
+        )
         from fisheye.shared.zarr_helpers import open_zarr_group_direct
 
-        unnamed = set(rows_without_named_crop_pixels(
-            open_zarr_group_direct(str(record["source"]["path"]), mode="r"), args.refined_run
-        ))
+        root = open_zarr_group_direct(str(record["source"]["path"]), mode="r")
+        # With an editable run, the seed it was made from; without one, the
+        # selected subject run itself, which is the seed when the store was seeded.
+        unnamed = set(
+            rows_without_named_crop_pixels(root, args.refined_run)
+            if args.refined_run
+            else seed_rows_without_named_crop_pixels(root, str(record["source"]["subject_run"]))
+        )
         rows_left_out = [row for row in selected_rows if row in unnamed]
     empty_seed_rows = None
     if args.split_empty_seed:

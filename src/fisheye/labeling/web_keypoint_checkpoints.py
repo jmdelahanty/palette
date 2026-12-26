@@ -547,10 +547,12 @@ def _validate_points(
         )
     if bool(getattr(session, "recovered_roi_only", False)):
         height, width = getattr(session, "roi_images").shape[1:3]
+        # Every placed point; a point marked not visible has no position.
+        inside = values[placed]
         if not (
-            np.all(values >= 0)
-            and np.all(values[:, 0] < int(width))
-            and np.all(values[:, 1] < int(height))
+            np.all(inside >= 0)
+            and np.all(inside[:, 0] < int(width))
+            and np.all(inside[:, 1] < int(height))
         ):
             raise ValueError("Every training keypoint must be visible inside the crop")
     return values

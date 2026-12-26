@@ -30,6 +30,12 @@ TAIL_OFFER_KEYS = (
 # are not approved yet (no task: approve, then re-approve them) as
 # ``tail_refresh_outdated_unapproved``.
 TAIL_REFRESH_MASK_HEAD_REFUSED = "not_supported_mask_head_source"
+# The same record for a bound keypoint version in a point layout that has no
+# successor (the 15-point layout; ``refuse_layout_without_successors``) and
+# whose head points did not come from masks. Recorded before any task is
+# superseded, so the Apply's effects complete instead of failing on every retry.
+TAIL_REFRESH_LAYOUT_REFUSED = "not_supported_tail_layout"
+TAIL_REFRESH_REFUSED_STATUSES = (TAIL_REFRESH_MASK_HEAD_REFUSED, TAIL_REFRESH_LAYOUT_REFUSED)
 TAIL_REFUSAL_OFFER_KEYS = (
     "tail_refresh_status",
     "tail_refresh_detail",
@@ -272,7 +278,10 @@ def tail_successor_event(store, runtime, *, apply_id=None, expected_mask_revisio
 
 
 def _mask_head_refusal_event(event, runtime, *, apply_id, expected_mask_revision):
-    """Validate a recorded mask-head refusal; ``False`` if ``event`` is not one.
+    """Validate a recorded refresh refusal; ``False`` if ``event`` is not one.
+
+    A mask-head refusal must be on a run whose head points came from masks; a
+    layout refusal must be on a run whose head points did not.
 
     Returns the event, ``None`` for an older refusal that must not represent
     the current edit, or raises like the successor checks do.
@@ -281,7 +290,7 @@ def _mask_head_refusal_event(event, runtime, *, apply_id, expected_mask_revision
     offer = after.get("tail_refresh")
     if not (
         isinstance(offer, Mapping)
-        and offer.get("tail_refresh_status") == TAIL_REFRESH_MASK_HEAD_REFUSED
+        and offer.get("tail_refresh_status") in TAIL_REFRESH_REFUSED_STATUSES
     ):
         return False
     from fisheye.shared.recovered_training_review_contract import (
@@ -304,8 +313,11 @@ def _mask_head_refusal_event(event, runtime, *, apply_id, expected_mask_revision
         != f"refined_subject_masks_runs/{runtime.refined.run_name}"
         or not target_apply_id
         or (apply_id is not None and target_apply_id != str(apply_id))
-        or native_head_source(runtime.refined.group.attrs.get("source_bindings") or {})
-        != NATIVE_HEAD_SOURCE_MASKS
+        or (
+            native_head_source(runtime.refined.group.attrs.get("source_bindings") or {})
+            == NATIVE_HEAD_SOURCE_MASKS
+        )
+        != (offer.get("tail_refresh_status") == TAIL_REFRESH_MASK_HEAD_REFUSED)
     ):
         raise RuntimeError("Tail successor receipt has a conflicting source binding")
     return event
@@ -321,7 +333,7 @@ def tail_successor_offer(store, runtime, *, apply_id=None, expected_mask_revisio
     if event is None:
         return {}
     offer = event["after"]["tail_refresh"]
-    if offer.get("tail_refresh_status") == TAIL_REFRESH_MASK_HEAD_REFUSED:
+    if offer.get("tail_refresh_status") in TAIL_REFRESH_REFUSED_STATUSES:
         refusal = {key: offer[key] for key in TAIL_REFUSAL_OFFER_KEYS}
         from .web_keypoint_mask_reapproval import recorded_reapproval_offer
 

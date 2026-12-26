@@ -61,6 +61,7 @@ from fisheye.shared.zarr.training_review_run_storage import (
 from fisheye.shared.zarr_run_completion import is_run_complete, require_runs_parent
 from fisheye.training.mask_tail_keypoints import (
     LEGACY_SCHEMA_NAME,
+    NO_FINS_SCHEMA_NAME,
     SCHEMA_NAME,
     RASTER_INDEX_POINTS,
     recipe_for_schema,
@@ -145,6 +146,30 @@ def refuse_mask_head_source(pose_attrs):
         NATIVE_HEAD_SOURCE_MASKS
     ):
         raise ValueError(MASK_HEAD_SOURCE_REFUSAL)
+
+
+# Successors are built for the 18- and 19-point layouts only. The 15-point
+# layout has no visible-endpoint or head-anchored recipe, and its rows can
+# carry points a person marked not visible, which the carry-forward below
+# does not handle (it accepts only ``manual`` on an edited point and makes a
+# row with any empty point not usable). Refusing here, before anything is
+# read or published, leaves the existing version exactly as the person left it.
+NO_FINS_LAYOUT_REFUSAL = (
+    "Unsupported tail landmark schema: tail successor refresh does not support "
+    f"the 15-point layout {NO_FINS_SCHEMA_NAME}. No successor is published and "
+    "the existing version is unchanged. Generate a new version from the "
+    "corrected masks instead, with --pose-schema "
+    f"{NO_FINS_SCHEMA_NAME} --refined-mask-run MASK_EDIT_RUN "
+    "(fisheye.training.native_mask_tail_review, or "
+    "fisheye.training.recover_merged_subject_masks for a recovered store)"
+)
+
+
+def refuse_layout_without_successors(pose_attrs):
+    """Refuse, by name, a successor of a 15-point version."""
+    schema = pose_attrs.get("pose_schema")
+    if isinstance(schema, dict) and schema.get("name") == NO_FINS_SCHEMA_NAME:
+        raise ValueError(NO_FINS_LAYOUT_REFUSAL)
 
 
 def _safe_name(value):
@@ -237,6 +262,7 @@ def _capture(
     mask = resolve_mutable_refined_subject_mask_run(root, mask_name)
     pose = root[f"refined_keypoints_runs/{pose_name}"]
     refuse_mask_head_source(pose.attrs)
+    refuse_layout_without_successors(pose.attrs)
     crop_name = keypoint_source_crop_run_from_attributes(pose.attrs)
     crop = root[f"crop_runs/{crop_name}"]
     if crop_anchoring(root, crop) != UNANCHORED or not is_recovered_roi_review(

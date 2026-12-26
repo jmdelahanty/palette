@@ -128,6 +128,10 @@ from fisheye.shared.zarr.subject_shape_bundle_source import (
     require_bound_subject_shape_bundle_source,
 )
 from fisheye.shared.heading_convention import heading_degrees, left_axis
+from fisheye.shared.mask_geometry import (
+    STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE,
+    STORED_POINT_CONVENTION_RASTER_INDEX,
+)
 
 
 SUBJECT_SHAPE_COORDINATE_CONTRACT = "canonical_v2"
@@ -326,6 +330,20 @@ CANONICAL_SUBJECT_SHAPE_BUNDLE_PROFILE_ID = "analysis.subject_shape.full_anatomy
 CANONICAL_SUBJECT_SHAPE_BUNDLE_RUN_SCHEMA_VERSION = 5
 CANONICAL_SUBJECT_SHAPE_BUNDLE_METHOD = "subject_shape_from_recording_mask_bundle_v12"
 CANONICAL_SUBJECT_SHAPE_BUNDLE_METHOD_VERSION = 12
+# Successor of the recording-bundle profile.  Identical derivation, except
+# that every stored point is written on the edge ruler that ``continuous``
+# names (pixel ``i`` spans ``[i, i + 1)``); v11 and v12 runs keep raster-index
+# values under the same label.  The run records its ruler in
+# ``stored_point_convention``; v11 and v12 runs never carry that attr.
+CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_PROFILE_ID = (
+    "analysis.subject_shape.full_anatomy_v6"
+)
+CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_RUN_SCHEMA_VERSION = 6
+CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_METHOD = (
+    "subject_shape_from_recording_mask_bundle_v13"
+)
+CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_METHOD_VERSION = 13
+SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR = "stored_point_convention"
 SUBJECT_SHAPE_BUNDLE_DERIVATION_SCHEMA_VERSION = 2
 SUBJECT_SHAPE_BUNDLE_MANIFEST_SCHEMA_VERSION = 2
 CANONICAL_SUBJECT_SHAPE_COMPONENT_ORDER = (
@@ -1498,6 +1516,68 @@ def subject_shape_bundle_maintained_profile_record() -> dict[str, Any]:
     }
 
 
+def subject_shape_bundle_edge_maintained_profile_record() -> dict[str, Any]:
+    """Return the closed recording-bundle profile that stores edge-ruler points."""
+
+    return {
+        **subject_shape_bundle_maintained_profile_record(),
+        "profile_id": CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_PROFILE_ID,
+        "run_schema_version": CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_RUN_SCHEMA_VERSION,
+        "method": CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_METHOD,
+        "method_version": CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_METHOD_VERSION,
+        SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR: (
+            STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE
+        ),
+    }
+
+
+def subject_shape_run_is_bundle_edge_profile(run: Any) -> bool:
+    """Return whether a bundle-sourced run declares the edge-ruler successor.
+
+    The decision reads the declared method version only.  Whether the rest of
+    the run matches that profile is checked by
+    ``_require_subject_shape_maintained_profile``.
+    """
+
+    return (
+        run.attrs.get(SUBJECT_SHAPE_SOURCE_KIND_ATTR)
+        == SUBJECT_SHAPE_BUNDLE_SOURCE_KIND
+        and run.attrs.get("method_version")
+        == CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_METHOD_VERSION
+    )
+
+
+def subject_shape_run_stored_point_convention(run: Any) -> str:
+    """Return the ruler of a maintained run's stored points.
+
+    v11 and v12 runs store raster-index values (centre of pixel ``i`` at
+    ``i``) under the label ``continuous``; the edge-ruler successor stores
+    what that label means.  Nothing is inferred from stored values.
+    """
+
+    _require_subject_shape_maintained_profile(run)
+    if subject_shape_run_is_bundle_edge_profile(run):
+        return STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE
+    return STORED_POINT_CONVENTION_RASTER_INDEX
+
+
+def _scientific_run_attr_names(run: Any) -> tuple[str, ...]:
+    if subject_shape_run_is_bundle_edge_profile(run):
+        return (*_SCIENTIFIC_RUN_ATTRS, SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR)
+    return _SCIENTIFIC_RUN_ATTRS
+
+
+def _maintained_profile_record_for_run(run: Any) -> dict[str, Any]:
+    if (
+        run.attrs.get(SUBJECT_SHAPE_SOURCE_KIND_ATTR)
+        != SUBJECT_SHAPE_BUNDLE_SOURCE_KIND
+    ):
+        return subject_shape_maintained_profile_record()
+    if subject_shape_run_is_bundle_edge_profile(run):
+        return subject_shape_bundle_edge_maintained_profile_record()
+    return subject_shape_bundle_maintained_profile_record()
+
+
 def _require_subject_shape_maintained_profile(run: Any) -> dict[str, Any]:
     source_kind = run.attrs.get(
         SUBJECT_SHAPE_SOURCE_KIND_ATTR,
@@ -1509,26 +1589,17 @@ def _require_subject_shape_maintained_profile(run: Any) -> dict[str, Any]:
         SUBJECT_SHAPE_BUNDLE_SOURCE_KIND,
     }:
         _fail(f"Unsupported maintained subject-shape source kind {source_kind!r}.")
-    profile = (
-        subject_shape_bundle_maintained_profile_record()
-        if bundle
-        else subject_shape_maintained_profile_record()
-    )
-    expected_schema_version = (
-        CANONICAL_SUBJECT_SHAPE_BUNDLE_RUN_SCHEMA_VERSION
-        if bundle
-        else CANONICAL_SUBJECT_SHAPE_RUN_SCHEMA_VERSION
-    )
-    expected_method = (
-        CANONICAL_SUBJECT_SHAPE_BUNDLE_METHOD
-        if bundle
-        else CANONICAL_SUBJECT_SHAPE_METHOD
-    )
-    expected_method_version = (
-        CANONICAL_SUBJECT_SHAPE_BUNDLE_METHOD_VERSION
-        if bundle
-        else CANONICAL_SUBJECT_SHAPE_METHOD_VERSION
-    )
+    profile = _maintained_profile_record_for_run(run)
+    expected_schema_version = profile["run_schema_version"]
+    expected_method = profile["method"]
+    expected_method_version = profile["method_version"]
+    if run.attrs.get(SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR) != profile.get(
+        SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR
+    ):
+        _fail(
+            "Maintained subject-shape stored point convention differs from "
+            f"the exact {profile['profile_id']!r} profile."
+        )
     expected_row_axis = (
         "recording_subject_mask_bundle_rows"
         if bundle
@@ -1694,6 +1765,7 @@ _RUN_OPERATIONAL_ATTRS = frozenset(
 _RUN_AUTHORITATIVE_ATTRS = frozenset(
     {
         *_SCIENTIFIC_RUN_ATTRS,
+        SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR,
         SUBJECT_SHAPE_PUBLICATION_OWNER_ATTR,
         "row_axis",
         "source_refined_subject_masks_run",
@@ -1765,9 +1837,10 @@ def build_subject_shape_scientific_configuration_record(run: Any) -> dict[str, A
     """
 
     maintained_profile = _require_subject_shape_maintained_profile(run)
+    scientific_run_attr_names = _scientific_run_attr_names(run)
     run_attrs = _require_selected_attrs(
         run,
-        _SCIENTIFIC_RUN_ATTRS,
+        scientific_run_attr_names,
         label="scientific run configuration",
     )
     component_names = tuple(str(value) for value in run_attrs["component_names"])
@@ -1818,12 +1891,14 @@ def build_subject_shape_scientific_configuration_record(run: Any) -> dict[str, A
         "run_ref": f"/{canonical_node_path(run)}",
         "run_attrs": run_attrs,
         "group_attrs": groups,
-        "closed_run_attr_vocabulary": list(_SCIENTIFIC_RUN_ATTRS),
+        "closed_run_attr_vocabulary": list(scientific_run_attr_names),
         "closed_group_attr_vocabulary": {
             path: sorted(attrs) for path, attrs in groups.items()
         },
         "scope": (
-            "all_controlled_scientific_parameters_used_by_subject_shape_v12"
+            "all_controlled_scientific_parameters_used_by_subject_shape_v13"
+            if subject_shape_run_is_bundle_edge_profile(run)
+            else "all_controlled_scientific_parameters_used_by_subject_shape_v12"
             if run.attrs.get(SUBJECT_SHAPE_SOURCE_KIND_ATTR)
             == SUBJECT_SHAPE_BUNDLE_SOURCE_KIND
             else "all_controlled_scientific_parameters_used_by_subject_shape_v11"
@@ -2253,6 +2328,8 @@ def build_subject_shape_schema_inventory_record(
                 SUBJECT_SHAPE_SOURCE_BINDING_DIGEST_ATTR,
             }
         )
+    if subject_shape_run_is_bundle_edge_profile(run):
+        required_run_names.add(SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR)
     if phase == "bound":
         required_run_names.update(_RUN_FINAL_AUTHORITATIVE_ATTRS)
     missing_run_names = required_run_names - observed_run_names
@@ -2465,12 +2542,7 @@ def _validate_retained_unbound_schema(run: Any, record: Mapping[str, Any]) -> No
     expected_run_ref = f"/{canonical_node_path(run)}"
     expected_groups = _expected_subject_shape_group_paths(run, phase="unbound")
     expected_arrays = _expected_subject_shape_array_paths(run, phase="unbound")
-    expected_profile = (
-        subject_shape_bundle_maintained_profile_record()
-        if run.attrs.get(SUBJECT_SHAPE_SOURCE_KIND_ATTR)
-        == SUBJECT_SHAPE_BUNDLE_SOURCE_KIND
-        else subject_shape_maintained_profile_record()
-    )
+    expected_profile = _maintained_profile_record_for_run(run)
     if (
         not isinstance(inventory, Mapping)
         or inventory.get("schema_id") != SUBJECT_SHAPE_SCHEMA_INVENTORY_SCHEMA_ID
@@ -6103,6 +6175,10 @@ def rollback_deferred_subject_shape_coordinate_activation(
 
 
 __all__ = [
+    "CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_METHOD",
+    "CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_METHOD_VERSION",
+    "CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_PROFILE_ID",
+    "CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_RUN_SCHEMA_VERSION",
     "CANONICAL_SUBJECT_SHAPE_BUNDLE_METHOD",
     "CANONICAL_SUBJECT_SHAPE_BUNDLE_METHOD_VERSION",
     "CANONICAL_SUBJECT_SHAPE_BUNDLE_PROFILE_ID",
@@ -6154,6 +6230,7 @@ __all__ = [
     "SUBJECT_SHAPE_SOURCE_BINDING_ATTR",
     "SUBJECT_SHAPE_SOURCE_BINDING_DIGEST_ATTR",
     "SUBJECT_SHAPE_SOURCE_KIND_ATTR",
+    "SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR",
     "SUBJECT_SHAPE_HISTORICAL_SOURCE_KIND",
     "SUBJECT_SHAPE_STORAGE_ARRAY_ATTRS",
     "SUBJECT_SHAPE_STORAGE_CANDIDATE_ATTR",
@@ -6207,7 +6284,10 @@ __all__ = [
     "rollback_deferred_subject_shape_coordinate_activation",
     "selector_snapshot",
     "subject_shape_maintained_profile_record",
+    "subject_shape_bundle_edge_maintained_profile_record",
     "subject_shape_bundle_maintained_profile_record",
+    "subject_shape_run_is_bundle_edge_profile",
+    "subject_shape_run_stored_point_convention",
     "stamp_subject_shape_derivation",
     "stamp_subject_shape_source_camera_numeric_projection",
     "stamp_subject_shape_temporal_authority",

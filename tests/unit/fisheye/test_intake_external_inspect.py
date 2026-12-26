@@ -30,6 +30,7 @@ from fisheye.intake.external import (
     ORIGIN_MISSING,
     ORIGIN_SOURCE_FILE,
     UNRECOGNISED_FILES_LISTED,
+    WRITES,
 )
 from fisheye.intake.outcomes import EXIT_DONE, EXIT_REFUSED, IntakeRefused
 from fisheye.shared.external_producer_profiles import (
@@ -123,6 +124,46 @@ def test_the_profile_states_what_rob_minimal_writes() -> None:
     assert "CLOCK_REALTIME" not in json.dumps(described)
 
 
+def test_the_profile_states_what_the_producer_does_to_pixels() -> None:
+    """Read from rob_minimal at the profile's commit: src/gpu_video_encoder.cpp:31
+    and :188-193, src/video_capture.cpp:31. The range is not established, and
+    the name a store records is this producer's own, never the lab Orange's."""
+
+    pixels = producer_profile(PROFILE).to_json()["pixels"]
+
+    assert pixels == {
+        "pixel_contract_name": "orange_rob_minimal_abgr_encoder_luma_uint8_v1",
+        "encoder_input_format": "NV_ENC_BUFFER_FORMAT_ABGR",
+        "mono_frame_path": "single_channel_frame_copied_to_four_channels",
+        "colour_frame_path": "bayer_frame_debayered_to_rgba",
+        "frame_path_selected_by": "camera_config.color",
+        "frame_path_kept_in_the_recording": False,
+        "contract_frame_path": "mono_frame_path",
+        "contract_frame_path_evidence": "chroma_planes_neutral_measured_at_import",
+        "luma_conversion": "by_the_hardware_encoder_from_the_four_channel_buffer",
+        "colour_range_set_by_producer": False,
+        "luma_range_mapping": "not_established",
+        "stored_values": "decoded_luma_plane_as_recorded_no_range_change",
+        "source": (
+            "src/gpu_video_encoder.cpp:31 (encoder input), :188-193 (the two frame "
+            "paths); src/video_capture.cpp:31 (camera_config.color)"
+        ),
+    }
+    name = pixels["pixel_contract_name"]
+    assert "full" not in name and "limited" not in name
+    # The lab Orange's labels, which a store of this producer must never carry.
+    stated = json.dumps(pixels)
+    for lab_label in ("orange_mono_pynvvc_luma", "orange.camera.mono8", "0_255", "full_range"):
+        assert lab_label not in stated
+
+
+def test_every_profile_names_a_pixel_contract() -> None:
+    for profile in PRODUCER_PROFILES.values():
+        assert profile.pixels.pixel_contract_name.strip() == profile.pixels.pixel_contract_name
+        assert profile.pixels.pixel_contract_name
+        assert profile.pixels.contract_frame_path in ("mono_frame_path", "colour_frame_path")
+
+
 def test_there_is_no_default_profile_and_no_guessing(tmp_path: Path) -> None:
     with pytest.raises(UnknownProducerProfile, match="orange_rob_minimal_v1"):
         producer_profile("orange")
@@ -139,7 +180,7 @@ def test_a_rob_minimal_shaped_folder_fits_and_every_fact_names_its_origin(tmp_pa
 
     assert document["schema"] == INSPECTION_SCHEMA
     assert document["fits_profile"] is True and document["problems"] == []
-    assert document["writes"] == "none"
+    assert document["writes"] == WRITES == "nothing_in_the_inspected_folder_or_any_store"
     # A fit is not an admission, and the report says so itself.
     assert document["meaning"] == MEANING and "not an admission" in MEANING
     assert document["symbolic_links"] == "not_followed"
@@ -319,6 +360,14 @@ def _two_extra_values(rows):
     return [row + [7, 8] for row in rows]
 
 
+def _written_as(column: int, text):
+    def mutate(rows):
+        for row in rows:
+            row[column] = text(row[column])
+        return rows
+    return mutate
+
+
 @pytest.mark.parametrize(
     "mutate, frames, codes",
     [
@@ -337,6 +386,13 @@ def _two_extra_values(rows):
         (_blank(3), ROWS, ["frame_table_value_missing"]),
         (_blank(1), ROWS, ["frame_table_value_missing", "camera_timestamp_missing"]),
         (_two_extra_values, ROWS, ["frame_table_row_width_mismatch"]),
+        # An integer is what the producer writes: digits with an optional minus
+        # sign. Forms only Python's int() takes are another producer's.
+        (_written_as(3, lambda value: f"+{abs(value)}"), ROWS, ["frame_table_value_not_an_integer"]),
+        (_written_as(3, lambda value: "-4_80"), ROWS, ["frame_table_value_not_an_integer"]),
+        (_written_as(3, lambda value: f" {value}"), ROWS, ["frame_table_value_not_an_integer"]),
+        (_written_as(0, lambda value: f"0{value}" if value else "00"), ROWS,
+         ["frame_table_value_not_an_integer"]),
         # A frame the encoder refused is missing from the table and the video
         # alike: the counter skips and the camera step across it doubles.
         (_gap, ROWS - 1, ["frame_id_gap", "camera_timestamp_step_out_of_tolerance"]),
@@ -441,6 +497,25 @@ def test_a_video_that_cannot_be_opened_is_a_problem_with_or_without_the_checksum
     assert _codes(hashed) == ["video_unreadable"]
     value = hashed.to_json()["cameras"][0]["facts"]["video"]["value"]
     assert value["sha256"] is None and value["sha256_status"] == "unreadable"
+
+
+def test_a_first_line_with_no_line_end_is_read_only_so_far(tmp_path: Path) -> None:
+    folder = _folder(tmp_path)
+    (folder / f"Cam{SERIAL}_meta.csv").write_bytes(b"x" * 9000)
+    header = inspect_external(folder, PROFILE, probe_video=_probe()).to_json()[
+        "cameras"
+    ][0]["facts"]["frame_table"]["value"]["header"]
+    assert header == "x" * 200 + "...(no line end in the first 4096 bytes)"
+
+
+def test_a_long_first_line_that_ends_is_echoed_cut_short(tmp_path: Path) -> None:
+    folder = _folder(tmp_path)
+    table = folder / f"Cam{SERIAL}_meta.csv"
+    table.write_text("y" * 3000 + "\n0,1,2,3\n")
+    inspection = inspect_external(folder, PROFILE, probe_video=_probe())
+    assert _codes(inspection) == ["frame_table_header_mismatch"]
+    header = inspection.to_json()["cameras"][0]["facts"]["frame_table"]["value"]["header"]
+    assert header == "y" * 200 + "..."
 
 
 def test_a_long_first_line_is_reported_cut_short(tmp_path: Path) -> None:
@@ -552,6 +627,45 @@ def test_cli_usage_errors_exit_2(argv, capfd) -> None:
     with pytest.raises(SystemExit) as exited:
         intake_cli.main(argv)
     assert exited.value.code == 2 and capfd.readouterr().out == ""
+
+
+def test_the_help_names_every_profile_without_loading_the_profiles_module(capfd) -> None:
+    assert intake_cli._KNOWN_PRODUCER_PROFILES == tuple(sorted(PRODUCER_PROFILES))
+    with pytest.raises(SystemExit) as exited:
+        intake_cli.main(["inspect-external", "--help"])
+    shown = capfd.readouterr().out
+    assert exited.value.code == 0
+    assert all(name in shown for name in PRODUCER_PROFILES)
+    assert "writes nothing in the inspected folder" in " ".join(shown.split())
+
+
+def test_an_unknown_profile_is_refused_before_any_reader_is_loaded() -> None:
+    code = (
+        "import sys\n"
+        "from fisheye.intake.external import inspect_external\n"
+        "from fisheye.shared.external_producer_profiles import UnknownProducerProfile\n"
+        "try:\n"
+        "    inspect_external('.', 'orange')\n"
+        "except UnknownProducerProfile:\n"
+        "    loaded = [m for m in ('cupy', 'cv2', 'zarr', 'fisheye.shared.import_video_metadata',\n"
+        "                          'fisheye.shared.acquisition_frame_clock') if m in sys.modules]\n"
+        "    sys.exit(1 if loaded else 0)\n"
+        "sys.exit(2)\n"
+    )
+    result = subprocess.run([str(REPO / "scripts/py"), "-c", code], capture_output=True, text=True,
+                            timeout=120)
+    assert result.returncode == 0, result.stderr
+
+
+def test_the_package_offers_both_inspection_names_on_first_use() -> None:
+    import fisheye.intake as package
+    from fisheye.intake import ExternalInspection
+    from fisheye.intake.external import ExternalInspection as owner
+
+    assert ExternalInspection is owner and package.inspect_external is inspect_external
+    assert {"ExternalInspection", "inspect_external"} <= set(dir(package))
+    with pytest.raises(AttributeError):
+        package.no_such_name
 
 
 def test_cli_refuses_an_unknown_profile_and_lists_the_known_ones(tmp_path, capfd, monkeypatch) -> None:
