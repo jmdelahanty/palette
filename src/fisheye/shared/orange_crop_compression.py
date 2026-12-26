@@ -37,6 +37,8 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from fisheye.shared.roi_pixel_contract import CropRunDeclaredStateRefusal
+
 CQP_GOP1_RULE_ID = "palette.orange_crop_cqp_gop1.v1"
 CQP_GOP1_PROFILE = "external_crop_hevc_cqp_gop1"
 CQP_TUNING = "hq"
@@ -306,7 +308,7 @@ def crop_run_source_compression(crop_group: Any) -> dict[str, Any]:
                 refusal = str(exc)
     if refusal is None and record_core is not None and binding_core is not None:
         if record_core != binding_core:
-            raise ValueError(
+            raise CropRunDeclaredStateRefusal(
                 "source_crop_compression disagrees with acquisition_encoder_contract: "
                 f"{record_core} != {binding_core}"
             )

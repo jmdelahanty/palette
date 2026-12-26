@@ -510,7 +510,9 @@ def test_what_the_crop_helper_refuses_is_not_caught(tmp_path) -> None:
     for run in (RUN, "refined_older"):
         with pytest.raises(ValueError, match="per-row arrays differ in length") as raised:
             sv.refined_run_row_validity(store, run)
-        assert type(raised.value) is type(from_helper.value) is ValueError  # not a SeedValidityError
+        # The helper's own error, not a SeedValidityError.
+        assert type(raised.value) is type(from_helper.value) and isinstance(raised.value, ValueError)
+        assert not isinstance(raised.value, sv.SeedValidityError)
         assert str(raised.value) == str(from_helper.value)
 
 

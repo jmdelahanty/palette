@@ -15,6 +15,7 @@ import numpy as np
 
 from fisheye.shared.orange_crop_compression import crop_run_source_compression
 from fisheye.shared.roi_pixel_contract import (
+    CropRunDeclaredStateRefusal,
     SOURCE_PIXELS_ACQUISITION_CROP_VIDEO,
     SOURCE_PIXELS_HYBRID_ACQUISITION_FULL_FRAME,
     SOURCE_PIXELS_RAW_CAMERA_VIDEO,
@@ -72,13 +73,13 @@ def _strict_manifest(
     if manifest is None:
         return None
     if not isinstance(manifest, Mapping):
-        raise ValueError("Crop run_manifest must be an object when present.")
+        raise CropRunDeclaredStateRefusal("Crop run_manifest must be an object when present.")
     errors = validate_crop_run_manifest(manifest)
     if errors:
-        raise ValueError("Invalid crop run_manifest: " + "; ".join(errors))
+        raise CropRunDeclaredStateRefusal("Invalid crop run_manifest: " + "; ".join(errors))
     payload = manifest["payload"]
     if payload["run_id"] != run_id:
-        raise ValueError("Crop run group name differs from run_manifest run_id.")
+        raise CropRunDeclaredStateRefusal("Crop run group name differs from run_manifest run_id.")
     return manifest
 
 
@@ -309,14 +310,18 @@ def strict_crop_required_roi_pixel_contract(
         return None
     authority = manifest["payload"].get("source_pixel_authority")
     if not isinstance(authority, Mapping):
-        raise ValueError("Strict crop source_pixel_authority must be an object.")
+        raise CropRunDeclaredStateRefusal("Strict crop source_pixel_authority must be an object.")
     authority_id = str(authority.get("authority_id") or "")
     expected_suffix = f"#decode={CROP_SOURCE_VIDEO_DECODE_PROFILE}"
     if not authority_id.endswith(expected_suffix):
-        raise ValueError("Strict crop source pixel authority uses an unsupported decode profile.")
+        raise CropRunDeclaredStateRefusal(
+            "Strict crop source pixel authority uses an unsupported decode profile."
+        )
     live_authority = crop_group.attrs.get("source_pixel_authority")
     if not isinstance(live_authority, Mapping) or dict(live_authority) != dict(authority):
-        raise ValueError("Strict crop run source_pixel_authority attribute differs from its manifest.")
+        raise CropRunDeclaredStateRefusal(
+            "Strict crop run source_pixel_authority attribute differs from its manifest."
+        )
     return orange_mono_pynvvc_luma_pixel_contract(
         source_pixels=SOURCE_PIXELS_RAW_CAMERA_VIDEO,
     )
@@ -374,7 +379,7 @@ def _authoritative_contract_and_rows(
         expected = orange_mono_pynvvc_luma_hybrid_pixel_contract()
         declared = normalize_pixel_contract(crop_group.attrs.get("roi_pixel_contract"))
         if declared != expected:
-            raise ValueError(
+            raise CropRunDeclaredStateRefusal(
                 "Hybrid acquisition/full-frame crop run does not declare its "
                 "exact per-row pixel-source routing contract."
             )
@@ -400,7 +405,7 @@ def _authoritative_contract_and_rows(
     )
     declared = normalize_pixel_contract(crop_group.attrs.get("roi_pixel_contract"))
     if declared is not None and declared != expected:
-        raise ValueError(
+        raise CropRunDeclaredStateRefusal(
             "Acquisition crop-video run declares a pixel contract that differs "
             "from its authoritative PyNvVC luma source profile."
         )
@@ -464,6 +469,19 @@ _ROW_AXIS_ARRAYS = ("roi_images", "roi_coordinates_full", "pixel_source_codes")
 UNNAMED_REASON_NO_ROWS = "no_rows"
 
 
+def _note_row_axes(crop_group: Any) -> None:
+    """Before refusing a run over its row-axis arrays: tell a read-noting group their shapes.
+
+    The shapes are what the refusal is decided on and are not noted
+    otherwise, so a consumer that records its reads and goes on past the
+    refusal would not see the run repaired.
+    """
+
+    if isinstance(crop_group, ReadNotingGroup):
+        for name in _ROW_AXIS_ARRAYS:
+            crop_group.note_shape(name)
+
+
 def _stored_row_count(crop_group: Any, *, run_id: str) -> int:
     """The run's stored row count, refusing per-row arrays of different lengths.
 
@@ -480,20 +498,23 @@ def _stored_row_count(crop_group: Any, *, run_id: str) -> int:
             continue
         shape = getattr(crop_group[name], "shape", None)
         if shape is None or len(shape) < 1:
-            raise ValueError(
+            _note_row_axes(crop_group)
+            raise CropRunDeclaredStateRefusal(
                 f"Crop run {run_id!r} {name} is not an array with a row axis; "
                 "its rows cannot be counted."
             )
         lengths[name] = int(shape[0])
     row_axis = [name for name in ("roi_images", "roi_coordinates_full") if name in lengths]
     if not row_axis:
-        raise ValueError(
+        _note_row_axes(crop_group)
+        raise CropRunDeclaredStateRefusal(
             f"Crop run {run_id!r} stores neither roi_images nor roi_coordinates_full; "
             "its rows cannot be counted."
         )
     row_count = lengths[row_axis[0]]
     if any(length != row_count for length in lengths.values()):
-        raise ValueError(
+        _note_row_axes(crop_group)
+        raise CropRunDeclaredStateRefusal(
             f"Crop run {run_id!r} per-row arrays differ in length ({lengths}); "
             "its rows cannot be named."
         )
@@ -706,7 +727,10 @@ def crop_run_rows_excluded_for_unnamed_pixels(
     Nothing is caught: whatever :func:`crop_run_row_pixel_sources` refuses
     (a run whose rows cannot be counted, a stamped record that disagrees, a
     whole-run declaration on a mixed run) is refused here with the same
-    error.
+    error.  Every such refusal of the run's declared state is a
+    ``CropRunDeclaredStateRefusal`` (a ``ValueError``), so a consumer that
+    has to go on when a run's naming cannot be judged can catch exactly
+    that; a wrong ``run_id`` stays a plain ``ValueError``.
 
     ``reads``, when given, is told everything the decision reads of the run
     (see :func:`crop_run_row_pixel_sources`); the result is the same with or
@@ -739,6 +763,7 @@ __all__ = [
     "CROP_RUN_REFERENCE_LEGACY_PROFILE",
     "CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE",
     "CROP_RUN_PROVIDER_ATTR",
+    "CropRunDeclaredStateRefusal",
     "crop_run_can_be_named_by_row",
     "crop_run_pixel_source",
     "crop_run_row_pixel_sources",

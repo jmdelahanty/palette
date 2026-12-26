@@ -27,6 +27,7 @@ from fisheye.shared.orange_crop_compression import (
     recorded_crop_compression,
 )
 from fisheye.shared.roi_pixel_contract import (
+    CropRunDeclaredStateRefusal,
     ORANGE_MONO_PYNVVC_LUMA_CONTRACT_NAME,
     SOURCE_PIXELS_ACQUISITION_CROP_VIDEO,
     normalize_pixel_contract,
@@ -1148,19 +1149,19 @@ def sampled_acquisition_crop_row_pixel_contract(run: Any) -> dict[str, Any] | No
     raw_name = attrs.get("roi_pixel_contract_name")
     if expected is None:
         if raw_contract is not None or raw_name is not None:
-            raise ValueError(
+            raise CropRunDeclaredStateRefusal(
                 "Acquisition-hybrid training crop run declares a pixel contract "
                 f"its evidence does not establish ({_describe_unnamed(report)})."
             )
     else:
         if raw_contract is not None and normalize_pixel_contract(raw_contract) != expected:
-            raise ValueError(
+            raise CropRunDeclaredStateRefusal(
                 "Acquisition-hybrid training crop run declares roi_pixel_contract "
                 "that differs from the crop-video PyNvVC luma contract its "
                 "evidence establishes."
             )
         if raw_name is not None and raw_name != expected["name"]:
-            raise ValueError(
+            raise CropRunDeclaredStateRefusal(
                 "Acquisition-hybrid training crop run declares roi_pixel_contract_name "
                 f"{raw_name!r}, which differs from the crop-video PyNvVC luma "
                 "contract its evidence establishes."

@@ -512,7 +512,7 @@ class ReadNotingGroup:
     available: ``attrs``, ``in``, ``get``, ``[]``, a node's ``path``,
     ``name`` and ``basename``, and an array's shape, dtype, chunks and
     values. Anything else (listing the children, another read method) raises
-    ``AttributeError``.
+    ``AttributeError``. :meth:`note_shape` is for the reader itself.
     """
 
     def __init__(self, group: Any, reads: Any, *, prefix: str = "") -> None:
@@ -554,6 +554,20 @@ class ReadNotingGroup:
         if child is None:
             raise KeyError(name)
         return child
+
+    def note_shape(self, name: Any) -> None:
+        """Note the shape of the child array ``name`` (``@row_count``, ``@row_shape``), when it is there.
+
+        For a reader that is about to refuse the group over the shape of an
+        array it did not read: the shape decided the refusal, and is not
+        noted otherwise.
+        """
+
+        child = self._child(name)
+        if isinstance(child, _NotedArray):
+            path = self._child_path(name)
+            self._reads.note_attribute(path, NODE_ROW_COUNT, bool(child.shape), child.shape[0] if child.shape else None)
+            self._reads.note_attribute(path, NODE_ROW_SHAPE, True, list(child.shape[1:]))
 
     def get(self, name: Any, default: Any = None) -> Any:
         child = self._child(name)
