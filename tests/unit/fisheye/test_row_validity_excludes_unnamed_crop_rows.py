@@ -530,6 +530,69 @@ def test_a_crop_run_the_reader_refuses_stops_a_v4_run_and_leaves_any_other_run_a
     assert exclusion.resolved and exclusion.not_resolved_reason is None and exclusion.record() == {}
 
 
+def _outside_the_family():
+    """Errors the crop helper can pass on that are not the reader's refusal of the run's declared state."""
+
+    from fisheye.shared.zarr.training_crop_materialization import TrainingCropMaterializationError
+
+    return {
+        "materialization error": TrainingCropMaterializationError("crop pixels are not bound to crop geometry"),
+        "plain value error": ValueError("a value error that is not a refusal of the run"),
+    }
+
+
+@pytest.mark.parametrize("kind", ["materialization error", "plain value error"])
+def test_an_error_outside_the_readers_refusals_is_never_turned_into_not_judged(tmp_path, monkeypatch, kind) -> None:
+    """The catch is for ``CropRunDeclaredStateRefusal`` alone, so that it cannot widen unnoticed.
+
+    Raised from inside the helper (by the reader it calls), any other error
+    comes out of row validity and of the merged mask export as it is: the
+    same type and message, for a run that is not from a v4 seed (never "not
+    judged", never exported) and for a run that is (never a
+    ``SeedValidityError``, which is for the reader's refusals).
+    """
+
+    from fisheye.shared.zarr import crop_consumer
+    from fisheye.shared.zarr.crop_consumer import CropRunDeclaredStateRefusal
+
+    error = _outside_the_family()[kind]
+    assert not isinstance(error, CropRunDeclaredStateRefusal) and not isinstance(error, sv.SeedValidityError)
+    store = _hybrid_seeded(tmp_path)
+    _editable(store)            # refined_seed_001: made from a v4 seed
+    _unseeded_editable(store)   # refined_older: not from a seed
+    _approve_all(store)
+    _approve_all(store, "refined_older")
+    asked: list[str] = []
+
+    def refusing_reader(crop_group, *, run_id, reads=None):
+        asked.append(str(run_id))
+        raise error
+
+    monkeypatch.setattr(crop_consumer, "crop_run_row_pixel_sources", refusing_reader)
+    for run in ("refined_older", RUN):
+        group = _open(store)[f"refined_subject_masks_runs/{run}"]
+        kwargs = dict(stage_group="refined_subject_masks_runs", mask_labels=LABELS, rows=ROWS, label=run)
+        for call in (
+            lambda: sv.refined_run_row_validity(store, run),
+            lambda: sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, run),
+            lambda: sv.training_row_validity_detail(group, **kwargs),
+            lambda: sv.rows_excluded_for_unnamed_crop_pixels(group, **kwargs),
+        ):
+            with pytest.raises(type(error)) as raised:
+                call()
+            # The very error the reader raised: not wrapped, not converted, nothing returned in its place.
+            assert raised.value is error, (kind, run)
+            assert type(raised.value) is type(error) and str(raised.value) == str(error)
+        # The merged mask export fails with it too, and writes no set that says "not judged".
+        out = tmp_path / f"out_{run}.zarr"
+        with pytest.raises(type(error)) as raised:
+            _export(store, out, source_stage_group="refined_subject_masks_runs", subject_run=run,
+                    subject_label_schema="subject_v1_lr")
+        assert raised.value is error and not isinstance(raised.value, sv.SeedValidityError), (kind, run)
+        assert not (out / "zarr.json").exists() or "training_export" not in dict(_open(out).attrs)
+    assert asked and set(asked) == {fx.CROP_RUN}  # the error came from inside the helper's one read
+
+
 def test_the_store_the_caller_opened_is_not_changed_by_the_read(tmp_path) -> None:
     store = _hybrid_seeded(tmp_path)
     _editable(store)
