@@ -44,6 +44,7 @@ from fisheye.registry.recording_identity_authority import (
     collect_regular_source_recording_identity,
     import_intake_class,
     load_verified_recording_import_receipt,
+    verify_external_recording_import,
 )
 from fisheye.registry.recording_intake_class import (
     EXTERNAL_RECORDING_CONTEXT_FIELDS,
@@ -806,6 +807,35 @@ def test_an_external_store_with_a_writable_file_gets_no_registry_row(tmp_path) -
         assert registry.conn.execute("SELECT COUNT(*) FROM recordings;").fetchone()[0] == 0
     finally:
         registry.close()
+
+
+def test_the_public_verifier_accepts_an_import_and_names_what_it_checked(tmp_path) -> None:
+    # The function a consumer outside the registry and the intake package
+    # calls: the same check the registry runs before it writes a row.
+    recording = _imported(tmp_path)
+    evidence, receipt, recording_dir, record = verify_external_recording_import(
+        recording["zarr_path"]
+    )
+    assert evidence.identity.recording_id == recording["recording_id"]
+    assert receipt.receipt_sha256 == recording["receipt_sha256"]
+    assert recording_dir == Path(recording["recording_dir"])
+    assert record["intake_class"] == INTAKE_CLASS_EXTERNAL
+    assert record["files"]["video"]["sha256"] == recording["video_sha256"]
+    assert import_intake_class(evidence, receipt) == INTAKE_CLASS_EXTERNAL
+
+
+def test_the_public_verifier_refuses_a_store_whose_file_was_changed(tmp_path) -> None:
+    recording = _imported(tmp_path)
+    table = Path(recording["recording_dir"]) / "cams" / f"Cam{SERIAL}_meta.csv"
+    table.chmod(0o644)
+    with pytest.raises(RecordingIdentityAuthorityError, match="not a read-only regular file"):
+        verify_external_recording_import(recording["zarr_path"])
+
+
+def test_the_public_verifier_refuses_a_sealed_import(tmp_path, monkeypatch) -> None:
+    plan, _receipt_ = _publish_current_import(tmp_path, monkeypatch)
+    with pytest.raises(RecordingIdentityAuthorityError, match="session_id_minting"):
+        verify_external_recording_import(plan.zarr_path)
 
 
 # ----------------------------------- F: one frame table, one recording

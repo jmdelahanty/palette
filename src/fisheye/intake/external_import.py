@@ -930,11 +930,10 @@ def _import_camera(
 def verify_external_import(zarr_path: Path | str, *, hash_files: bool = True) -> dict[str, Any]:
     """Check one store recording against its external import receipt. Reads only.
 
-    The identity claim is collected from the manifest and the Zarr root; there
-    must be exactly one receipt, issued by this route. Everything else is
-    checked by the registry's verifier for a recording import
-    (``_verify_live_import_receipt`` with the current surfaces), which is also
-    what the registry runs before it writes a row for the recording: the
+    The check itself is the registry's ``verify_external_recording_import``,
+    which is also what the registry runs before it writes a row for the
+    recording: the identity claim is collected from the manifest and the Zarr
+    root; there must be exactly one receipt, issued by this route; the
     receipt must match the live identity and acquisition authority; the
     ``external_intake`` record must be the one the receipt binds and must
     agree with the manifest and the root; every file must be in place,
@@ -946,9 +945,7 @@ def verify_external_import(zarr_path: Path | str, *, hash_files: bool = True) ->
 
     from fisheye.registry.recording_identity_authority import (
         RecordingIdentityAuthorityError,
-        _external_intake_record,
-        _verify_live_import_receipt,
-        collect_regular_source_recording_identity,
+        verify_external_recording_import,
     )
 
     def fail(message: str) -> ExternalImportVerificationError:
@@ -956,24 +953,8 @@ def verify_external_import(zarr_path: Path | str, *, hash_files: bool = True) ->
 
     resolved = Path(zarr_path).resolve()
     try:
-        claim_evidence = collect_regular_source_recording_identity(resolved)
-        if claim_evidence.identity.session_id_minting is None:
-            raise fail("the identity claim carries no session_id_minting block")
-        paths = recording_import_receipt_paths(resolved)
-        if len(paths) != 1:
-            raise fail(f"{len(paths)} import receipts; an external recording has exactly one")
-        receipt = RecordingImportReceipt.from_path(paths[0])
-        if receipt.producer_id != EXTERNAL_RECORDING_IMPORT_PRODUCER_ID:
-            raise fail("the import receipt was not issued by the external route")
-        _verify_live_import_receipt(
-            resolved_path=resolved,
-            evidence=claim_evidence,
-            receipt=receipt,
-            verify_current_surfaces=True,
-            hash_external_files=hash_files,
-        )
-        recording_dir, _manifest_document, record = _external_intake_record(
-            resolved=resolved, evidence=claim_evidence, receipt=receipt
+        claim_evidence, receipt, recording_dir, record = verify_external_recording_import(
+            resolved, hash_files=hash_files
         )
     except ExternalImportVerificationError:
         raise
@@ -994,7 +975,7 @@ def verify_external_import(zarr_path: Path | str, *, hash_files: bool = True) ->
         "session_uuid": claim_evidence.identity.session_uuid,
         "camera_id": claim_evidence.identity.camera_id,
         "receipt_sha256": receipt.receipt_sha256,
-        "receipt_path": str(paths[0]),
+        "receipt_path": str(recording_import_receipt_paths(resolved)[0]),
         "producer_git_sha": receipt.producer_git_sha,
         "external_intake_record_sha256": receipt.config_sha256,
         "video_sha256": record["files"]["video"]["sha256"],

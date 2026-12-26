@@ -1235,6 +1235,60 @@ def _verify_current_import_surfaces(
         )
 
 
+def verify_external_recording_import(
+    zarr_path: Path | str, *, hash_files: bool = False
+) -> tuple[SourceRecordingIdentityClaim, RecordingImportReceipt, Path, dict[str, Any]]:
+    """Verify one store recording that the external importer wrote. Reads only.
+
+    For a consumer outside the registry and the intake package (a training
+    base step, for example) that must not build on a store the registry would
+    refuse. It is the check the registry runs before it writes a row for an
+    external recording: exactly one import receipt, issued by the external
+    importer for a claim with the ``session_id_minting`` block; the receipt
+    matches the live identity and acquisition records; the ``external_intake``
+    record is the one the receipt binds and agrees with the manifest and the
+    root; every recorded file is in place, read-only and of the recorded size,
+    with the recorded modification time, or with the recorded sha256 when
+    ``hash_files`` is true (a full read of the video); the published clock is
+    the record's and rebuilds from the store's frame table.
+
+    Returns the identity claim, the receipt, the recording directory and the
+    ``external_intake`` record. Raises ``RecordingIdentityAuthorityError``
+    (or ``OSError`` / ``ValueError`` from a store that cannot be read).
+    """
+
+    resolved = Path(zarr_path).resolve()
+    evidence = collect_regular_source_recording_identity(resolved)
+    if evidence.identity.session_id_minting is None:
+        raise RecordingIdentityProjectionConflict(
+            f"external import of {resolved}: the identity claim carries no "
+            "session_id_minting block"
+        )
+    paths = recording_import_receipt_paths(resolved)
+    if len(paths) != 1:
+        raise RecordingIdentityProjectionConflict(
+            f"external import of {resolved}: {len(paths)} import receipts; an "
+            "external recording has exactly one"
+        )
+    receipt = RecordingImportReceipt.from_path(paths[0])
+    if receipt.producer_id != EXTERNAL_RECORDING_IMPORT_PRODUCER_ID:
+        raise RecordingIdentityProjectionConflict(
+            f"external import of {resolved}: the import receipt was not issued by "
+            "the external route"
+        )
+    _verify_live_import_receipt(
+        resolved_path=resolved,
+        evidence=evidence,
+        receipt=receipt,
+        verify_current_surfaces=True,
+        hash_external_files=hash_files,
+    )
+    recording_dir, _manifest, record = _external_intake_record(
+        resolved=resolved, evidence=evidence, receipt=receipt
+    )
+    return evidence, receipt, recording_dir, record
+
+
 def _refuse_frame_table_registered_elsewhere(
     conn: sqlite3.Connection,
     evidence: SourceRecordingIdentityClaim,
@@ -2790,4 +2844,5 @@ __all__ = [
     "load_verified_recording_import_receipt",
     "load_verified_registry_recording_import",
     "recording_directory_for_source_target",
+    "verify_external_recording_import",
 ]
