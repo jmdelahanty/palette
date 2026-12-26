@@ -9,6 +9,7 @@ do not need to depend on that physical storage choice.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Mapping, Optional
 
 import numpy as np
@@ -26,6 +27,7 @@ from fisheye.shared.zarr_run_completion import (
     is_run_selector_eligible,
     resolve_latest_complete_run_name,
 )
+from fisheye.shared.zarr_io import open_zarr_root
 from fisheye.shared.zarr_helpers import (
     normalize_zarr_path as _normalize_path,
     zarr_group_keys,
@@ -238,6 +240,115 @@ def discover_swim_bout_candidates(
     return sorted(candidates, key=lambda item: (not item.is_latest, item.run_name))
 
 
+@dataclass(frozen=True)
+class SwimBoutRunVersion:
+    """One swim-bout run of a recording and the detector that made it.
+
+    ``bout_segmentation_recipe_id`` and its digest come from the run's
+    ``bout_segmentation_recipe`` attribute and are ``None`` for a run that does
+    not carry one (speed-method runs written so far).  ``is_selected`` is true
+    for the one run ordinary readers hand out.  ``selector_eligible`` is false
+    only for a run stamped ineligible; it is true for a run that carries no
+    stamp, including an incomplete one, so read it together with ``complete``.
+    A complete run that is not selector-eligible is a named candidate, read
+    with ``load_exact_selector_ineligible_swim_bout_tables`` and its siblings.
+
+    A ``megabouts_trajectory`` run has no speed peak: in its bout table
+    ``peak_frame`` is -1 and ``peak_time_s`` is NaN on every row and it has no
+    peak events.  The frame of the Megabouts activity peak each bout was grown
+    from is in ``megabouts_segments/peak_frame``.
+    """
+
+    run_name: str
+    run_path: str
+    detection_method: str
+    bout_segmentation_recipe_id: Optional[str]
+    bout_segmentation_recipe_sha256: Optional[str]
+    complete: bool
+    selector_eligible: bool
+    is_selected: bool
+    source_track_kinematics_run: Optional[str]
+    track_id: Optional[int]
+    schema_version: Optional[int]
+    layout: Optional[str]
+
+
+def list_swim_bout_run_versions(
+    zarr_path: str | Path,
+    *,
+    legacy_compatibility: bool = False,
+) -> list[SwimBoutRunVersion]:
+    """List every swim-bout run of a recording with its method and recipe.
+
+    Unlike ``discover_swim_bout_candidates`` this hides nothing: incomplete
+    runs and selector-ineligible candidates are listed and marked, so a
+    consumer can see which segmentations exist before asking for one.  It
+    reads run attributes only.  The selected run sorts first, then by name.
+
+    It takes the archive path, not an open group: listing candidates and
+    incomplete runs is inspecting a store that may still be changing, so the
+    store is opened here with ``use_consolidated=False``.  A consolidated view
+    opened by a caller can be a generation old and would miss runs.
+    """
+
+    if isinstance(zarr_path, zarr.Group):
+        raise TypeError(
+            "list_swim_bout_run_versions takes the archive path; it opens the store "
+            "itself without consolidated metadata."
+        )
+    root = open_zarr_root(Path(zarr_path), mode="r", use_consolidated=False)
+    parent = _get_child(root, "analysis/swim_bout_runs")
+    if parent is None:
+        return []
+    selected_name = resolve_latest_complete_run_name(
+        parent,
+        legacy_default=legacy_compatibility,
+    )
+    versions: list[SwimBoutRunVersion] = []
+    for run_name in _group_names(parent):
+        run_group = parent[run_name]
+        attrs = _attrs_dict(run_group)
+        recipe = attrs.get("bout_segmentation_recipe")
+        recipe = recipe if isinstance(recipe, Mapping) else {}
+        track_id = attrs.get("track_id")
+        schema_version = attrs.get("schema_version")
+        versions.append(
+            SwimBoutRunVersion(
+                run_name=str(run_name),
+                run_path=f"analysis/swim_bout_runs/{run_name}",
+                detection_method=str(
+                    attrs.get("detection_method") or attrs.get("method") or "unknown"
+                ),
+                bout_segmentation_recipe_id=(
+                    str(recipe["recipe_id"]) if recipe.get("recipe_id") else None
+                ),
+                bout_segmentation_recipe_sha256=(
+                    str(recipe["recipe_sha256"]) if recipe.get("recipe_sha256") else None
+                ),
+                complete=is_run_complete_in_parent(
+                    parent,
+                    run_group,
+                    legacy_default=legacy_compatibility,
+                ),
+                selector_eligible=is_run_selector_eligible(run_group),
+                is_selected=selected_name is not None and str(selected_name) == str(run_name),
+                source_track_kinematics_run=(
+                    str(attrs["source_track_kinematics_run"])
+                    if attrs.get("source_track_kinematics_run") is not None
+                    else None
+                ),
+                track_id=int(track_id) if isinstance(track_id, (int, np.integer)) else None,
+                schema_version=(
+                    int(schema_version)
+                    if isinstance(schema_version, (int, np.integer))
+                    else None
+                ),
+                layout=str(attrs["layout"]) if attrs.get("layout") is not None else None,
+            )
+        )
+    return sorted(versions, key=lambda item: (not item.is_selected, item.run_name))
+
+
 def load_default_swim_bout_tables(
     root: zarr.Group,
     *,
@@ -278,6 +389,11 @@ def load_exact_selector_ineligible_swim_bout_tables(
 
     This boundary accepts only the maintained compact schema and never accepts
     a selector alias, path, historical layout, or implicit compatibility mode.
+
+    A ``megabouts_trajectory`` run is read here like any other candidate.  It
+    has no speed peak: ``bouts.peak_frame`` is -1, ``bouts.peak_time_s`` is NaN
+    and ``peak_events`` is empty; the Megabouts activity peak of each bout is
+    in the run's ``megabouts_segments/peak_frame`` array.
     """
 
     requested, run_group, selected_candidate, selected_signal = (
