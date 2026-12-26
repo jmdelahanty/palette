@@ -10,7 +10,13 @@ checks what it can (file names, header, how ``timestamp_sys`` behaves).
 A different Orange version gets its own profile, read from its own source.
 There is no default profile and no guessing.
 
-Design: docs/design/2026-12-24-external-orange-intake (section 2).
+The profile also owns what a published frame clock states about each
+timestamp column (``ProducerClockSurface``). The clock owner
+(``shared/acquisition_frame_clock.py``) copies those statements for a
+recording of this class; it never applies the lab Orange's fixed statements
+to it and never infers a meaning from the values.
+
+Design: docs/design/2026-12-24-external-orange-intake (sections 2 and 5).
 """
 
 from __future__ import annotations
@@ -24,6 +30,9 @@ from typing import Any, Mapping
 # since start-up). One above it is a wall-clock date.
 EARLIEST_PLAUSIBLE_WALL_CLOCK_NS = 10**18
 
+# The recording does not name its producer, so a profile is never proven.
+PROFILE_SELECTION = "chosen_by_the_person_starting_the_import_not_proven"
+
 
 @dataclass(frozen=True)
 class ProducerColumn:
@@ -35,6 +44,61 @@ class ProducerColumn:
     # What every row holds in this column. The producer writes each column of
     # each row, so a blank or a value of another kind means another producer.
     value: str = "integer"
+
+
+@dataclass(frozen=True)
+class ProducerClockSurface:
+    """What a published frame clock states about one timestamp column.
+
+    The fields are the ones the frame-clock record states for a surface; the
+    record's validator requires clock_domain, unit, time_reference_kind,
+    origin, timescale and semantic_status of every surface. Each value must be
+    true of the producer's code at the profile's commit.
+    """
+
+    source_field: str
+    source_api: str
+    producer: str
+    clock_role: str
+    clock_domain: str
+    unit: str
+    time_reference_kind: str
+    origin: str
+    timescale: str
+    semantic_status: str
+    # False: the clock publishes no value of this column. Every row of the
+    # surface is marked not valid and the values stay in the source file.
+    values_published: bool
+    # Where the producer's code reads the value.
+    source: str
+    orange_transformation: str | None = None
+    capture_point: str | None = None
+
+    def statement(self) -> dict[str, str]:
+        """The surface statement, as the frame-clock record carries it."""
+
+        stated = {
+            "source_field": self.source_field,
+            "source_api": self.source_api,
+            "producer": self.producer,
+            "orange_transformation": self.orange_transformation,
+            "capture_point": self.capture_point,
+            "clock_role": self.clock_role,
+            "clock_domain": self.clock_domain,
+            "unit": self.unit,
+            "time_reference_kind": self.time_reference_kind,
+            "origin": self.origin,
+            "timescale": self.timescale,
+            "semantic_status": self.semantic_status,
+        }
+        return {name: value for name, value in stated.items() if value is not None}
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            **self.statement(),
+            "values_published": self.values_published,
+            "source": self.source,
+        }
 
 
 @dataclass(frozen=True)
@@ -64,6 +128,10 @@ class ExternalProducerProfile:
     # The median camera step must lie within nominal * (1 +/- this): the
     # camera ran at the rate the video states.
     camera_rate_tolerance_fraction: float
+    # What a published frame clock states about ``timestamp`` and about
+    # ``timestamp_sys`` for a recording of this producer.
+    camera_timestamp_clock: ProducerClockSurface
+    system_timestamp_clock: ProducerClockSurface
 
     @property
     def video_name_pattern(self) -> re.Pattern[str]:
@@ -86,7 +154,7 @@ class ExternalProducerProfile:
             "source_repository": self.source_repository,
             "source_branch": self.source_branch,
             "source_commit": self.source_commit,
-            "selection": "chosen_by_the_person_starting_the_import_not_proven",
+            "selection": PROFILE_SELECTION,
             "frame_table_header": list(self.frame_table_header),
             "columns": [
                 {
@@ -100,6 +168,10 @@ class ExternalProducerProfile:
                 "system_timestamp_exclusive_max_ns": self.system_timestamp_exclusive_max_ns,
                 "camera_step_tolerance_fraction": self.camera_step_tolerance_fraction,
                 "camera_rate_tolerance_fraction": self.camera_rate_tolerance_fraction,
+            },
+            "frame_clock": {
+                "camera_timestamp_ns": self.camera_timestamp_clock.to_json(),
+                "system_timestamp_ns": self.system_timestamp_clock.to_json(),
             },
         }
 
@@ -148,6 +220,44 @@ ORANGE_ROB_MINIMAL_V1 = ExternalProducerProfile(
     system_timestamp_exclusive_max_ns=EARLIEST_PLAUSIBLE_WALL_CLOCK_NS,
     camera_step_tolerance_fraction=0.5,
     camera_rate_tolerance_fraction=0.01,
+    # The camera's frame timestamp (Emergent::CEmergentFrame.timestamp), handed
+    # to the encoder and written unchanged. Nothing in the recording says which
+    # epoch or time scale the camera kept, so this is the statement Palette
+    # already makes for a camera clock whose epoch it cannot show.
+    camera_timestamp_clock=ProducerClockSurface(
+        source_field="timestamp",
+        source_api="Emergent::CEmergentFrame.timestamp",
+        producer="camera_firmware_via_emergent_esdk",
+        orange_transformation="none",
+        clock_role="camera_embedded_frame_time",
+        clock_domain="camera_hardware_clock",
+        unit="nanosecond",
+        time_reference_kind="device_defined_unknown_epoch",
+        origin="unspecified",
+        timescale="unspecified",
+        semantic_status="producer_passthrough_epoch_not_established",
+        values_published=True,
+        source="src/video_capture.cpp:234-235, 280",
+    ),
+    # A counter since the recording computer started, not a date. The frame
+    # clock publishes none of its values (design section 5, decided
+    # 2026-12-24): they stay in the frame table, which is kept with its
+    # checksum.
+    system_timestamp_clock=ProducerClockSurface(
+        source_field="timestamp_sys",
+        source_api="clock_gettime(CLOCK_MONOTONIC_RAW)",
+        producer="orange_acquisition_thread",
+        capture_point="after_EVT_CameraGetFrame_returns_and_the_PtpOffset_read",
+        clock_role="host_monotonic_counter",
+        clock_domain="host_CLOCK_MONOTONIC_RAW",
+        unit="nanosecond",
+        time_reference_kind="elapsed_time_since_host_start_up",
+        origin="host_start_up_instant_not_recorded",
+        timescale="none_not_a_calendar_time",
+        semantic_status="producer_profile_declared_values_not_published",
+        values_published=False,
+        source="src/video_capture.cpp:245-247",
+    ),
 )
 
 PRODUCER_PROFILES: Mapping[str, ExternalProducerProfile] = {
@@ -174,6 +284,8 @@ __all__ = [
     "ExternalProducerProfile",
     "ORANGE_ROB_MINIMAL_V1",
     "PRODUCER_PROFILES",
+    "PROFILE_SELECTION",
+    "ProducerClockSurface",
     "ProducerColumn",
     "UnknownProducerProfile",
     "producer_profile",
