@@ -72,6 +72,34 @@ INTAKE_CLASS_NOT_RECORDED_LABEL: Final = "not_recorded"
 
 FRAME_TABLE_SHA256_JSON_PATH: Final = "$.session_id_minting.frame_table_sha256"
 
+# The ``recordings`` columns an external recording's own store states (design
+# section 3): its identity, where it lies, the camera serial from the file
+# name, the route's default recording type, and the experiment-context status
+# the archive owner writes for a recording without an H5 ("absent"). Every
+# other column the registry mirrors from a store root is a fact the producer
+# did not record (start time, rig, arena, canvas, protocol, dish, context
+# source, intent, data origin). For a root that declares the external class
+# the registry's extractor returns NULL for those, whatever a root attribute,
+# the session context or the manifest says.
+EXTERNAL_RECORDING_CONTEXT_FIELDS: Final = frozenset(
+    {
+        "recording_id",
+        "session_uuid",
+        "recording_name",
+        "recording_path",
+        "camera_id",
+        "recording_type",
+        "recording_subtype",
+        "behavior_mode",
+        "artifact_schema_id",
+        "experiment_context_status",
+        "experiment_context_source",
+        "experiment_context_status_detail",
+        "stimulus_runs_available",
+        INTAKE_CLASS_COLUMN,
+    }
+)
+
 VALUE_INSERT_TRIGGER: Final = "recordings_reject_unknown_intake_class_insert"
 VALUE_UPDATE_TRIGGER: Final = "recordings_reject_unknown_intake_class_update"
 IMMUTABILITY_TRIGGER: Final = "recordings_reject_intake_class_change"

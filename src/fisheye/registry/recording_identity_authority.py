@@ -1714,12 +1714,13 @@ class RegistryRecordingIdentityMixin:
         recording_path: Path,
         camera_id: str,
         context: Mapping[str, Any],
+        verified_intake_class: str | None,
     ) -> None:
         """Update descriptive recording fields without writing identity."""
 
         row = self.conn.execute(
             """
-            SELECT recording_path, camera_id
+            SELECT recording_path, camera_id, intake_class
             FROM recordings
             WHERE recording_id = ? AND session_uuid = ?;
             """,
@@ -1728,6 +1729,26 @@ class RegistryRecordingIdentityMixin:
         if row is None:
             raise RecordingIdentityAuthorityError(
                 "current source recording metadata requires its authority row"
+            )
+        # The class is written once, at registration. A sync compares the
+        # row, the verified import (claim and receipt) and the store's root
+        # attribute, and stops when they differ: without this, a root that
+        # lost the attribute would be mirrored as NULL. The immutability
+        # trigger stays behind it as the backstop.
+        stored_class = normalize_attr(row[INTAKE_CLASS_COLUMN])
+        root_class = normalize_attr(context.get(INTAKE_CLASS_COLUMN))
+        if stored_class != verified_intake_class:
+            raise RecordingIdentityAuthorityError(
+                f"recordings.intake_class of {recording_id} is {stored_class!r} and its "
+                f"verified import is of class {verified_intake_class!r}; the class is "
+                "written once at registration and a sync never changes it"
+            )
+        if root_class != stored_class:
+            raise RecordingIdentityAuthorityError(
+                f"recordings.intake_class of {recording_id} is {stored_class!r} and the "
+                f"store root at {recording_path} now states intake_class={root_class!r}; "
+                "the class is written once at registration and a sync never changes "
+                "it, so nothing was written"
             )
         canonical_recording_path = str(Path(recording_path).resolve())
         for field, expected in (
@@ -1761,6 +1782,8 @@ class RegistryRecordingIdentityMixin:
             "recording_context_schema_version",
             "recording_intent",
             "data_origin",
+            # Compared above; written with the value the row already holds.
+            INTAKE_CLASS_COLUMN,
         )
         # Decision 4 (2026-10-07 intake single-writer design): a receipt-bound
         # current-source row mirrors the authority exactly, NULL included, so a
@@ -1826,7 +1849,17 @@ class RegistryRecordingIdentityMixin:
             zarr_use="analysis",
             authoritative_current_source=True,
             verified_camera_id=verified.acquisition_frame.record.camera_id,
+            verified_intake_class=self._verified_import_intake_class(verified),
         )
+
+    def _verified_import_intake_class(self, verified: VerifiedRecordingImport) -> str | None:
+        """The class of a verified import, from its bound claim and receipt."""
+
+        evidence = _load_stored_evidence(
+            self.conn, verified.identity.evidence_digest, required=True
+        )
+        assert evidence is not None
+        return import_intake_class(evidence, verified.receipt)
 
     def finalize_current_source_import(
         self,
