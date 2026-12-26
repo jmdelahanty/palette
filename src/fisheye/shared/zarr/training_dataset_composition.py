@@ -10,6 +10,15 @@ from typing import Any, Mapping
 import numpy as np
 import zarr
 
+from fisheye.shared.detect_review_basis import (
+    ReviewBasisError,
+    recheck_accepted_review_basis,
+)
+from fisheye.shared.detect_review_box_binding import (
+    BoxBindingError,
+    check_box_binding,
+    read_box_binding_for_status,
+)
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from fisheye.shared.zarr.training_crop_materialization import (
     BoundTrainingCropMaterialization,
@@ -22,6 +31,7 @@ from fisheye.shared.zarr.training_base_frames import (
 from fisheye.shared.zarr_helpers import open_zarr_group_direct
 from fisheye.shared.zarr_run_completion import is_run_complete
 from fisheye.shared.zarr.detection_frame_supervision import (
+    DetectionFrameSupervisionPlan,
     build_detection_frame_supervision_plan,
 )
 
@@ -29,6 +39,7 @@ TRAINING_DATASET_COMPOSITION_ATTRIBUTE = "training_dataset_composition"
 TRAINING_DATASET_COMPOSITION_SCHEMA_ID = "palette.training_dataset_composition"
 TRAINING_DATASET_COMPOSITION_SCHEMA_VERSION = 1
 _SELECTOR_ORDER = ("authoritative_run", "latest_complete", "latest")
+SELECTOR_INELIGIBLE_TRAINING_CANDIDATE_SCOPE = "selector_ineligible_training_candidate"
 
 
 class TrainingDatasetCompositionError(ValueError):
@@ -158,6 +169,7 @@ def _read_detection_table(
     frame_count: int,
     allow_float64_boxes: bool = False,
     require_key_order: bool = True,
+    require_boxes_inside_frame: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, str]:
     """Read and check one detection table.
 
@@ -167,6 +179,11 @@ def _read_detection_table(
     detector's own order inside a frame, its keys are minted from content, so
     two boxes on one frame are in key order only by chance, and a published
     run is never rewritten. The raw table must still be in frame order.
+
+    ``require_boxes_inside_frame`` is the rule that a whole box lies on the
+    frame. Without it a box must still be finite, have positive width and
+    height, and have its centre, width and height in [0, 1]; see
+    ``read_reviewed_box_table``.
     """
 
     table = _instances(run, family=family)
@@ -189,7 +206,7 @@ def _read_detection_table(
     boxes_source_dtype = str(boxes.dtype)
     boxes_source_digest = _sha256_array(boxes)
     boxes = np.asarray(boxes, dtype=np.float32)
-    if count:
+    if count and require_boxes_inside_frame:
         half = np.float32(0.5)
         if (
             not np.isfinite(boxes).all()
@@ -200,6 +217,16 @@ def _read_detection_table(
             raise TrainingDatasetCompositionError(
                 f"{family} bbox_norm_coords must remain finite, positive, and contained after float32 canonicalization."
             )
+    elif count and (
+        not np.isfinite(boxes).all()
+        or np.any(boxes[:, 2:] <= 0)
+        or np.any(boxes < 0)
+        or np.any(boxes > 1)
+    ):
+        raise TrainingDatasetCompositionError(
+            f"{family} bbox_norm_coords must remain finite, with positive width and "
+            "height and every value in [0, 1], after float32 canonicalization."
+        )
     if keys.shape != (count,) or keys.dtype != np.dtype(np.uint64):
         raise TrainingDatasetCompositionError(
             f"{family} instance_key must have exact uint64 shape ({count},)."
@@ -233,6 +260,201 @@ def _read_detection_table(
         boxes_source_dtype,
         boxes_source_digest,
     )
+
+
+def read_reviewed_box_table(
+    run: Any, *, frame_count: int, boxes_inside_frame: bool
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, str]:
+    """A reviewed box run's rows, under the checks of ``validate_training_detection_review_base``.
+
+    Frame indices, boxes as float32, instance keys, the boxes' stored dtype
+    and their digest. The rows must have integer frame indices inside the
+    store's frame axis, one [cx, cy, w, h] box of float32 or float64 each,
+    finite with positive width and height, a unique uint64 ``instance_key``
+    each, and be ordered by frame then key.
+
+    ``boxes_inside_frame=True`` adds the crop gate's rule that the whole box
+    lies on the frame. ``False`` is for the reviewed boxes of a recovered
+    store: a fish at the edge of the dish was boxed with its box running off
+    the frame, and those boxes are carried unchanged. They are still required
+    to have centre, width and height in [0, 1], which is what the recovery
+    tools require of them (``seed_refined_detect_from_recovered_boxes``).
+    """
+
+    return _read_detection_table(
+        run,
+        family="refined-detect",
+        frame_count=frame_count,
+        allow_float64_boxes=True,
+        require_boxes_inside_frame=boxes_inside_frame,
+    )
+
+
+def validate_selector_ineligible_candidate_receipt(
+    root: Any,
+    *,
+    refined_run_id: str,
+    review_status: Mapping[str, Any],
+    frame_count: int,
+    instance_count: int,
+    detect_run_id: str | None = None,
+) -> DetectionFrameSupervisionPlan:
+    """Require a selector-ineligible approval's receipt to match the store now.
+
+    The receipt ``accept_detect_review --selector-ineligible-candidate`` wrote
+    must be complete and equal, field for field, to what the store's frame
+    decisions and the run's rows give today: the bound frame-decision run must
+    exist and digest to the recorded value, the run and the store must still
+    be selector-ineligible, and no parent selector may name the run.
+    ``frame_count`` is the store's frame axis; ``detect_run_id`` is the
+    detector run a sampled store's review was made from, and is omitted for a
+    store that has none. Returns the frame plan the receipt was checked against.
+
+    The receipt holds the frame decisions' digest and the row and frame
+    counts. It does not hold box coordinates, so this check does not show
+    that a box is as it was when the run was approved; that is
+    ``require_bound_boxes_if_bound``.
+    """
+
+    refined_parent = root["refined_detect_runs"]
+    refined_run = refined_parent[refined_run_id]
+    receipt = review_status.get("selector_ineligible_candidate_receipt")
+    approval = review_status.get("authoritative_approval")
+    if not isinstance(receipt, Mapping) or not isinstance(approval, Mapping):
+        raise TrainingDatasetCompositionError(
+            "Selector-ineligible detection approval lacks its candidate receipt."
+        )
+    decision_path = f"detect_frame_decision_runs/{refined_run_id}"
+    if "instances" not in refined_run:
+        # Acceptance writes a receipt only for the instances surface. (Before
+        # this check was shared, a run without one failed here on a missing
+        # array path; it is still refused.)
+        raise TrainingDatasetCompositionError(
+            "Selector-ineligible detection approval requires the refined "
+            "instances surface."
+        )
+    table_prefix = f"refined_detect_runs/{refined_run_id}/instances"
+    supervision = build_detection_frame_supervision_plan(
+        root,
+        bbox_path=f"{table_prefix}/bbox_norm_coords",
+        frame_indices_path=f"{table_prefix}/frame_indices",
+        n_frames=frame_count,
+    )
+    would_materialize = receipt.get("frame_decision_would_materialize")
+    if type(would_materialize) is not bool:
+        raise TrainingDatasetCompositionError(
+            "Candidate receipt frame_decision_would_materialize must be boolean."
+        )
+    expected_receipt = {
+        "schema_id": "palette.selector_ineligible_detection_review_receipt",
+        "schema_version": 1,
+        "status": "complete",
+        "authority_scope": SELECTOR_INELIGIBLE_TRAINING_CANDIDATE_SCOPE,
+        "source_refined_detect_run": refined_run_id,
+        "frame_decision_path": decision_path,
+        "frame_decision_digest": supervision.source_decision_digest,
+        "frame_decision_would_materialize": would_materialize,
+        "frame_count": frame_count,
+        "instance_count": int(instance_count),
+        "positive_frame_count": supervision.positive_frame_count,
+        "negative_frame_count": supervision.negative_frame_count,
+        "parent_selectors_updated": False,
+        "stage_selector_eligible": False,
+        "metadata_mode": "direct_mutable",
+    }
+    if dict(receipt) != expected_receipt:
+        raise TrainingDatasetCompositionError(
+            "Selector-ineligible detection approval receipt is stale or malformed."
+        )
+    if dict(approval) != {
+        "status": "deferred_selector_ineligible",
+        "reason_code": "CANDIDATE_ONLY",
+        "run": refined_run_id,
+    }:
+        raise TrainingDatasetCompositionError(
+            "Selector-ineligible detection approval must defer authoritative selection."
+        )
+    if (
+        root.attrs.get("stage_selector_eligible") is not False
+        or refined_run.attrs.get("stage_selector_eligible") is not False
+        or root.attrs.get("training_artifact_status")
+        not in {"review_complete", "complete"}
+    ):
+        raise TrainingDatasetCompositionError(
+            "Selector-ineligible reviewed training artifacts must remain ineligible "
+            "and be review-complete or complete."
+        )
+    run_names = {refined_run_id}
+    parents = [refined_parent]
+    if detect_run_id is not None:
+        # A recovered store has no detector run; a sampled store names its own.
+        run_names.add(detect_run_id)
+        parents.insert(0, root["detect_runs"])
+    for parent in parents:
+        for selector in _SELECTOR_ORDER:
+            if parent.attrs.get(selector) in run_names:
+                raise TrainingDatasetCompositionError(
+                    "Selector-ineligible review receipt conflicts with a parent selector."
+                )
+    return supervision
+
+
+def require_bound_boxes_if_bound(
+    refined_run: Any,
+    *,
+    run_name: str,
+    review_status: Mapping[str, Any],
+    frame_indices: np.ndarray,
+    bbox_norm_coords: np.ndarray,
+) -> str | None:
+    """Hold the run's boxes against its box binding, when it carries one.
+
+    A run accepted since ``accept_detect_review`` records a box binding, or
+    bound later on crop-run evidence, carries
+    ``fisheye.shared.detect_review_box_binding``. Its boxes must then be the
+    bound boxes and the binding must be of the current review status. A run
+    without a binding passes when its status does not say one was written, as
+    every run accepted before bindings existed must: for such a run this
+    check shows nothing about its boxes. A run without a binding whose status
+    says its approval was made with one (``box_binding_schema_version``) is
+    refused: the binding was removed. Returns how the binding was made, or
+    ``None`` when there is none.
+    """
+
+    try:
+        binding = read_box_binding_for_status(refined_run, review_status, run_name=run_name)
+        if binding is None:
+            return None
+        return check_box_binding(
+            binding,
+            run_name=run_name,
+            status=review_status,
+            frame_indices=frame_indices,
+            bbox_norm_coords=bbox_norm_coords,
+        )
+    except BoxBindingError as exc:
+        raise TrainingDatasetCompositionError(str(exc)) from exc
+
+
+def require_review_basis_still_holds(
+    root: Any, refined_run: Any, review_status: Mapping[str, Any], *, run_name: str
+) -> None:
+    """Check again the review basis an accepted run names, when it names one.
+
+    A run accepted without a review session rests on evidence its own record
+    and the store carry (``fisheye.shared.detect_review_basis``). That
+    evidence is checked at acceptance; it is checked again here, by the one
+    function every consumer uses, so a run whose evidence no longer holds is
+    not taken for crops or training. A run accepted after a review session
+    names no basis and is not affected.
+    """
+
+    try:
+        recheck_accepted_review_basis(root, refined_run, review_status)
+    except ReviewBasisError as exc:
+        raise TrainingDatasetCompositionError(
+            f"refined_detect_runs/{run_name}: its review basis no longer holds: {exc}"
+        ) from exc
 
 
 def validate_training_detection_review_base(
@@ -359,75 +581,23 @@ def validate_training_detection_review_base(
         frame_count=frame_count,
         allow_float64_boxes=True,
     )
-    if authority_scope == "selector_ineligible_training_candidate":
-        receipt = review_status.get("selector_ineligible_candidate_receipt")
-        approval = review_status.get("authoritative_approval")
-        if not isinstance(receipt, Mapping) or not isinstance(approval, Mapping):
-            raise TrainingDatasetCompositionError(
-                "Selector-ineligible detection approval lacks its candidate receipt."
-            )
-        decision_path = f"detect_frame_decision_runs/{refined_id}"
-        table = _instances(refined_parent[refined_id], family="refined-detect")
-        table_prefix = f"refined_detect_runs/{refined_id}"
-        if table is not refined_parent[refined_id]:
-            table_prefix += "/instances"
-        supervision = build_detection_frame_supervision_plan(
+    if authority_scope == SELECTOR_INELIGIBLE_TRAINING_CANDIDATE_SCOPE:
+        validate_selector_ineligible_candidate_receipt(
             root,
-            bbox_path=f"{table_prefix}/bbox_norm_coords",
-            frame_indices_path=f"{table_prefix}/frame_indices",
-            n_frames=frame_count,
+            refined_run_id=refined_id,
+            review_status=review_status,
+            frame_count=frame_count,
+            instance_count=int(refined_frames.shape[0]),
+            detect_run_id=detect_id,
         )
-        would_materialize = receipt.get("frame_decision_would_materialize")
-        if type(would_materialize) is not bool:
-            raise TrainingDatasetCompositionError(
-                "Candidate receipt frame_decision_would_materialize must be boolean."
-            )
-        expected_receipt = {
-            "schema_id": "palette.selector_ineligible_detection_review_receipt",
-            "schema_version": 1,
-            "status": "complete",
-            "authority_scope": authority_scope,
-            "source_refined_detect_run": refined_id,
-            "frame_decision_path": decision_path,
-            "frame_decision_digest": supervision.source_decision_digest,
-            "frame_decision_would_materialize": would_materialize,
-            "frame_count": frame_count,
-            "instance_count": int(refined_frames.shape[0]),
-            "positive_frame_count": supervision.positive_frame_count,
-            "negative_frame_count": supervision.negative_frame_count,
-            "parent_selectors_updated": False,
-            "stage_selector_eligible": False,
-            "metadata_mode": "direct_mutable",
-        }
-        if dict(receipt) != expected_receipt:
-            raise TrainingDatasetCompositionError(
-                "Selector-ineligible detection approval receipt is stale or malformed."
-            )
-        if dict(approval) != {
-            "status": "deferred_selector_ineligible",
-            "reason_code": "CANDIDATE_ONLY",
-            "run": refined_id,
-        }:
-            raise TrainingDatasetCompositionError(
-                "Selector-ineligible detection approval must defer authoritative selection."
-            )
-        if (
-            root.attrs.get("stage_selector_eligible") is not False
-            or refined_parent[refined_id].attrs.get("stage_selector_eligible")
-            is not False
-            or root.attrs.get("training_artifact_status")
-            not in {"review_complete", "complete"}
-        ):
-            raise TrainingDatasetCompositionError(
-                "Selector-ineligible reviewed training artifacts must remain ineligible "
-                "and be review-complete or complete."
-            )
-        for parent in (detect_parent, refined_parent):
-            for selector in _SELECTOR_ORDER:
-                if parent.attrs.get(selector) in {detect_id, refined_id}:
-                    raise TrainingDatasetCompositionError(
-                        "Selector-ineligible review receipt conflicts with a parent selector."
-                    )
+    require_bound_boxes_if_bound(
+        refined_parent[refined_id],
+        run_name=refined_id,
+        review_status=review_status,
+        frame_indices=refined_frames,
+        bbox_norm_coords=refined_boxes,
+    )
+    require_review_basis_still_holds(root, refined_parent[refined_id], review_status, run_name=refined_id)
     return TrainingDetectionReviewBase(
         archive_path=path,
         frame_count=frame_count,
@@ -645,6 +815,11 @@ __all__ = [
     "TrainingDetectionReviewBase",
     "bind_training_dataset_composition",
     "build_training_dataset_composition",
+    "SELECTOR_INELIGIBLE_TRAINING_CANDIDATE_SCOPE",
+    "read_reviewed_box_table",
+    "require_bound_boxes_if_bound",
+    "require_review_basis_still_holds",
+    "validate_selector_ineligible_candidate_receipt",
     "validate_training_detection_review_base",
     "validate_training_crop_source_join",
 ]
