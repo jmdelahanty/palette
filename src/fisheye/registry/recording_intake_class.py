@@ -37,19 +37,32 @@ Duplicate frame-table trigger (``recording_identity_revisions``, BEFORE INSERT)
     ``recording_identity_evidence.evidence_json``; evidence is inserted before
     its revision.
 
-Nothing in this module writes the column.
+The class names are owned by :mod:`fisheye.shared.intake_class`; this module
+takes them from there. The text of the two value triggers is what migration
+088 stored and is kept here as a literal, so a class added to the shared tuple
+later cannot change what 088 creates: it needs its own migration that replaces
+the triggers.
+
+Nothing in this module writes the column. The one writer is the INSERT (or,
+for a row that has no identity yet, the UPDATE) in
+``RegistryRecordingIdentityMixin.project_regular_source_recording_identity``.
 """
 
 from __future__ import annotations
 
 from typing import Final, Tuple
 
+from fisheye.shared.intake_class import (
+    INTAKE_CLASS_EXTERNAL,
+    INTAKE_CLASS_SEALED,
+)
+
 INTAKE_CLASS_COLUMN: Final = "intake_class"
 INTAKE_CLASS_LABEL_COLUMN: Final = "intake_class_label"
 INTAKE_CLASS_COLUMNS: Final = {INTAKE_CLASS_COLUMN: "TEXT"}
 
-SEALED_TRANSFER_INTAKE_CLASS: Final = "sealed_transfer_v2"
-EXTERNAL_UNSEALED_INTAKE_CLASS: Final = "external_unsealed_v1"
+SEALED_TRANSFER_INTAKE_CLASS: Final = INTAKE_CLASS_SEALED
+EXTERNAL_UNSEALED_INTAKE_CLASS: Final = INTAKE_CLASS_EXTERNAL
 INTAKE_CLASSES: Final[Tuple[str, ...]] = (
     SEALED_TRANSFER_INTAKE_CLASS,
     EXTERNAL_UNSEALED_INTAKE_CLASS,
@@ -77,7 +90,10 @@ DUPLICATE_FRAME_TABLE_MESSAGE: Final = (
     "frame table is already registered under a different recording id"
 )
 
-_ALLOWED_SQL: Final = ", ".join(f"'{value}'" for value in INTAKE_CLASSES)
+# The allowed list as migration 088 stored it. A literal on purpose: see the
+# module docstring. ``test_registry_recording_intake_class`` pins the stored
+# trigger text, and a test keeps this list equal to the shared names.
+_ALLOWED_SQL: Final = "'sealed_transfer_v2', 'external_unsealed_v1'"
 
 # SQL fragments for the views: is this row's class the external one?
 # ``IS`` / ``IS NOT`` so that a NULL class reads as "not external".
