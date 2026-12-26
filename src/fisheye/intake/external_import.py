@@ -65,6 +65,14 @@ from fisheye.shared.external_producer_profiles import (
     UnknownProducerProfile,
     producer_profile,
 )
+from fisheye.shared.external_intake_record import (
+    EXTERNAL_CHROMA_METHOD,
+    EXTERNAL_CHROMA_NEUTRAL_TOLERANCE,
+    EXTERNAL_CHROMA_NEUTRAL_VALUE,
+    EXTERNAL_DELIVERY_ATTR,
+    EXTERNAL_INTAKE_RECORD_ATTR,
+    EXTERNAL_INTAKE_RECORD_SCHEMA,
+)
 from fisheye.shared.intake_class import (
     INTAKE_CLASS_ATTR,
     INTAKE_CLASS_EXTERNAL,
@@ -106,13 +114,17 @@ STATUS_NAME = "external_import.status.json"
 VERIFICATION_SCHEMA = "palette.intake.external_import_verification.v1"
 
 # The record of what this import took in, kept on the analysis Zarr root. The
-# import receipt binds its digest (``producer.config_sha256``).
-RECORD_ATTR = "external_intake"
-RECORD_SCHEMA = "palette.external_intake_record.v1"
+# import receipt binds its digest (``producer.config_sha256``). The names and
+# the chroma rule's fixed values are owned by
+# ``fisheye.shared.external_intake_record``, where a reader that may not
+# import this module (the registry's verifier, the training base step) finds
+# them; the names below are kept as this module's public names.
+RECORD_ATTR = EXTERNAL_INTAKE_RECORD_ATTR
+RECORD_SCHEMA = EXTERNAL_INTAKE_RECORD_SCHEMA
 
 # The cameras of one folder each get their own session id; this field links
 # them (design section 4).
-DELIVERY_ATTR = "external_delivery"
+DELIVERY_ATTR = EXTERNAL_DELIVERY_ATTR
 DELIVERY_SCHEMA = "palette.external_delivery.v1"
 
 EXTERNAL_IMPORT_LOCK_KIND = ".external_import.lock"
@@ -144,9 +156,9 @@ _WRITE_BITS = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
 # four equal channels has no colour, so both chroma planes hold the neutral
 # value in every sample. The tolerance is zero: the one recording measured
 # (2026-12-24) held 128 in every chroma sample of six frames.
-CHROMA_METHOD = "ffmpeg_rawvideo_native_chroma_planes_v1"
-CHROMA_NEUTRAL_VALUE = 128
-CHROMA_NEUTRAL_TOLERANCE = 0
+CHROMA_METHOD = EXTERNAL_CHROMA_METHOD
+CHROMA_NEUTRAL_VALUE = EXTERNAL_CHROMA_NEUTRAL_VALUE
+CHROMA_NEUTRAL_TOLERANCE = EXTERNAL_CHROMA_NEUTRAL_TOLERANCE
 CHROMA_SAMPLE_FRACTIONS = (0.0, 0.5, 0.95)
 # 8-bit planar 4:2:0, the only layouts the default measurement reads.
 CHROMA_PIXEL_FORMATS = ("yuv420p", "yuvj420p")
