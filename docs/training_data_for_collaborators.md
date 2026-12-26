@@ -354,7 +354,17 @@ its `method` and `source_run`. Before using them, know:
   flagged not selector-eligible; several stores hold canary or older-method runs
   next to the main ones (`subject_shape_goodbatbadbat_gaze_*`,
   `subject_shape_sleepyfish_2026_08_06_*`). Choose by name and `method`
-  (newest: `subject_shape_from_recording_mask_bundle_v12`).
+  (newest: `subject_shape_from_recording_mask_bundle_v13`; the runs in this
+  catalogue made before 2026-12-25 are `..._v12` or older).
+- **Half a pixel, by method.** `stored_point_convention` in `runs.csv` says
+  which ruler a shape run's points are on. `..._v11` and `..._v12` runs are
+  `raster_index`: pixel (i, j) is centred at (i, j), 0.5 px up and left of the
+  pixel-edge convention the stored keypoints use. `..._v13` runs are
+  `continuous_pixel_edge`: nothing to do. For a `raster_index` run, add 0.5 to
+  x and y of every point (centroids, ellipse centres, midline, spline, tail
+  samples, snout, body-frame origin) to compare it with keypoints or boxes;
+  never shift lengths, angles, directions or boxes. The reader shifts nothing
+  itself. Older methods are left blank: not established.
 - **Not reviewed.** The source masks are model output; component review state
   is recorded as `unknown`. Use the `*_valid` flags per row: about 85% of
   GoodBatBadBat rows and 76% of sleepyfish rows have a valid spline.
