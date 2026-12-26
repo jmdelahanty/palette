@@ -12,6 +12,9 @@ with its report on stdout in both cases. Its 0 means "fits", not the runner's
 ``import-external`` is started by a person for one folder and follows the
 contract's exit codes: 0 imported (or already imported), 65 refused, 75 held,
 1 failed. It registers nothing.
+``register-external`` registers recordings that ``import-external`` wrote, on
+the registry writer host, through the same gateway as ``register-delivery``:
+0 registered (or already registered), 65 refused, 75 held, 1 failed.
 """
 
 from __future__ import annotations
@@ -186,10 +189,12 @@ def _parser() -> argparse.ArgumentParser:
     sub = commands.add_parser(
         "import-external",
         help="Import one folder recorded with another Orange version into a named "
-             "store root. Registers nothing.",
+             "store root. Registers nothing (see register-external).",
         description="Import one folder recorded with another Orange version: each camera's "
                     "video and frame table become one recording in the named store root. "
-                    "The folder must fit the chosen producer profile. Nothing is registered. "
+                    "The folder must fit the chosen producer profile. Nothing is registered: "
+                    "the result says registered=false, and register-external registers "
+                    "the recordings afterwards. "
                     "The source files are removed from the folder only after every camera's "
                     "import receipt is verified.",
     )
@@ -204,6 +209,26 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_argument("--run-dir", type=Path, required=True,
                      help="A new folder for this attempt's status file; it must not exist.")
     sub.add_argument("--status-path", type=Path, default=None)
+    sub.add_argument("--json", action="store_true", help="Accepted for symmetry; output is always JSON.")
+
+    sub = commands.add_parser(
+        "register-external",
+        help="Register recordings that import-external wrote (writer host only).",
+        description="Register recordings that import-external wrote, in one registry "
+                    "publication, with the intake class external_unsealed_v1. Each "
+                    "recording is verified in its store first; the video is not read "
+                    "again. Runs on the registry writer host only. A sealed delivery is "
+                    "registered with register-delivery, not with this command.",
+    )
+    sub.add_argument("zarr_paths", type=Path, nargs="+", metavar="ZARR_PATH",
+                     help="The analysis Zarr of each recording (zarr_path in the "
+                          "import-external result). Name every camera of one folder to "
+                          "register them together.")
+    sub.add_argument("--config", type=Path, default=None,
+                     help="Poller/registrar JSON config holding the registry writer settings.")
+    for key in ("registry", "writer_lock_path", "shadow_temp_root", "shadow_backup_dir"):
+        sub.add_argument(f"--{key.replace('_', '-')}", dest=key, type=Path, default=None)
+    sub.add_argument("--writer-host", dest="writer_host", default=None)
     sub.add_argument("--json", action="store_true", help="Accepted for symmetry; output is always JSON.")
 
     for name in ("probe-import", "probe-register"):
@@ -252,6 +277,13 @@ def _run(args: argparse.Namespace) -> tuple[int, dict]:
             status_path=args.status_path,
         )
         return EXIT_DONE, result.to_json()
+    if args.command == "register-external":
+        # The recordings are named by path; there is no destination root.
+        # Loaded here: the function reaches the external route's names only
+        # when this command runs.
+        from fisheye.intake.registration import register_external
+
+        return EXIT_DONE, register_external(args.zarr_paths, writer=_writer(args))
     destination = require_live_destination_root(
         args.destination_root or default_destination_root()
     )

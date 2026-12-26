@@ -43,13 +43,16 @@ takes them from there. The text of the two value triggers is what migration
 later cannot change what 088 creates: it needs its own migration that replaces
 the triggers.
 
-Nothing in this module writes the column. The one writer is the INSERT (or,
+Nothing in this module writes the column (``registered_intake_class`` reads
+it, read-only). The one writer is the INSERT (or,
 for a row that has no identity yet, the UPDATE) in
 ``RegistryRecordingIdentityMixin.project_regular_source_recording_identity``.
 """
 
 from __future__ import annotations
 
+from pathlib import Path
+import sqlite3
 from typing import Final, Tuple
 
 from fisheye.shared.intake_class import (
@@ -213,10 +216,37 @@ RECORDINGS_TRIGGER_SQL: Final[Tuple[Tuple[str, str], ...]] = (
     (IMMUTABILITY_TRIGGER, IMMUTABILITY_TRIGGER_SQL),
 )
 
+
+def registered_intake_class(registry_path: Path, recording_id: str) -> str | None:
+    """The stored class of one recording, read with SQLite ``mode=ro``.
+
+    None when the row has no class, when there is no row, and when the
+    registry has no ``intake_class`` column yet (a schema before 88). The
+    database is never created or migrated by this read.
+    """
+
+    path = Path(registry_path).expanduser().resolve()
+    if not path.is_file():
+        return None
+    conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(recordings)")}
+        if INTAKE_CLASS_COLUMN not in columns:
+            return None
+        row = conn.execute(
+            f"SELECT {INTAKE_CLASS_COLUMN} FROM recordings WHERE recording_id = ?;",
+            (recording_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return None if row is None else row[0]
+
 __all__ = [
     "DUPLICATE_FRAME_TABLE_MESSAGE",
     "DUPLICATE_FRAME_TABLE_TRIGGER",
     "DUPLICATE_FRAME_TABLE_TRIGGER_SQL",
+    "EXTERNAL_RECORDING_CONTEXT_FIELDS",
     "EXTERNAL_UNSEALED_INTAKE_CLASS",
     "FRAME_TABLE_SHA256_JSON_PATH",
     "IDENTITY_BOUND_MESSAGE",
@@ -238,4 +268,5 @@ __all__ = [
     "intake_class_label_sql",
     "is_external_sql",
     "is_not_external_sql",
+    "registered_intake_class",
 ]

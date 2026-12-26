@@ -27,6 +27,14 @@ analysis Zarr aside (rename it, never delete it), re-run ``import-delivery``
 from the deployment at the majority commit so that parent is imported again,
 then register from that deployment. A retired (``complete``) mixed delivery
 is not resumable by intake at all and must be escalated.
+
+``register_external`` is the same registration for recordings that
+``import-external`` wrote (docs/design/2026-12-24-external-orange-intake,
+rollout step 4b). It uses the same writer host rule, the same register
+claim and the same gateway call, and it gives the registry row the intake
+class ``external_unsealed_v1``. It is a separate command, as
+``register-delivery`` is separate from ``import-delivery``; importing never
+registers.
 """
 
 from __future__ import annotations
@@ -36,9 +44,11 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import socket
-from typing import Iterator, Mapping
+from typing import Any, Iterator, Mapping, Sequence
 
 from fisheye.intake.delivery import (
+    CANONICAL_REGISTRY,
+    DEFAULT_DESTINATION_ROOT,
     REGISTER_LOCK_KIND,
     claim,
     default_destination_root,
@@ -46,12 +56,15 @@ from fisheye.intake.delivery import (
     plan_recording_only,
     refuse_synthetic_registration,
     require_workstation_admission,
+    same_file,
     validate_snapshot_sha,
 )
-from fisheye.intake.outcomes import IntakeRefused, RegistrarCommitMismatch
+from fisheye.intake.outcomes import IntakeHeld, IntakeRefused, RegistrarCommitMismatch
 from fisheye.intake.probes import ProbeResult, probe_import, probe_register
 
 DECIDED_BY = "fisheye.intake.register_delivery"
+EXTERNAL_DECIDED_BY = "fisheye.intake.register_external"
+EXTERNAL_REGISTRATION_SCHEMA = "palette.intake.external_registration.v1"
 
 
 def normalize_host(name: str) -> str:
@@ -244,10 +257,242 @@ def register_delivery(
         return registered
 
 
+def _read_failure(exc: BaseException) -> OSError | None:
+    """The file-system error an exception was raised from, if there is one."""
+
+    cause: BaseException | None = exc
+    while cause is not None and not isinstance(cause, OSError):
+        cause = cause.__cause__
+    return cause
+
+
+def _refuse_external_outside_the_lab_store(recording_dir: Path, registry: Path) -> None:
+    """The canonical registry takes recordings of the lab's recording store only.
+
+    ``import-external`` still refuses the lab's store (rollout step 5 lifts
+    that), so until then every external recording lies in another store root
+    and is registered only into a registry other than the canonical one.
+    """
+
+    if not same_file(Path(registry), CANONICAL_REGISTRY):
+        return
+    live = Path(os.path.abspath(DEFAULT_DESTINATION_ROOT))
+    if live not in Path(os.path.abspath(recording_dir)).parents:
+        raise IntakeRefused(
+            f"external recording {recording_dir} is not in the lab's recording store "
+            f"{live}; the canonical registry {CANONICAL_REGISTRY} registers recordings "
+            "of that store only. Name another registry for a recording kept elsewhere.",
+            code="external_recording_outside_the_lab_store",
+        )
+
+
+def register_external(
+    zarr_paths: Sequence[Path | str],
+    *,
+    writer: RegistryWriter,
+) -> dict[str, Any]:
+    """Register recordings that ``import-external`` wrote, in one publication.
+
+    ``zarr_paths`` are the analysis Zarrs of the recordings (the import's
+    result names one per camera as ``zarr_path``); the cameras of one
+    delivered folder are registered together, so the registry receives all of
+    them or none.
+
+    Each recording is first verified, read-only, by the registry's replay
+    verifier (``load_verified_recording_import_receipt``): identity, receipt,
+    acquisition authority, the ``external_intake`` record, the files (size,
+    read-only mode and modification time; the video is not read again) and
+    the clock rebuilt from the stored frame table. Only an import that its
+    identity claim and its receipt both mark as external is accepted; a
+    sealed import is refused here and belongs to ``register_delivery``.
+
+    The registry row is written by the identity authority, through the
+    single-writer gateway, with the intake class ``external_unsealed_v1``.
+    Idempotent: when the registry already binds every recording's receipt
+    under that class, nothing is published (no backup, registry bytes
+    unchanged).
+
+    Refuses (65) off the writer host, for a store that does not verify, for a
+    sealed import, for the canonical registry and a recording outside the
+    lab's store, and for whatever the identity authority refuses (the same
+    frame table under another recording id, another class on an existing
+    row). Raises :class:`IntakeHeld` (75) when another registration of one
+    of the recordings is live.
+    """
+
+    from contextlib import ExitStack
+
+    from fisheye.registry.recording_identity_authority import (
+        RecordingIdentityAuthorityError,
+        collect_regular_source_recording_identity,
+        import_intake_class,
+        load_verified_recording_import_receipt,
+        load_verified_registry_recording_import,
+        recording_directory_for_source_target,
+    )
+    from fisheye.registry.recording_intake_class import registered_intake_class
+    from fisheye.registry.shadow_publish import (
+        RegistryProducerCommitMismatch,
+        RegistrySchemaNewerThanCode,
+        shadow_synchronize_recording_imports,
+    )
+    from fisheye.shared.intake_class import INTAKE_CLASS_EXTERNAL
+
+    writer.require_this_host()
+    targets = [Path(os.path.abspath(Path(path))) for path in zarr_paths]
+    if not targets:
+        raise IntakeRefused(
+            "register-external needs at least one analysis Zarr path",
+            code="external_registration_names_no_recording",
+        )
+    if len(set(targets)) != len(targets):
+        raise IntakeRefused(
+            "register-external was given one analysis Zarr path twice",
+            code="external_registration_names_a_recording_twice",
+        )
+
+    def verified(target: Path):
+        try:
+            receipt = load_verified_recording_import_receipt(target)
+            evidence = collect_regular_source_recording_identity(target)
+            intake_class = import_intake_class(evidence, receipt)
+        except (RecordingIdentityAuthorityError, OSError, ValueError) as exc:
+            if _read_failure(exc) is not None:
+                raise RuntimeError(f"{target} could not be read: {exc}") from exc
+            raise IntakeRefused(
+                f"{target} does not verify as an imported recording: {exc}",
+                code="external_recording_fails_verification",
+            ) from exc
+        if intake_class != INTAKE_CLASS_EXTERNAL:
+            raise IntakeRefused(
+                f"{target} is a sealed import, not an external one; a sealed delivery is "
+                "registered with register-delivery",
+                code="not_an_external_import",
+            )
+        return receipt, evidence.identity
+
+    def bound(target: Path, receipt, identity) -> dict[str, Any] | None:
+        """The registry's binding of this import, or None when it has none."""
+
+        if not Path(writer.registry).is_file():
+            return None
+        try:
+            found = load_verified_registry_recording_import(
+                registry_path=Path(writer.registry), zarr_path=target
+            )
+        except RecordingIdentityAuthorityError:
+            return None
+        stored_class = registered_intake_class(Path(writer.registry), identity.recording_id)
+        if (
+            found.receipt.receipt_sha256 != receipt.receipt_sha256
+            or stored_class != INTAKE_CLASS_EXTERNAL
+        ):
+            return None
+        return {
+            "zarr_path": str(target),
+            "recording_id": identity.recording_id,
+            "session_uuid": identity.session_uuid,
+            "camera_id": identity.camera_id,
+            "receipt_sha256": receipt.receipt_sha256,
+            "intake_class": stored_class,
+            "dataset_id": found.identity.dataset_id,
+            "identity_scope_id": found.identity.identity_scope_id,
+            "identity_snapshot_id": found.identity.identity_snapshot_id,
+        }
+
+    def document(state: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "schema": EXTERNAL_REGISTRATION_SCHEMA,
+            "status": state,
+            "registered": True,
+            "registry": str(writer.registry),
+            "intake_class": INTAKE_CLASS_EXTERNAL,
+            "recordings": rows,
+        }
+
+    with ExitStack() as claims:
+        imports = []
+        for target in targets:
+            receipt, identity = verified(target)
+            recording_dir = recording_directory_for_source_target(target)
+            _refuse_external_outside_the_lab_store(recording_dir, writer.registry)
+            # The same lock file naming as the import's claim for this
+            # recording (a recording id ends in a sha256), with the register
+            # kind: an import and a registration do not exclude each other,
+            # two registrations of one recording do.
+            plan = {
+                "destination_root": str(recording_dir.parent),
+                "snapshot_id": "sha256:" + identity.recording_id.rsplit("_", 1)[-1],
+            }
+            try:
+                claims.enter_context(claim(plan, kind=REGISTER_LOCK_KIND))
+            except IntakeHeld as exc:
+                raise IntakeHeld(
+                    f"external recording {identity.recording_id} is held by another "
+                    "live registration",
+                    lock_path=exc.lock_path,
+                    holder=exc.holder,
+                ) from exc
+            imports.append((target, receipt, identity))
+
+        rows = [bound(target, receipt, identity) for target, receipt, identity in imports]
+        if all(row is not None for row in rows):
+            return document("already_registered", rows)
+        try:
+            with _gateway_environment(writer):
+                shadow_synchronize_recording_imports(
+                    canonical_registry=writer.registry,
+                    imports=[(target, receipt) for target, receipt, _identity in imports],
+                    decided_by=EXTERNAL_DECIDED_BY,
+                )
+        except RegistryProducerCommitMismatch as exc:
+            raise RegistrarCommitMismatch(
+                str(exc),
+                code="registrar_commit_mismatch",
+                details={
+                    "receipt_producer_git_sha": exc.receipt_producer_git_sha,
+                    "registrar_git_sha": exc.registrar_git_sha,
+                    "registrar_git_dirty": exc.registrar_git_dirty,
+                    "zarr_path": exc.zarr_path,
+                },
+            ) from exc
+        except RegistrySchemaNewerThanCode as exc:
+            raise IntakeRefused(
+                str(exc),
+                code="registry_schema_newer_than_code",
+                details={
+                    "registry_schema_version": exc.registry_schema_version,
+                    "code_schema_version": exc.code_schema_version,
+                    "blocking_migrations": exc.blocking_migrations,
+                },
+            ) from exc
+        except RecordingIdentityAuthorityError as exc:
+            # The identity authority refused the registration (for example the
+            # same frame table under another recording id). Nothing was
+            # published: the gateway discards the candidate.
+            if _read_failure(exc) is not None:
+                raise
+            raise IntakeRefused(
+                f"the registry refused the registration: {exc}",
+                code="external_registration_refused",
+            ) from exc
+        rows = [bound(target, receipt, identity) for target, receipt, identity in imports]
+        if not all(row is not None for row in rows):
+            missing = [str(target) for (target, _r, _i), row in zip(imports, rows) if row is None]
+            raise RuntimeError(
+                "published, but the registry does not bind these recordings under "
+                f"{INTAKE_CLASS_EXTERNAL}: {missing}"
+            )
+        return document("registered", rows)
+
+
 __all__ = [
     "DECIDED_BY",
+    "EXTERNAL_DECIDED_BY",
+    "EXTERNAL_REGISTRATION_SCHEMA",
     "RegistryWriter",
     "is_writer_host",
     "normalize_host",
     "register_delivery",
+    "register_external",
 ]
