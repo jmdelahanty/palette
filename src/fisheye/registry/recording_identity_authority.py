@@ -67,7 +67,12 @@ from fisheye.shared.zarr.manifest_digest import (
 )
 
 from . import identity as registry_identity
-from .recording_intake_class import FRAME_TABLE_SHA256_JSON_PATH, INTAKE_CLASS_COLUMN
+from .recording_intake_class import (
+    EXTERNAL_RECORDING_CONTEXT_FIELDS,
+    EXTERNAL_UNRECORDED_ACQUISITION_FIELDS,
+    FRAME_TABLE_SHA256_JSON_PATH,
+    INTAKE_CLASS_COLUMN,
+)
 from .temp_store_guard import assert_temp_store_registration_allowed
 from .zarr_open import open_zarr_group_non_consolidated
 
@@ -1714,7 +1719,6 @@ class RegistryRecordingIdentityMixin:
         recording_path: Path,
         camera_id: str,
         context: Mapping[str, Any],
-        verified_intake_class: str | None,
     ) -> None:
         """Update descriptive recording fields without writing identity."""
 
@@ -1731,18 +1735,13 @@ class RegistryRecordingIdentityMixin:
                 "current source recording metadata requires its authority row"
             )
         # The class is written once, at registration. A sync compares the
-        # row, the verified import (claim and receipt) and the store's root
-        # attribute, and stops when they differ: without this, a root that
-        # lost the attribute would be mirrored as NULL. The immutability
-        # trigger stays behind it as the backstop.
+        # row with the store's root attribute and stops when they differ:
+        # without this, a root that lost the attribute would be mirrored as
+        # NULL. (The row is compared with the verified import's class before
+        # this is called: ``_refuse_class_other_than_the_verified_import``.)
+        # The immutability trigger stays behind both as the backstop.
         stored_class = normalize_attr(row[INTAKE_CLASS_COLUMN])
         root_class = normalize_attr(context.get(INTAKE_CLASS_COLUMN))
-        if stored_class != verified_intake_class:
-            raise RecordingIdentityAuthorityError(
-                f"recordings.intake_class of {recording_id} is {stored_class!r} and its "
-                f"verified import is of class {verified_intake_class!r}; the class is "
-                "written once at registration and a sync never changes it"
-            )
         if root_class != stored_class:
             raise RecordingIdentityAuthorityError(
                 f"recordings.intake_class of {recording_id} is {stored_class!r} and the "
@@ -1840,6 +1839,7 @@ class RegistryRecordingIdentityMixin:
             zarr_path=identity.zarr_path,
             metadata=metadata,
         )
+        self._refuse_class_other_than_the_verified_import(verified)
         self._project_nonidentity_from_root(
             root,
             identity.zarr_path,
@@ -1849,17 +1849,109 @@ class RegistryRecordingIdentityMixin:
             zarr_use="analysis",
             authoritative_current_source=True,
             verified_camera_id=verified.acquisition_frame.record.camera_id,
-            verified_intake_class=self._verified_import_intake_class(verified),
         )
 
-    def _verified_import_intake_class(self, verified: VerifiedRecordingImport) -> str | None:
-        """The class of a verified import, from its bound claim and receipt."""
+    def _refuse_class_other_than_the_verified_import(
+        self, verified: VerifiedRecordingImport
+    ) -> None:
+        """Stop a sync whose row holds another class than its verified import.
+
+        The import's class is read from its bound claim and its receipt
+        (``import_intake_class``); the row's class was written at
+        registration. They can differ only if the row was changed behind the
+        authority, and then nothing more is written for the recording.
+        """
 
         evidence = _load_stored_evidence(
             self.conn, verified.identity.evidence_digest, required=True
         )
         assert evidence is not None
-        return import_intake_class(evidence, verified.receipt)
+        verified_class = import_intake_class(evidence, verified.receipt)
+        row = self.conn.execute(
+            f"SELECT {INTAKE_CLASS_COLUMN} FROM recordings WHERE recording_id = ?;",
+            (verified.identity.recording_id,),
+        ).fetchone()
+        stored_class = None if row is None else normalize_attr(row[0])
+        if stored_class != verified_class:
+            raise RecordingIdentityAuthorityError(
+                f"recordings.intake_class of {verified.identity.recording_id} is "
+                f"{stored_class!r} and its verified import is of class {verified_class!r}; "
+                "the class is written once at registration and a sync never changes it"
+            )
+
+    @staticmethod
+    def declared_intake_class_context(
+        root_attrs: Mapping[str, Any], extracted: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Finish what ``registry.db._extract_recording_context`` returns for a root.
+
+        A root without an ``intake_class`` attribute returns ``extracted``
+        unchanged: exactly what it returned before the class existed. A root
+        that carries the attribute also returns it, under the same name, read
+        from the root alone (never from the session context or the manifest);
+        the mirror of a receipt-bound row compares it with the row. For a
+        root that declares the external class every field outside
+        ``EXTERNAL_RECORDING_CONTEXT_FIELDS`` is returned as None: the
+        producer did not record it, so a value found in an attribute, the
+        session context or the manifest is not a fact of the recording.
+        """
+
+        declared = normalize_attr(root_attrs.get(INTAKE_CLASS_ATTR))
+        if declared is None:
+            return extracted
+        extracted = {**extracted, INTAKE_CLASS_COLUMN: str(declared)}
+        if declared == INTAKE_CLASS_EXTERNAL:
+            return {
+                field: (value if field in EXTERNAL_RECORDING_CONTEXT_FIELDS else None)
+                for field, value in extracted.items()
+            }
+        return extracted
+
+    @staticmethod
+    def without_intake_class(recording_context: Mapping[str, Any]) -> dict[str, Any]:
+        """The extracted context for ``upsert_recording``, which never writes the class.
+
+        Only a verified import writes ``intake_class``, when it creates the row.
+        """
+
+        return {
+            field: value
+            for field, value in recording_context.items()
+            if field != INTAKE_CLASS_COLUMN
+        }
+
+    def _external_projection(
+        self,
+        root: Any,
+        recording_id: str | None,
+        acquisition: Mapping[str, Any],
+    ) -> tuple[bool, dict[str, Any]]:
+        """Whether a store is projected as an external recording's, and its acquisition.
+
+        True for a store whose root declares the external class, and for any
+        other store that names a recording whose row holds that class (a
+        derived store does not carry the attribute; one indexed read, NULL for
+        every sealed recording). The other Orange records no protocol, no
+        subject, no session context, no camera settings and no dish (design
+        section 3). A value for one of them found in such a store was written
+        after intake and is not projected: the caller in ``registry.db``
+        reads no protocol, no subject snapshot, no session context and no
+        fish resolution when this returns True, and the acquisition mapping
+        returned here has every field of
+        ``EXTERNAL_UNRECORDED_ACQUISITION_FIELDS`` set to None. A later
+        declaration needs its own path through intake.
+        """
+
+        external = normalize_attr(root.attrs.get(INTAKE_CLASS_ATTR)) == INTAKE_CLASS_EXTERNAL
+        if not external and recording_id is not None:
+            row = self.conn.execute(
+                f"SELECT {INTAKE_CLASS_COLUMN} FROM recordings WHERE recording_id = ?;",
+                (recording_id,),
+            ).fetchone()
+            external = row is not None and row[0] == INTAKE_CLASS_EXTERNAL
+        if not external:
+            return False, dict(acquisition)
+        return True, {**acquisition, **dict.fromkeys(EXTERNAL_UNRECORDED_ACQUISITION_FIELDS)}
 
     def finalize_current_source_import(
         self,

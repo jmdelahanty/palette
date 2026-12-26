@@ -418,7 +418,6 @@ def test_a_sync_of_an_external_store_whose_root_lost_the_class_aborts(
                 recording_path=Path(recording["recording_dir"]),
                 camera_id=SERIAL,
                 context=context,
-                verified_intake_class=INTAKE_CLASS_EXTERNAL,
             )
         assert _row(registry, recording_id) == before
     finally:
@@ -428,26 +427,40 @@ def test_a_sync_of_an_external_store_whose_root_lost_the_class_aborts(
 def test_a_sync_stops_when_the_verified_import_and_the_row_disagree_on_the_class(
     tmp_path,
 ) -> None:
+    """The row's class is compared with the class of the verified import
+    (claim and receipt) before a sync projects anything. A row whose class was
+    removed behind the authority (here with the trigger dropped) stops the
+    sync; nothing is written."""
+
     recording = _imported(tmp_path)
+    recording_id = recording["recording_id"]
     registry = Registry(tmp_path / "registry.sqlite")
     try:
         _sync(registry, recording)
-        before = _row(registry, recording["recording_id"])
+        registry.conn.execute("DROP TRIGGER recordings_reject_intake_class_change;")
+        registry.conn.execute(
+            "UPDATE recordings SET intake_class = NULL WHERE recording_id = ?;", (recording_id,)
+        )
+        registry.conn.commit()
+        before = _row(registry, recording_id)
         with pytest.raises(
             RecordingIdentityAuthorityError,
-            match="is 'external_unsealed_v1' and its verified import is of class None",
+            match="is None and its verified import is of class 'external_unsealed_v1'",
         ):
-            registry._update_current_source_recording_metadata(
-                recording_id=recording["recording_id"],
-                session_uuid=recording["session_uuid"],
-                recording_path=Path(recording["recording_dir"]),
-                camera_id=SERIAL,
-                context=_extracted(recording),
-                verified_intake_class=None,
-            )
-        assert _row(registry, recording["recording_id"]) == before
+            _sync(registry, recording, first=False)
+        assert _row(registry, recording_id) == before
     finally:
         registry.close()
+
+
+def test_the_acquisition_fields_closed_for_an_external_recording_cover_the_camera_settings(
+) -> None:
+    from fisheye.registry.extractors.snapshot_camera import camera_provenance_fields
+    from fisheye.registry.recording_intake_class import EXTERNAL_UNRECORDED_ACQUISITION_FIELDS
+
+    assert set(EXTERNAL_UNRECORDED_ACQUISITION_FIELDS) == {
+        *camera_provenance_fields({}), "dish_design",
+    }
 
 
 # ------------------------------- C: unknown facts stay NULL, whatever is planted

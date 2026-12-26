@@ -90,12 +90,6 @@ from .recording_identity_authority import (
     canonical_dataset_path_hash,
     recording_directory_for_source_target,
 )
-from .recording_intake_class import (
-    EXTERNAL_RECORDING_CONTEXT_FIELDS,
-    EXTERNAL_UNSEALED_INTAKE_CLASS,
-    INTAKE_CLASS_COLUMN,
-)
-from fisheye.shared.intake_class import INTAKE_CLASS_ATTR
 from fisheye.shared.source_recording_identity import (
     SOURCE_RECORDING_IDENTITY_PROFILE,
     load_source_recording_identity_profile,
@@ -715,12 +709,6 @@ def _extract_recording_manifest(zarr_path: Path) -> Dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _root_declares_external_intake(root: zarr.Group) -> bool:
-    """Whether the root's own ``intake_class`` attribute names the external class."""
-
-    return _decode_attr(root.attrs.get(INTAKE_CLASS_ATTR)) == EXTERNAL_UNSEALED_INTAKE_CLASS
-
-
 def _extract_recording_context(
     root: zarr.Group,
     zarr_path: Path,
@@ -736,15 +724,6 @@ def _extract_recording_context(
     and video-only archives need direct scan support. Only emit a row when the root
     carries explicit recording context; this avoids creating sparse recording rows
     for older archives that only have a session UUID.
-
-    A root that carries an ``intake_class`` attribute also returns it, under
-    the same name, read from the root alone (never from the session context
-    or the manifest): the mirror of a receipt-bound row compares it with the
-    row. A root without the attribute returns exactly what it returned before
-    the class existed. For a root that declares the external class every field
-    outside ``EXTERNAL_RECORDING_CONTEXT_FIELDS`` is returned as None: the
-    producer did not record it, so a value found in an attribute, the session
-    context or the manifest is not a fact of the recording.
     """
 
     attrs = root.attrs
@@ -787,7 +766,7 @@ def _extract_recording_context(
         stimulus_runs_available = context.get("stimulus_runs_available")
 
     declared_dish = first_text("dish_design") or _decode_attr(acquisition.get("dish_design"))
-    extracted = {
+    return RegistryRecordingIdentityMixin.declared_intake_class_context(attrs, {
         "recording_id": str(recording_id),
         "session_uuid": metadata.session_uuid or first_text("session_uuid", "session_id"),
         "recording_name": first_text("recording_name") or Path(recording_path).name,
@@ -811,17 +790,7 @@ def _extract_recording_context(
         "recording_context_schema_version": _optional_int(first_text("recording_context_schema_version")),
         "recording_intent": first_text("recording_intent"),
         "data_origin": first_text("data_origin"),
-    }
-    declared_class = _decode_attr(attrs.get(INTAKE_CLASS_ATTR))
-    if declared_class is None:
-        return extracted
-    extracted[INTAKE_CLASS_COLUMN] = str(declared_class)
-    if declared_class == EXTERNAL_UNSEALED_INTAKE_CLASS:
-        extracted = {
-            field: (value if field in EXTERNAL_RECORDING_CONTEXT_FIELDS else None)
-            for field, value in extracted.items()
-        }
-    return extracted
+    })
 
 
 def _optional_int(value: Optional[str]) -> Optional[int]:
@@ -6610,47 +6579,16 @@ class Registry(
         zarr_use: Optional[str],
         authoritative_current_source: bool = False,
         verified_camera_id: Optional[str] = None,
-        verified_intake_class: Optional[str] = None,
     ) -> None:
-        """Project registry metadata after identity has been decided elsewhere.
+        """Project registry metadata after identity has been decided elsewhere."""
 
-        ``verified_intake_class`` is the class of the verified import (from its
-        claim and receipt) on the authoritative path; the mirror compares it
-        with the row and with the root.
-        """
-
-        protocol_name, protocol_hash = _extract_protocol(root)
-        snapshot, snapshot_source, raw_snapshot = _extract_snapshot(root)
-        context = _extract_session_context(root)
-        acquisition = _extract_acquisition(root, snapshot_camera_metadata(
-            recording_directory_for_source_target(Path(zarr_path).resolve()), verified_camera_id
-        ) if authoritative_current_source else None)
-        # An external recording's store declares the class on its root. A
-        # derived store of that recording does not, so the recording's row is
-        # asked as well (one indexed read; NULL for every sealed recording).
-        external_recording = _root_declares_external_intake(root)
-        if not external_recording and recording_id is not None:
-            stored_class = self.conn.execute(
-                f"SELECT {INTAKE_CLASS_COLUMN} FROM recordings WHERE recording_id = ?;",
-                (recording_id,),
-            ).fetchone()
-            external_recording = (
-                stored_class is not None and stored_class[0] == EXTERNAL_UNSEALED_INTAKE_CLASS
-            )
-        if external_recording:
-            # The other Orange records no protocol, no subject, no session
-            # context, no camera settings and no dish (design section 3). A
-            # value for one of them found in this store, or in a derived store
-            # of the recording, was written after intake and is not projected:
-            # not into ``recordings`` (see ``_extract_recording_context``), not
-            # into ``provenance`` and not into the subject tables. A later
-            # declaration needs its own path through intake and is admitted
-            # here when that exists.
-            protocol_name = protocol_hash = None
-            snapshot = snapshot_source = raw_snapshot = None
-            context = {}
-            acquisition = {**acquisition, **camera_provenance_fields({}), "dish_design": None}
+        external, acquisition = self._external_projection(root, recording_id, _extract_acquisition(
+            root, snapshot_camera_metadata(recording_directory_for_source_target(
+                Path(zarr_path).resolve()), verified_camera_id) if authoritative_current_source else None))
+        protocol_name, protocol_hash = (None, None) if external else _extract_protocol(root)
+        snapshot, snapshot_source, raw_snapshot = (None,) * 3 if external else _extract_snapshot(root)
         provenance = _extract_provenance(snapshot, raw_snapshot)
+        context = {} if external else _extract_session_context(root)
         recording_context = _extract_recording_context(
             root,
             zarr_path,
@@ -6690,17 +6628,11 @@ class Registry(
                     recording_path=recording_dir,
                     camera_id=verified_camera_id,
                     context=recording_context,
-                    verified_intake_class=verified_intake_class,
                 )
                 self.replace_recording_orientation_status(recording_id, extract_recording_orientation_status(
                     recording_dir, session_uuid=metadata.session_uuid, camera_id=verified_camera_id))
             else:
-                # ``upsert_recording`` never writes the class: only a verified
-                # import does, when it creates the row.
-                self.upsert_recording(**{
-                    field: value for field, value in recording_context.items()
-                    if field != INTAKE_CLASS_COLUMN
-                })
+                self.upsert_recording(**self.without_intake_class(recording_context))
         self.upsert_provenance(
             dataset_id,
             provenance=provenance,
@@ -6718,9 +6650,8 @@ class Registry(
                 snapshot_source=snapshot_source,
                 require_existing_recording=authoritative_current_source,
             )
-            self.replace_recording_fish_resolutions(dataset_id, [] if external_recording else (
-                extract_recording_fish_resolution_rows(
-                    root, recording_id=recording_id, updated_utc=_utc_now())))
+            self.replace_recording_fish_resolutions(dataset_id, [] if external else (
+                extract_recording_fish_resolution_rows(root, recording_id=recording_id, updated_utc=_utc_now())))
         self.replace_detection_sources(dataset_id, _build_detection_source_records(root))
         acquisition_rows = _extract_acquisition_video_stream_rows(
             root, zarr_path=zarr_path, recording_id=recording_id, zarr_use=zarr_use

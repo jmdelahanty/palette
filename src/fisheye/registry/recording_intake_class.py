@@ -103,6 +103,24 @@ EXTERNAL_RECORDING_CONTEXT_FIELDS: Final = frozenset(
     }
 )
 
+# What the registry's projection reads about the acquisition and writes to
+# ``provenance``, and the other Orange did not record: every camera setting
+# (the keys of ``extractors.snapshot_camera.camera_provenance_fields``) and
+# the dish. Written as NULL for an external recording.
+EXTERNAL_UNRECORDED_ACQUISITION_FIELDS: Final[Tuple[str, ...]] = (
+    "exposure",
+    "exposure_unit",
+    "gain",
+    "frame_rate",
+    "pixel_format",
+    "binning",
+    "adc",
+    "camera_model",
+    "camera_serial",
+    "camera_metadata_json",
+    "dish_design",
+)
+
 VALUE_INSERT_TRIGGER: Final = "recordings_reject_unknown_intake_class_insert"
 VALUE_UPDATE_TRIGGER: Final = "recordings_reject_unknown_intake_class_update"
 IMMUTABILITY_TRIGGER: Final = "recordings_reject_intake_class_change"
@@ -247,6 +265,7 @@ __all__ = [
     "DUPLICATE_FRAME_TABLE_TRIGGER",
     "DUPLICATE_FRAME_TABLE_TRIGGER_SQL",
     "EXTERNAL_RECORDING_CONTEXT_FIELDS",
+    "EXTERNAL_UNRECORDED_ACQUISITION_FIELDS",
     "EXTERNAL_UNSEALED_INTAKE_CLASS",
     "FRAME_TABLE_SHA256_JSON_PATH",
     "IDENTITY_BOUND_MESSAGE",
