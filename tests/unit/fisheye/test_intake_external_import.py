@@ -1391,9 +1391,14 @@ def _names_used(path: Path) -> set[str]:
 
 
 def test_only_the_external_import_calls_the_external_owner_functions() -> None:
-    """The clock loader for a producer profile, the session id mint and the
-    external receipt producer id are used by their owner module and by
-    ``fisheye.intake.external_import`` only: no other module can publish an
+    """The session id mint is used by its owner module and by
+    ``fisheye.intake.external_import`` only. The clock loader for a producer
+    profile and the external receipt producer id have one more reader since
+    rollout step 4b: the registry's import verifier
+    (``registry/recording_identity_authority.py``), which rebuilds the clock
+    source of an external recording from its frame table and tells an external
+    receipt from a sealed one. That module publishes no clock and no receipt,
+    so it is still true that no module but the importer can publish an
     external clock, mint an external identity or issue an external receipt."""
 
     owners = {
@@ -1403,13 +1408,22 @@ def test_only_the_external_import_calls_the_external_owner_functions() -> None:
     }
     package = REPO / "src" / "fisheye"
     importer = "intake/external_import.py"
+    verifier = "registry/recording_identity_authority.py"
     users: dict[str, set[str]] = {name: set() for name in owners}
     for path in package.rglob("*.py"):
         used = _names_used(path)
         for name in owners:
             if name in used:
                 users[name].add(path.relative_to(package).as_posix())
-    assert users == {name: {owner, importer} for name, owner in owners.items()}
+    assert users == {
+        "load_external_acquisition_frame_clock_source": {
+            owners["load_external_acquisition_frame_clock_source"], importer, verifier,
+        },
+        "minted_session_id": {owners["minted_session_id"], importer},
+        "EXTERNAL_RECORDING_IMPORT_PRODUCER_ID": {
+            owners["EXTERNAL_RECORDING_IMPORT_PRODUCER_ID"], importer, verifier,
+        },
+    }
 
     # The receipt publisher has the two importers as its only callers.
     publishers = {
@@ -1421,6 +1435,10 @@ def test_only_the_external_import_calls_the_external_owner_functions() -> None:
         "shared/recording_import_receipt.py",
         "utils/import_recording_analysis.py",
         importer,
+    }
+    # The verifier reads; it names no publisher of a clock or a receipt.
+    assert not {
+        name for name in _names_used(package / verifier) if name.startswith("publish_")
     }
 
 
