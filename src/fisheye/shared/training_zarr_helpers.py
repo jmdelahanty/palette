@@ -352,6 +352,34 @@ def check_split_by_recording(
 ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY = "rows_left_out_for_unnamed_pixels"
 
 
+# ``training_export`` key of a merged export with a source whose crop run the
+# crop pixel reader refused (``crop_consumer.CropRunDeclaredStateRefusal``): the
+# rows without a named pixel format could not be told, and nothing was left
+# out for that source.  One entry per such source
+# (:func:`crop_pixel_naming_not_judged_record`).  Absent when there is none.
+CROP_PIXEL_NAMING_NOT_JUDGED_KEY = "sources_whose_crop_pixel_naming_could_not_be_judged"
+
+
+def crop_pixel_naming_not_judged_record(
+    *, source_index: int, source_crop_run: str, rule: str, reason: str
+) -> Dict[str, Any]:
+    """One source's entry of ``training_export[CROP_PIXEL_NAMING_NOT_JUDGED_KEY]``.
+
+    ``rule`` is the rule that could not be applied
+    (``crop_run_rows_excluded_for_unnamed_pixels``'s) and ``reason`` the
+    reader's refusal, word for word.  Every row of the source the export
+    would otherwise write is written.
+    """
+
+    return {
+        "source_index": int(source_index),
+        "source_crop_run": str(source_crop_run),
+        "rule": str(rule),
+        "outcome": "not_judged_every_row_exported",
+        "reason": str(reason),
+    }
+
+
 def rows_left_out_record(
     *,
     source_index: int,

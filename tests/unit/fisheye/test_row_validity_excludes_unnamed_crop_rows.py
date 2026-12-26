@@ -498,7 +498,15 @@ def test_a_v3_shaped_seed_on_a_crop_run_with_fallback_rows_still_loses_them(tmp_
     assert bool(sv.refined_run_row_validity_terms(store, RUN).valid[UNNAMED[0], BODY])
 
 
-def test_what_the_crop_helper_refuses_is_not_caught(tmp_path) -> None:
+def test_a_crop_run_the_reader_refuses_stops_a_v4_run_and_leaves_any_other_run_as_it_was(tmp_path) -> None:
+    """The reader's refusal of the crop run's declared state (2026-12-25).
+
+    A run from a v4 seed is refused, as when its crop run cannot be resolved.
+    Any other run keeps the result it had before the rule: its pixel naming
+    cannot be judged, nothing is excluded, and the exclusion says so with the
+    reader's own text. (Before, every run raised the helper's error.)
+    """
+
     store = _hybrid_seeded(tmp_path)
     _editable(store)
     _unseeded_editable(store)
@@ -507,13 +515,19 @@ def test_what_the_crop_helper_refuses_is_not_caught(tmp_path) -> None:
     crop.create_array("pixel_source_codes", data=np.zeros((ROWS - 1,), dtype=np.uint8))
     with pytest.raises(ValueError, match="per-row arrays differ in length") as from_helper:
         crop_run_rows_excluded_for_unnamed_pixels(_open(store)["crop_runs"][fx.CROP_RUN], run_id=fx.CROP_RUN)
-    for run in (RUN, "refined_older"):
-        with pytest.raises(ValueError, match="per-row arrays differ in length") as raised:
-            sv.refined_run_row_validity(store, run)
-        # The helper's own error, not a SeedValidityError.
-        assert type(raised.value) is type(from_helper.value) and isinstance(raised.value, ValueError)
-        assert not isinstance(raised.value, sv.SeedValidityError)
-        assert str(raised.value) == str(from_helper.value)
+    # The v4 editable run: refused, naming the run and carrying the reader's text.
+    with pytest.raises(sv.SeedValidityError, match="per-row arrays differ in length") as raised:
+        sv.refined_run_row_validity(store, RUN)
+    assert RUN in str(raised.value) and str(from_helper.value) in str(raised.value)
+    assert "cannot be judged" in str(raised.value) and raised.value.__cause__ is not None
+    assert type(raised.value.__cause__) is type(from_helper.value)
+    # A run that is not from a v4 seed: what it returned before the rule, and why nothing was judged.
+    assert sv.refined_run_row_validity(store, "refined_older") is None
+    exclusion = sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, "refined_older")
+    assert exclusion.excluded_row_count == 0 and not exclusion.excluded_rows.any()
+    assert exclusion.not_judged_reason == str(from_helper.value)
+    # Not the same outcome as a crop run that cannot be resolved.
+    assert exclusion.resolved and exclusion.not_resolved_reason is None and exclusion.record() == {}
 
 
 def test_the_store_the_caller_opened_is_not_changed_by_the_read(tmp_path) -> None:

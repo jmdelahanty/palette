@@ -1442,6 +1442,20 @@ def _guard_case(tmp_path: Path, case: str) -> tuple[list[Path], dict]:
         _editable(store)
         _approve_all(store)
         return [store], seeded_options
+    if case in ("crop_run_refused_for_its_contract", "crop_run_refused_for_its_manifest"):
+        # A crop run whose declared state the pixel reader refuses (as on real July 2026 runs):
+        # the run is not from a v4 seed, so it is exported, and what the reader asked before
+        # it refused, and what the refusal then asked of the mask run, must be in the record.
+        from tests.unit.fisheye.test_crop_run_rows_excluded_for_unnamed_pixels import (
+            crop_video_run_with_a_contract_of_another_shape_attrs,
+            run_manifest_of_another_schema,
+        )
+
+        store = refined_store()
+        _open(store, "r+")[CROP].attrs.update(
+            crop_video_run_with_a_contract_of_another_shape_attrs() if case.endswith("contract")
+            else {"run_manifest": run_manifest_of_another_schema("crop_001")})
+        return [store], REFINED_OPTIONS
     if case == "selection":
         return list(rx.reviewed_stores(tmp_path).values()), selection_options
     if case == "selection_marked":
@@ -1455,7 +1469,8 @@ def _guard_case(tmp_path: Path, case: str) -> tuple[list[Path], dict]:
 
 GUARD_CASES = ["raw_latest", "refined_dense", "refined_union", "refined_unapproved", "seeded_editable", "seed_run",
                "rle", "bitpacked", "export_as_source", "seeded_marked", "unseeded_marked", "provenance", "selection",
-               "selection_marked", "crop_run_named_by_row"]
+               "selection_marked", "crop_run_named_by_row", "crop_run_refused_for_its_contract",
+               "crop_run_refused_for_its_manifest"]
 # Paths the export looks for in a source run that decide nothing in that case, with why.
 # Anything else it looks for and does not find must be in the record's ``absent``.
 UNDECIDING_LOOKUPS = {

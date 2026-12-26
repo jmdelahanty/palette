@@ -32,6 +32,7 @@ from fisheye.shared.subject_mask_seed_validity import (
 # own target_valid_channels is true.
 SOURCE_TARGET_VALID_RULE = "supervised_only_where_source_target_valid_channels"
 from fisheye.shared.training_zarr_helpers import (
+    CROP_PIXEL_NAMING_NOT_JUDGED_KEY,
     RECORDING_RULE,
     ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY,
     SPLIT_STRATEGY_BY_RECORDING,
@@ -39,6 +40,7 @@ from fisheye.shared.training_zarr_helpers import (
     SPLIT_STRATEGY_GLOBAL_RANDOM,
     json_dict as _json_dict,
     json_list as _json_list,
+    crop_pixel_naming_not_judged_record,
     make_split_indices as _make_split_indices,
     recording_of_store,
     resolve_source_dataset_id as _resolve_source_dataset_id,
@@ -428,6 +430,10 @@ class SubjectResolvedSource:
     source_rows: Optional[np.ndarray] = None
     # The exclusion those rows come from; None when no row is left out.
     rows_left_out: Optional[UnnamedCropRowExclusion] = None
+    # Set when the crop pixel reader refused the crop run, so that its rows
+    # without a named format could not be told and every row is exported: the
+    # exclusion, whose ``not_judged_reason`` is the reader's text. None otherwise.
+    pixel_naming_not_judged: Optional[UnnamedCropRowExclusion] = None
 
 
 def _exported_rows(source: Any) -> List[int]:
@@ -689,6 +695,9 @@ def _resolve_source_spec(
         ),
         source_rows=source_rows,
         rows_left_out=row_validity.exclusion if source_rows is not None else None,
+        pixel_naming_not_judged=(
+            row_validity.exclusion if row_validity.exclusion.not_judged_reason is not None else None
+        ),
     )
 
 
@@ -1577,6 +1586,7 @@ def export_merged_subject_mask_training_zarr_from_sources(
 
     source_digest_records: List[Dict[str, Any]] = []
     rows_left_out_records: List[Dict[str, Any]] = []
+    not_judged_records: List[Dict[str, Any]] = []
     for source_idx, source in enumerate(resolved_sources):
         count = int(source.row_count)
         row_slice = slice(offset, offset + count)
@@ -1696,6 +1706,13 @@ def export_merged_subject_mask_training_zarr_from_sources(
                 },
             )
         )
+        if source.pixel_naming_not_judged is not None:
+            not_judged_records.append(crop_pixel_naming_not_judged_record(
+                source_index=source_idx,
+                source_crop_run=str(source.crop_run),
+                rule=str(source.pixel_naming_not_judged.crop_rule),
+                reason=str(source.pixel_naming_not_judged.not_judged_reason),
+            ))
         if source.rows_left_out is not None:
             # Every stored row of a mask run is a row of the export, so every excluded row is left out.
             excluded_rows = np.asarray(source.rows_left_out.crop_excluded_rows, dtype=np.bool_)
@@ -1855,6 +1872,11 @@ def export_merged_subject_mask_training_zarr_from_sources(
     # named format, so other exports are unchanged.
     if rows_left_out_records:
         training_export[ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY] = rows_left_out_records
+    # Written only when the crop pixel reader refused a source's crop run (a run
+    # that is not from a v4 seed: one that is, is refused), so other exports are
+    # unchanged. Such a source exports every row, as before the rule existed.
+    if not_judged_records:
+        training_export[CROP_PIXEL_NAMING_NOT_JUDGED_KEY] = not_judged_records
     # The 2026-12-23 options write their records only when asked for.
     if recording_split is not None:
         training_export.pop("split_seed", None)

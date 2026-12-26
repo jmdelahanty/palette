@@ -26,14 +26,28 @@ from fisheye.shared import subject_mask_seed_validity as sv
 from fisheye.shared import training_export_source_digest as sd
 from fisheye.shared.training_selection_digest import EXPORT_SOURCE_DIGESTS_KEY
 from fisheye.shared.training_zarr_helpers import ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY
-from fisheye.shared.zarr.crop_consumer import CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE
+from fisheye.shared.zarr.crop_consumer import (
+    CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE,
+    CropRunDeclaredStateRefusal,
+    crop_run_rows_excluded_for_unnamed_pixels,
+)
 from fisheye.utils import check_training_export_source_digests as check
 from fisheye.utils import export_keypoint_training_zarr as keypoint_export
 from fisheye.utils import export_subject_mask_training_zarr as mask_export
 from tests.unit.fisheye import _promptable_seed_fixtures as fx
+from tests.unit.fisheye.test_crop_run_rows_excluded_for_unnamed_pixels import (
+    CROP_VIDEO_CONTRACT_REFUSAL,
+    OTHER_SCHEMA_MANIFEST_REFUSAL,
+    crop_video_run_with_a_contract_of_another_shape_attrs,
+    run_manifest_of_another_schema,
+)
 from tests.unit.fisheye.test_export_keypoint_training_zarr import THREE_POINT_SKELETON, _write_source_pose_zarr
 from tests.unit.fisheye.test_export_subject_mask_seed_validity import _approve_all, _editable
-from tests.unit.fisheye.test_row_validity_excludes_unnamed_crop_rows import _draw, _hybrid_seeded
+from tests.unit.fisheye.test_export_subject_mask_training_zarr import (
+    _write_refined_subject_source,
+    _write_source_subject_zarr,
+)
+from tests.unit.fisheye.test_row_validity_excludes_unnamed_crop_rows import _draw, _hybrid_seeded, _make_v3
 from tests.unit.fisheye.test_subject_mask_marked_absent import _unseeded_editable
 from tests.unit.fisheye.test_subject_mask_seed_row_naming import NAMED, ROWS, UNNAMED, _hybrid_store, _sealed, _seed
 from tests.unit.fisheye.training_acquisition_crop_store_fixture import build_acquisition_crop_training_store
@@ -621,3 +635,247 @@ def test_a_keypoint_source_whose_crop_run_cannot_be_named_by_row_is_asked_one_th
     # The crop run becomes one that can be named by row: the attribute that says so was recorded.
     _open(plain, "r+")[crop].attrs["training_materialization_provider"] = "sampled_acquisition_crop_video_hybrid"
     assert _statuses(out) == ["images_changed"]
+
+
+# --- a crop run the pixel reader refuses: its naming cannot be judged ------------------
+
+# The two refusals the reader gives on real July 2026 crop runs, reproduced on fixtures
+# with made-up values (tests/unit/fisheye/test_crop_run_rows_excluded_for_unnamed_pixels.py).
+REFUSED_CROP_RUNS = {
+    "crop-video contract of another shape": (
+        lambda run_id: crop_video_run_with_a_contract_of_another_shape_attrs(), CROP_VIDEO_CONTRACT_REFUSAL),
+    "run_manifest of another schema": (
+        lambda run_id: {"run_manifest": run_manifest_of_another_schema(run_id)}, OTHER_SCHEMA_MANIFEST_REFUSAL),
+}
+NOT_JUDGED_KEY = "sources_whose_crop_pixel_naming_could_not_be_judged"
+PLAIN_CROP = "crop_runs/crop_001"
+PLAIN_REFINED = "refined_subject_masks_runs/refined_subject_masks_001"
+
+
+def _plain_reviewed(path: Path) -> Path:
+    """A reviewed run that was never seeded, on a crop run made before pixel formats were named."""
+
+    _write_source_subject_zarr(path, dataset_id="ds_plain", session_uuid="ds_plain",
+                               include_body=True, include_swim_bladder=True)
+    _write_refined_subject_source(path)
+    rng = np.random.default_rng(3)
+    root = _open(path, "r+")
+    root[f"{PLAIN_CROP}/roi_images"][:] = rng.integers(0, 255, size=(4, 16, 16), dtype=np.uint8)
+    root[f"{PLAIN_REFINED}/masks_roi"][:] = rng.integers(0, 2, size=(4, 4, 16, 16), dtype=np.uint8)
+    return path
+
+
+def _plain_export(store: Path, out: Path) -> Path:
+    return _mask_export(store, out, run="refined_subject_masks_001")
+
+
+def _refuse(store: Path, crop: str, name: str) -> str:
+    """Give the crop run the declared state the reader refuses; return the refusal it then raises."""
+
+    attrs, text = REFUSED_CROP_RUNS[name]
+    _open(store, "r+")[crop].attrs.update(attrs(crop.rpartition("/")[2]))
+    with pytest.raises(CropRunDeclaredStateRefusal) as raised:
+        crop_run_rows_excluded_for_unnamed_pixels(_open(store)[crop], run_id=crop.rpartition("/")[2])
+    assert str(raised.value).startswith(text)
+    return str(raised.value)
+
+
+def _content(out: Path) -> dict:
+    """Every array of an export (dtype, shape, values) and every attribute but what differs by construction."""
+
+    root = _open(out)
+    arrays = {name: (array.dtype.str, tuple(array.shape), np.asarray(array[...]).tolist())
+              for name, array in _arrays(root)}
+    training_export = {key: value for key, value in dict(root.attrs["training_export"]).items()
+                       if key not in ("created_at_utc", sd.SOURCE_RUN_DIGESTS_KEY, NOT_JUDGED_KEY)}
+    return {"arrays": arrays, "training_export": training_export}
+
+
+@pytest.mark.parametrize("name", sorted(REFUSED_CROP_RUNS))
+def test_a_run_not_from_a_v4_seed_exports_as_before_and_the_set_says_its_naming_was_not_judged(
+    tmp_path: Path, name: str
+) -> None:
+    store = _plain_reviewed(tmp_path / "plain.zarr")
+    before = _plain_export(store, tmp_path / "before.zarr")
+    assert NOT_JUDGED_KEY not in _training_export(before)
+    reason = _refuse(store, PLAIN_CROP, name)
+
+    out = _plain_export(store, tmp_path / "out.zarr")
+    # Every array and every other attribute is what the same store exported before its crop
+    # run was in that state (against origin/main: the preservation comparison).
+    assert _content(out) == _content(before)
+    assert int(_open(out)["source_index/source_roi_idx"].shape[0]) == 4
+    training_export = _training_export(out)
+    assert training_export[NOT_JUDGED_KEY] == [{
+        "source_index": 0, "source_crop_run": "crop_001", "rule": CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE,
+        "outcome": "not_judged_every_row_exported", "reason": reason,
+    }]
+    assert ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY not in training_export and "seed_validity" not in training_export
+    (record,) = training_export[sd.SOURCE_RUN_DIGESTS_KEY]["sources"]
+    assert record["row_validity_rule"] is None
+    # The part digests are those of the export made before: no array was added.
+    (earlier,) = _training_export(before)[sd.SOURCE_RUN_DIGESTS_KEY]["sources"]
+    for part in sd.PARTS:
+        assert record[part]["sha256"] == earlier[part]["sha256"] and record[part]["arrays"] == earlier[part]["arrays"]
+
+
+@pytest.mark.parametrize("name", sorted(REFUSED_CROP_RUNS))
+def test_the_check_reads_a_refused_crop_run_as_changed_once_it_is_repaired(tmp_path: Path, name: str, capsys) -> None:
+    """What the reader asked before it refused is recorded, the attribute it refused on included."""
+
+    store = _plain_reviewed(tmp_path / "plain.zarr")
+    _refuse(store, PLAIN_CROP, name)
+    out = _plain_export(store, tmp_path / "out.zarr")
+    (record,) = _training_export(out)[sd.SOURCE_RUN_DIGESTS_KEY]["sources"]
+    refused_on = "roi_pixel_contract" if name.startswith("crop-video") else "run_manifest"
+    for part in sd.PARTS:
+        entry = next(e for e in record[part]["attributes"] if (e["path"], e["name"]) == (PLAIN_CROP, refused_on))
+        assert entry["present"] is True
+    assert _statuses(out) == ["unchanged"] and check.main(["--export", str(out)]) == 0
+    capsys.readouterr()
+    # The crop run's metadata is repaired: a re-export could now judge its rows.
+    crop = _open(store, "r+")[PLAIN_CROP]
+    for attribute in ("roi_pixel_contract", "roi_pixel_contract_name", "run_manifest"):
+        if attribute in crop.attrs:
+            del crop.attrs[attribute]
+    crop_run_rows_excluded_for_unnamed_pixels(_open(store)[PLAIN_CROP], run_id="crop_001")  # no longer refused
+    assert check.main(["--export", str(out)]) != 0
+    assert "unchanged" not in capsys.readouterr().out.splitlines()[-1]
+    assert _statuses(out) == ["labels_and_images_changed"]
+
+
+@pytest.mark.parametrize("name", sorted(REFUSED_CROP_RUNS))
+def test_readers_outside_the_export_get_what_they_got_for_a_run_not_from_a_v4_seed(tmp_path: Path, name: str) -> None:
+    from fisheye.training import native_mask_tail_review as native
+
+    # A reviewed run that was never seeded: unrestricted before the rule, and still.
+    store = _plain_reviewed(tmp_path / "plain.zarr")
+    reason = _refuse(store, PLAIN_CROP, name)
+    labels = ["subject_body", "eye_left", "eye_right", "swim_bladder"]
+    group = _open(store)[PLAIN_REFINED]
+    kwargs = dict(stage_group="refined_subject_masks_runs", mask_labels=labels, rows=4, label="plain")
+    assert sv.refined_run_row_validity(store, "refined_subject_masks_001") is None
+    assert sv.training_row_validity(group, **kwargs) is None
+    detail = sv.training_row_validity_detail(group, **kwargs)
+    assert detail.valid is None and detail.written is None
+    assert detail.export_rule(None) == sv.EXPORT_RULE == sv.validity_export_rule(None)
+    exclusion = detail.exclusion
+    assert (exclusion.excluded_row_count, exclusion.not_judged_reason) == (0, reason)
+    assert exclusion.resolved and exclusion.not_resolved_reason is None and exclusion.record() == {}
+
+    # A run with seed validity whose seed is not a v4 seed: its written validity, the same rule
+    # name, and the same keypoint-from-masks supervision record as without the refusal.
+    seeded = _hybrid_seeded(tmp_path / "seeded")
+    _editable(seeded)
+    _make_v3(seeded)
+    seeded_group = lambda: _open(seeded)[REFINED]  # noqa: E731
+    seeded_kwargs = dict(stage_group="refined_subject_masks_runs", mask_labels=labels, rows=ROWS, label="seeded")
+    written = sv.refined_run_row_validity_terms(seeded, RUN).valid
+    supervised_before, record_before = native._mask_supervision(seeded_group(), labels, ROWS, keep_partial=True)
+    assert not sv.refined_run_row_validity(seeded, RUN)[UNNAMED].any()  # judged: the fallback rows are excluded
+    _refuse(seeded, CROP, name)
+    np.testing.assert_array_equal(sv.refined_run_row_validity(seeded, RUN), written)
+    detail = sv.training_row_validity_detail(seeded_group(), **seeded_kwargs)
+    np.testing.assert_array_equal(detail.valid, written)
+    assert detail.valid is detail.written and detail.export_rule(None) == sv.EXPORT_RULE
+    supervised, record = native._mask_supervision(seeded_group(), labels, ROWS, keep_partial=True)
+    assert set(record) == {"rule", "seed_validity", "seed_valid_sha256", "edit_applied_sha256"}
+    assert record["rule"] == native.SEED_SUPERVISION_RULE
+    assert {key: record[key] for key in ("seed_validity", "seed_valid_sha256", "edit_applied_sha256")} == {
+        key: record_before[key] for key in ("seed_validity", "seed_valid_sha256", "edit_applied_sha256")}
+    np.testing.assert_array_equal(supervised, written)
+    assert supervised_before.shape == supervised.shape
+
+
+@pytest.mark.parametrize("name", sorted(REFUSED_CROP_RUNS))
+def test_a_run_from_a_v4_seed_is_refused_by_validity_and_by_the_export_when_its_crop_run_is_refused(
+    tmp_path: Path, name: str
+) -> None:
+    store = _reviewed_hybrid(tmp_path)
+    reason = _refuse(store, CROP, name)
+    for refuse in (
+        lambda: sv.refined_run_row_validity(store, RUN),
+        lambda: sv.training_row_validity(
+            _open(store)["subject_mask_runs/seed_001"], stage_group="subject_mask_runs",
+            mask_labels=["subject_body", "eye_left", "eye_right", "swim_bladder"], rows=ROWS,
+            label="rec_training.zarr: subject_mask_runs/seed_001"),
+    ):
+        with pytest.raises(sv.SeedValidityError, match="cannot be judged") as raised:
+            refuse()
+        assert reason in str(raised.value) and "promptable_subject_mask_seed_v4" in str(raised.value)
+        assert isinstance(raised.value.__cause__, CropRunDeclaredStateRefusal)
+    with pytest.raises(ValueError, match="cannot be judged") as raised:
+        _mask_export(store, tmp_path / "out.zarr")
+    # The export names the store and the run, and gives the reader's reason.
+    assert f"rec_training.zarr: {REFINED}" in str(raised.value) and reason in str(raised.value)
+    assert not (tmp_path / "out.zarr" / "zarr.json").exists() or "training_export" not in dict(
+        _open(tmp_path / "out.zarr").attrs)
+
+
+def test_an_error_of_the_reader_that_is_not_a_refusal_of_the_run_is_not_caught(tmp_path: Path, monkeypatch) -> None:
+    """Only the reader's refusal of the run's declared state lets a run go on: nothing wider."""
+
+    from fisheye.shared.zarr import crop_consumer
+
+    store = _plain_reviewed(tmp_path / "plain.zarr")
+    for error in (ValueError("a wrong argument"), AssertionError("an internal inconsistency"),
+                  OSError("a chunk that cannot be read"), TypeError("a programming error")):
+        def raising(*_args, _error=error, **_kwargs):
+            raise _error
+
+        with monkeypatch.context() as patched:
+            patched.setattr(crop_consumer, "crop_run_rows_excluded_for_unnamed_pixels", raising)
+            with pytest.raises(type(error), match=str(error)):
+                sv.refined_run_row_validity(store, "refined_subject_masks_001")
+            with pytest.raises(type(error), match=str(error)):
+                _plain_export(store, tmp_path / "out.zarr")
+
+
+def test_the_keypoint_export_does_not_ask_a_refused_crop_run_that_is_not_a_hybrid_run(tmp_path: Path) -> None:
+    """The crop-video runs the reader refuses are not of the acquisition-hybrid provider: nothing is asked."""
+
+    plain = tmp_path / "plain.zarr"
+    _write_source_pose_zarr(plain, skeleton_id="pose_skel_shared")
+    manifest = {
+        "input_format": "gray", "source_type": "refined", "set_id": "pose_plain_v001",
+        "pose_schema": {"kpt_shape": [3, 3], "skeleton": THREE_POINT_SKELETON},
+        "datasets": [{
+            "name": "plain", "dataset_id": "plain_ds", "recording_id": "recording_plain",
+            "leakage_group": {"id": "recording:recording_plain", "source": "recording_fallback"},
+            "zarr_path": str(plain), "input_format": "gray", "source_crop_run": "crop_pose_001",
+            "keypoint_run": "kp_pose_001",
+        }],
+    }
+    before, _result = _keypoint_export(tmp_path, manifest, name="before.zarr")
+    crop = "crop_runs/crop_pose_001"
+    _refuse(plain, crop, "crop-video contract of another shape")
+    out, result = _keypoint_export(tmp_path, manifest)
+    assert result.total_samples == 3 and result.source_specs[0].rows_left_out is None
+    assert result.source_specs[0].roi_pixel_contract_name == "orange_mono_pynvvc_luma_uint8_v1"
+    training_export = _training_export(out)
+    assert NOT_JUDGED_KEY not in training_export and ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY not in training_export
+    (record,) = training_export[sd.SOURCE_RUN_DIGESTS_KEY]["sources"]
+    (earlier,) = _training_export(before)[sd.SOURCE_RUN_DIGESTS_KEY]["sources"]
+    # The same reads as before: the attributes of the pixel contract, with their new values.
+    for part in sd.PARTS:
+        assert [(e["path"], e["name"]) for e in record[part]["attributes"]] == [
+            (e["path"], e["name"]) for e in earlier[part]["attributes"]]
+        assert record[part]["absent"] == earlier[part]["absent"] and record[part]["sha256"] == earlier[part]["sha256"]
+
+
+def test_the_keypoint_export_refuses_a_hybrid_crop_run_whose_manifest_the_reader_refuses(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Refused where the pixel contract is resolved, before any row is chosen.
+
+    origin/main refuses such a source too, by another message ("Crop run_id
+    must be one exact nonempty group name"), so no keypoint export that
+    main makes is lost; the not-judged rule of the mask export is not
+    applied here.
+    """
+
+    built, manifest = _keypoint_source(tmp_path, monkeypatch, success=[True, True, True])
+    crop = f"crop_runs/{built.crop_run}"
+    _refuse(built.store, crop, "run_manifest of another schema")
+    with pytest.raises(CropRunDeclaredStateRefusal, match="Invalid crop run_manifest"):
+        _keypoint_export(tmp_path, manifest)

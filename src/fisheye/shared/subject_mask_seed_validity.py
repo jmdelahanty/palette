@@ -533,6 +533,14 @@ class UnnamedCropRowExclusion:
     ``not_resolved_reason`` says why (and nothing is excluded: only a run that
     is not from a ``SEED_METHOD_NAMED_BY_ROW`` seed gets here, the others are
     refused).
+
+    ``not_judged_reason`` is a different outcome: the crop run was found and
+    read, and the crop pixel reader refused what the run declares about
+    itself (``crop_consumer.CropRunDeclaredStateRefusal``), so which of its
+    rows are named cannot be judged. The reason is the reader's own text.
+    Nothing is excluded then either, for the same runs only: a run from a
+    ``SEED_METHOD_NAMED_BY_ROW`` seed is refused. ``resolved`` is true and
+    ``not_resolved_reason`` is ``None`` in that case.
     """
 
     excluded_rows: np.ndarray
@@ -547,6 +555,8 @@ class UnnamedCropRowExclusion:
     # mask run's row order. For a reader that takes pixels by crop row (the
     # merged export pairs mask row ``i`` with crop row ``i``).
     crop_excluded_rows: Optional[np.ndarray] = None
+    # Set when the crop pixel reader refused the crop run's declared state (see above).
+    not_judged_reason: Optional[str] = None
 
     def record(self) -> dict[str, Any]:
         """What a reader records beside its rule; empty when no row is excluded."""
@@ -581,10 +591,12 @@ class TrainingRowValidity:
 
 
 def _nothing_excluded(rows: int, *, crop_run: Optional[str] = None, reason: Optional[str] = None,
-                      crop_rule: Optional[str] = None) -> UnnamedCropRowExclusion:
+                      crop_rule: Optional[str] = None,
+                      not_judged_reason: Optional[str] = None) -> UnnamedCropRowExclusion:
     return UnnamedCropRowExclusion(
         excluded_rows=np.zeros((int(rows),), dtype=bool), excluded_row_count=0, excluded_row_reasons={},
         crop_run=crop_run, crop_rule=crop_rule, resolved=reason is None, not_resolved_reason=reason,
+        not_judged_reason=not_judged_reason,
     )
 
 
@@ -720,9 +732,10 @@ def rows_excluded_for_unnamed_crop_pixels(
     ``refined_subject_masks_runs`` (any other ``stage_group`` excludes
     nothing). The crop run is the one the run names in ``source_crop_run``,
     under the same store root; the excluded rows are
-    ``crop_consumer.crop_run_rows_excluded_for_unnamed_pixels`` of it, whose
-    errors are not caught. Seed reasons are not read. A crop run with no
-    named row excludes nothing.
+    ``crop_consumer.crop_run_rows_excluded_for_unnamed_pixels`` of it. Of its
+    errors only the reader's refusal of the crop run's declared state is
+    handled (below); any other is raised as it is. Seed reasons are not
+    read. A crop run with no named row excludes nothing.
 
     When the crop run cannot be resolved (no ``source_crop_run``, the store
     root cannot be found from the group, the crop run is absent, or its
@@ -730,6 +743,19 @@ def rows_excluded_for_unnamed_crop_pixels(
     ``SEED_METHOD_NAMED_BY_ROW`` seed or was made from one is refused
     (``SeedValidityError``); any other run excludes nothing and says why in
     ``not_resolved_reason``.
+
+    When the crop run resolves and the crop pixel reader refuses what it
+    declares about itself (``crop_consumer.CropRunDeclaredStateRefusal``: a
+    declared pixel contract that contradicts its source profile, a
+    ``run_manifest`` of another schema, ...), its pixel naming cannot be
+    judged. The same two cases apply: a run that is a
+    ``SEED_METHOD_NAMED_BY_ROW`` seed or was made from one is refused
+    (``SeedValidityError``, naming the run and carrying the reader's text);
+    any other run excludes nothing and carries the reader's text in
+    ``not_judged_reason``, which is kept apart from ``not_resolved_reason``.
+    Crop runs written before pixel formats were named can be in that state,
+    and their labels are used as before. No other error of the reader is
+    caught.
 
     ``reads`` (a view of the run, as for :func:`training_row_validity`) is
     told what is read of the mask run: ``source_crop_run``, and
@@ -751,14 +777,33 @@ def rows_excluded_for_unnamed_crop_pixels(
         crop_group, crop_run, reason = _crop_run_group_of(
             group, stage_group=str(stage_group), reads=reads, store_reads=store_reads)
     if crop_group is not None:
-        from fisheye.shared.zarr.crop_consumer import crop_run_rows_excluded_for_unnamed_pixels
+        from fisheye.shared.zarr.crop_consumer import (
+            CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE,
+            CropRunDeclaredStateRefusal,
+            crop_run_rows_excluded_for_unnamed_pixels,
+        )
 
         # The one read of the crop run. The helper notes what it reads itself, as it
         # reads it, in ``store_reads`` seen from the crop run.
-        found = crop_run_rows_excluded_for_unnamed_pixels(
-            crop_group, run_id=str(crop_run),
-            reads=store_reads.view(prefix=f"crop_runs/{crop_run}") if store_reads is not None else None,
-        )
+        try:
+            found = crop_run_rows_excluded_for_unnamed_pixels(
+                crop_group, run_id=str(crop_run),
+                reads=store_reads.view(prefix=f"crop_runs/{crop_run}") if store_reads is not None else None,
+            )
+        except CropRunDeclaredStateRefusal as refusal:
+            # The reader refuses what the crop run declares about itself, so which of
+            # its rows are named cannot be judged. Only this type is caught: a wrong
+            # argument, an internal inconsistency or a read error is raised as it is.
+            if _made_from_a_seed_named_by_row(group, mask_labels, reads):
+                raise SeedValidityError(
+                    f"{label} comes from a {SEED_METHOD_NAMED_BY_ROW} mask seed but the pixel naming of "
+                    f"its crop run crop_runs/{crop_run} cannot be judged ({refusal}), so its rows without "
+                    "named crop pixels cannot be told from the others"
+                ) from refusal
+            return _nothing_excluded(
+                rows, crop_run=crop_run, crop_rule=CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE,
+                not_judged_reason=str(refusal),
+            )
         if not int(found["excluded_row_count"]):
             return _nothing_excluded(rows, crop_run=crop_run, crop_rule=str(found["rule"]))
         excluded = _mask_rows_excluded(

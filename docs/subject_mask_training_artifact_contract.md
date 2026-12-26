@@ -344,6 +344,14 @@ Required root attrs:
     exclusion suffix: no exported row is excluded. An export without such a
     source has no such key. See "unnamed rows stay out of merged training
     exports" in `docs/training_data_workflow.md`.
+  - `sources_whose_crop_pixel_naming_could_not_be_judged` (only when there
+    is such a source): one entry per source whose crop run the crop pixel
+    reader refused, so that its rows without a named pixel format could not
+    be told. Every row of the source is exported, as before the rule. The
+    entry holds `source_index`, `source_crop_run`, `rule`, `outcome`
+    (`not_judged_every_row_exported`) and `reason` (the reader's refusal,
+    word for word). A source from a `promptable_subject_mask_seed_v4` seed
+    in that state is refused instead.
 
 Required root groups:
 
