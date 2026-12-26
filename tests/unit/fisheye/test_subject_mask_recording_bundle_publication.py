@@ -22,7 +22,12 @@ from fisheye.analysis.subject_shape_storage import (
 )
 from fisheye.analysis.subject_shape_io import resolve_canonical_subject_shape_run
 from fisheye.analysis.tail_kinematics_runs import _resolve_tail_kinematics_sources
+from fisheye.analysis import subject_shape_runs as subject_shape_runs_module
 from fisheye.analysis.subject_shape_runs import write_subject_shape_run_group
+from fisheye.shared.mask_geometry import (
+    STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE,
+    STORED_POINT_CONVENTION_RASTER_INDEX,
+)
 from fisheye.analysis_workflows.materializers.subject_shape import (
     build_subject_shape_materialization_plan,
     materialize_subject_shape,
@@ -44,18 +49,22 @@ from fisheye.shared.subject_mask_crop_placement import (
     normalize_subject_mask_crop_placement,
 )
 from fisheye.shared.subject_shape_coordinate_publication import (
-    CANONICAL_SUBJECT_SHAPE_BUNDLE_METHOD,
+    CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_METHOD,
+    CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_PROFILE_ID,
+    CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_RUN_SCHEMA_VERSION,
     CANONICAL_SUBJECT_SHAPE_BUNDLE_PROFILE_ID,
-    CANONICAL_SUBJECT_SHAPE_BUNDLE_RUN_SCHEMA_VERSION,
     SUBJECT_SHAPE_BUNDLE_SOURCE_KIND,
     SUBJECT_SHAPE_SOURCE_BINDING_ATTR,
     SUBJECT_SHAPE_SOURCE_KIND_ATTR,
     SUBJECT_SHAPE_STORAGE_CANDIDATE_ATTR,
+    SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR,
     SubjectShapeCoordinatePublicationError,
     activate_subject_shape_coordinate_publication,
     load_completed_ineligible_subject_shape_coordinate_publication,
     load_persisted_subject_shape_coordinate_publication,
     selector_snapshot,
+    subject_shape_bundle_maintained_profile_record,
+    subject_shape_run_stored_point_convention,
 )
 from fisheye.shared.eye_geometry_source import resolve_eye_geometry_source
 from fisheye.shared.subject_mask_worker_receipt import (
@@ -1195,6 +1204,217 @@ def test_recording_bundle_signed_hybrid_rebase_is_explicit_and_fail_closed(
     )
 
 
+_SUBJECT_SHAPE_POINT_ARRAYS = frozenset(
+    {
+        "component_centroid_xy",
+        "body_frame/origin_xy",
+        "components/subject_body/centroid_xy",
+        "components/swim_bladder/centroid_xy",
+        "components/eye_left/centroid_xy",
+        "components/eye_right/centroid_xy",
+        "components/subject_body/snout_tip_xy",
+        "components/subject_body/centerline_xy",
+        "components/subject_body/head_endpoint_xy",
+        "components/subject_body/tail_tip_xy",
+        "components/subject_body/tail_base_xy",
+        "components/subject_body/bspline_control_points_xy",
+        "components/subject_body/bspline_sample_xy",
+        "components/subject_body/tail_sample_xy",
+        "components/swim_bladder/caudal_contour_point_xy",
+        "relations/eye_pair/midpoint_xy",
+    }
+)
+# Absolute tolerances: unit-vector components, and degrees.
+_SUBJECT_SHAPE_BODY_FRAME_DIRECTION_ARRAYS = {
+    "body_frame/forward_axis_xy": 1e-4,
+    "body_frame/left_axis_xy": 1e-4,
+    "body_frame/heading_deg": 5e-3,
+}
+_SUBJECT_SHAPE_ELLIPSE_ARRAYS = frozenset(
+    {
+        "components/swim_bladder/ellipse_params",
+        "components/eye_left/ellipse_params",
+        "components/eye_right/ellipse_params",
+    }
+)
+
+
+def _subject_shape_array_paths(group: Any, prefix: str = "") -> list[str]:
+    paths: list[str] = []
+    for name, node in group.members():
+        path = f"{prefix}{name}"
+        if isinstance(node, zarr.Array):
+            paths.append(path)
+        else:
+            paths.extend(_subject_shape_array_paths(node, f"{path}/"))
+    return sorted(paths)
+
+
+def _assert_half_pixel_crosswalk(
+    path: str,
+    raster: np.ndarray,
+    edge: np.ndarray,
+) -> int:
+    """Edge values equal raster values plus 0.5 px, to one float32 step."""
+
+    raster64 = np.asarray(raster, dtype=np.float64)
+    edge64 = np.asarray(edge, dtype=np.float64)
+    finite = np.isfinite(raster64)
+    np.testing.assert_array_equal(np.isfinite(edge64), finite, err_msg=path)
+    expected = raster64[finite] + 0.5
+    one_step = np.spacing(np.abs(expected).astype(np.float32)).astype(np.float64)
+    assert np.all(np.abs(edge64[finite] - expected) <= one_step), path
+    return int(np.count_nonzero(finite))
+
+
+def _assert_v12_run_still_loads_and_differs_by_the_half_pixel(
+    analysis: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    successor_run_name: str,
+) -> None:
+    """A v12 run stays a valid raster-index run beside its v13 successor.
+
+    The v12 run is made by the same producer with the v12 profile record put
+    back, which is how every stored v12 run was written before the successor.
+    """
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            subject_shape_runs_module,
+            "_BUNDLE_WRITE_PROFILE",
+            subject_shape_bundle_maintained_profile_record(),
+        )
+        result = materialize_subject_shape(
+            analysis,
+            scratch_root=tmp_path / "shape_bundle_v12_scratch",
+            refined_run=None,
+            subject_mask_bundle_id="bundle_coordinate_v4",
+            allow_inactive_subject_mask_bundle=True,
+            run_name="shape_bundle_v12_historical",
+            storage_profile=SUBJECT_SHAPE_ACCESS_AWARE_CANDIDATE_PROFILE_ID,
+            components=("subject_body", "swim_bladder", "eye_left", "eye_right"),
+            block_rows=2,
+            output_shard_rows=4,
+            execution_backend="serial_driver",
+            scheduler="single-threaded",
+            num_workers=1,
+            shard_copy_workers=1,
+            native_threads=1,
+            copy_backend="python",
+            apply=True,
+            check_capacity=False,
+        )
+    assert result["status"] == "complete"
+    root = zarr.open_group(str(analysis), mode="r", use_consolidated=False)
+    historical = root["analysis/subject_shape_runs/shape_bundle_v12_historical"]
+    successor = root[f"analysis/subject_shape_runs/{successor_run_name}"]
+    assert historical.attrs["schema_version"] == 5
+    assert historical.attrs["method"] == (
+        "subject_shape_from_recording_mask_bundle_v12"
+    )
+    assert historical.attrs["method_version"] == 12
+    assert SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR not in historical.attrs
+    assert (
+        historical.attrs[SUBJECT_SHAPE_STORAGE_CANDIDATE_ATTR]["logical_profile_id"]
+        == CANONICAL_SUBJECT_SHAPE_BUNDLE_PROFILE_ID
+    )
+    # The strict maintained loader still admits the v12 profile.
+    load_completed_ineligible_subject_shape_coordinate_publication(
+        root,
+        "analysis/subject_shape_runs/shape_bundle_v12_historical",
+        expected_publication_owner=historical.attrs[
+            "subject_shape_publication_owner_uuid"
+        ],
+    )
+    assert subject_shape_run_stored_point_convention(historical) == (
+        STORED_POINT_CONVENTION_RASTER_INDEX
+    )
+
+    # A run may not declare a ruler its method version does not store.
+    class _Attrs(dict):
+        pass
+
+    class _Run:
+        def __init__(self, attrs: Mapping[str, Any]) -> None:
+            self.attrs = _Attrs(attrs)
+
+    for source, forged in (
+        (
+            historical,
+            {
+                SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR: (
+                    STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE
+                )
+            },
+        ),
+        (
+            successor,
+            {
+                SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR: (
+                    STORED_POINT_CONVENTION_RASTER_INDEX
+                )
+            },
+        ),
+    ):
+        with pytest.raises(
+            SubjectShapeCoordinatePublicationError,
+            match="stored point convention",
+        ):
+            subject_shape_run_stored_point_convention(
+                _Run({**dict(source.attrs), **forged})
+            )
+    without_convention = dict(successor.attrs)
+    del without_convention[SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR]
+    with pytest.raises(
+        SubjectShapeCoordinatePublicationError,
+        match="stored point convention",
+    ):
+        subject_shape_run_stored_point_convention(_Run(without_convention))
+
+    paths = _subject_shape_array_paths(historical)
+    assert paths == _subject_shape_array_paths(successor)
+    assert _SUBJECT_SHAPE_POINT_ARRAYS | _SUBJECT_SHAPE_ELLIPSE_ARRAYS <= set(paths)
+    shifted_values: dict[str, int] = {}
+    for path in paths:
+        if path.startswith("coordinate_records/"):
+            continue
+        raster = np.asarray(historical[path][...])
+        edge = np.asarray(successor[path][...])
+        assert raster.shape == edge.shape and raster.dtype == edge.dtype, path
+        if path in _SUBJECT_SHAPE_POINT_ARRAYS:
+            shifted_values[path] = _assert_half_pixel_crosswalk(path, raster, edge)
+        elif path in _SUBJECT_SHAPE_ELLIPSE_ARRAYS:
+            shifted_values[path] = _assert_half_pixel_crosswalk(
+                path, raster[:, :2], edge[:, :2]
+            )
+            np.testing.assert_array_equal(raster[:, 2:], edge[:, 2:], err_msg=path)
+        elif path in _SUBJECT_SHAPE_BODY_FRAME_DIRECTION_ARRAYS:
+            # Derived from the stored, already shifted float32 centroids, so
+            # equal to float32 rounding rather than bit for bit.
+            np.testing.assert_array_equal(np.isfinite(raster), np.isfinite(edge), err_msg=path)
+            np.testing.assert_allclose(
+                edge,
+                raster,
+                rtol=0.0,
+                atol=_SUBJECT_SHAPE_BODY_FRAME_DIRECTION_ARRAYS[path],
+                equal_nan=True,
+                err_msg=path,
+            )
+        else:
+            # Boxes, lengths, ellipse sizes and angles, tangents, validity and
+            # reasons do not move: the successor changes point positions only.
+            np.testing.assert_array_equal(raster, edge, err_msg=path)
+    # The comparison must not be empty for any array.  The fixture's masks are
+    # too small for an ellipse fit, so ellipse centres are covered directly in
+    # test_subject_shape_runs.py instead.
+    assert {path for path, count in shifted_values.items() if count == 0} == set(
+        _SUBJECT_SHAPE_ELLIPSE_ARRAYS
+    )
+
+
+
 def test_recording_bundle_publishes_coordinate_bound_members_and_subject_shape_v5(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1513,22 +1733,39 @@ def test_recording_bundle_publishes_coordinate_bound_members_and_subject_shape_v
     } == selectors_before
     shape_run = mutable["analysis/subject_shape_runs/shape_bundle_v5"]
     assert shape_run.attrs["schema_version"] == (
-        CANONICAL_SUBJECT_SHAPE_BUNDLE_RUN_SCHEMA_VERSION
+        CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_RUN_SCHEMA_VERSION
     )
-    assert shape_run.attrs["method"] == CANONICAL_SUBJECT_SHAPE_BUNDLE_METHOD
+    assert shape_run.attrs["schema_version"] == 6
+    assert shape_run.attrs["method"] == CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_METHOD
+    assert shape_run.attrs["method"] == (
+        "subject_shape_from_recording_mask_bundle_v13"
+    )
+    assert shape_run.attrs["method_version"] == 13
+    assert shape_run.attrs[SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR] == (
+        STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE
+    )
+    assert subject_shape_run_stored_point_convention(shape_run) == (
+        STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE
+    )
     assert shape_run.attrs[SUBJECT_SHAPE_SOURCE_KIND_ATTR] == (
         SUBJECT_SHAPE_BUNDLE_SOURCE_KIND
     )
     assert shape_run.attrs["stage_selector_eligible"] is False
     assert (
         shape_run.attrs[SUBJECT_SHAPE_STORAGE_CANDIDATE_ATTR]["logical_profile_id"]
-        == CANONICAL_SUBJECT_SHAPE_BUNDLE_PROFILE_ID
+        == CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_PROFILE_ID
     )
     owner = shape_run.attrs["subject_shape_publication_owner_uuid"]
     publication = load_completed_ineligible_subject_shape_coordinate_publication(
         mutable,
         "analysis/subject_shape_runs/shape_bundle_v5",
         expected_publication_owner=owner,
+    )
+    _assert_v12_run_still_loads_and_differs_by_the_half_pixel(
+        analysis,
+        tmp_path,
+        monkeypatch,
+        successor_run_name="shape_bundle_v5",
     )
     assert publication.source_binding is not None
     assert publication.source_binding.record_sha256 == shape_source.source_digest

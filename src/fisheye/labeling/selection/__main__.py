@@ -97,6 +97,12 @@ def _empty_seed_rows(source_path: str, refined_run: str, component: str, rows: l
     return [row for row in rows if not bool(valid[row, 0])]
 
 
+ROWS_LEFT_OUT_REASON = (
+    "their crop pixels have no named format, so the model was not run on them and a mask "
+    "drawn on them could not be exported"
+)
+
+
 def _plan_masks(args: argparse.Namespace) -> int:
     output = Path(args.output).expanduser().resolve()
     tasks_output = (
@@ -115,6 +121,16 @@ def _plan_masks(args: argparse.Namespace) -> int:
     )
     source = open_mask_selection_source(args.source, args.subject_run)
     record = plan_mask_selection(source, policy)
+    selected_rows = [int(row["source_row"]) for row in record["rows"]]
+    rows_left_out: list[int] = []
+    if tasks_output is not None and args.refined_run:
+        from fisheye.segmentation.subject_mask_seed_validation import rows_without_named_crop_pixels
+        from fisheye.shared.zarr_helpers import open_zarr_group_direct
+
+        unnamed = set(rows_without_named_crop_pixels(
+            open_zarr_group_direct(str(record["source"]["path"]), mode="r"), args.refined_run
+        ))
+        rows_left_out = [row for row in selected_rows if row in unnamed]
     empty_seed_rows = None
     if args.split_empty_seed:
         if tasks_output is None or not args.refined_run:
@@ -123,7 +139,7 @@ def _plan_masks(args: argparse.Namespace) -> int:
             str(record["source"]["path"]),
             args.refined_run,
             str(record["component"]),
-            [int(row["source_row"]) for row in record["rows"]],
+            [row for row in selected_rows if row not in set(rows_left_out)],
         )
     manifest = (
         mask_task_manifest(
@@ -134,6 +150,8 @@ def _plan_masks(args: argparse.Namespace) -> int:
             parts=args.tasks,
             empty_seed_rows=empty_seed_rows,
             empty_seed_priority=args.empty_seed_priority,
+            rows_left_out=rows_left_out,
+            rows_left_out_reason=ROWS_LEFT_OUT_REASON if rows_left_out else None,
             assignees=(
                 [name.strip() for name in args.assignees.split(",") if name.strip()]
                 if args.assignees
@@ -157,6 +175,7 @@ def _plan_masks(args: argparse.Namespace) -> int:
                 "source_editable": source.editable,
                 "row_count": len(record["rows"]),
                 "empty_seed_rows": empty_seed_rows,
+                "rows_without_named_crop_pixels": rows_left_out,
                 "counts": record["counts"],
                 "swim_bouts": record["signals"]["swim_bouts"] is not None,
             },

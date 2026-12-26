@@ -340,6 +340,14 @@ def test_subject_shape_runs_are_catalogued_and_readable(tmp_path):
     rows = [r for r in catalog.scan_runs(z) if r["family"] == "analysis/subject_shape_runs"]
     assert len(rows) == 1 and rows[0]["n_rows"] == 3 and rows[0]["source_run"] == "masks_v1"
     assert rows[0]["point_coordinate_space"] == "source_camera_image_px"
+    assert rows[0]["stored_point_convention"] == "raster_index"
+    run.attrs["method"] = "subject_shape_from_recording_mask_bundle_v13"
+    rows = [r for r in catalog.scan_runs(z) if r["family"] == "analysis/subject_shape_runs"]
+    assert rows[0]["stored_point_convention"] == "continuous_pixel_edge"
+    run.attrs["method"] = "subject_shape_from_refined_masks_v8"
+    rows = [r for r in catalog.scan_runs(z) if r["family"] == "analysis/subject_shape_runs"]
+    assert rows[0]["stored_point_convention"] is None
+    run.attrs["method"] = "subject_shape_from_recording_mask_bundle_v12"
     out = _reader().read_shapes(str(z), "analysis/subject_shape_runs/shape_v1", [2, 0])
     assert out["source_acquisition_frame_index"].tolist() == [12, 10]
     assert out["components/subject_body/bspline_sample_xy"].shape == (2, 64, 2)
@@ -418,3 +426,19 @@ def test_crop_compression_disagreement_is_recorded_not_raised():
     assert (alone["crop_source_compression_status"], alone["crop_source_compression_kind"], alone["crop_source_compression_qp"]) == (
         "recorded", "constant_qp", 29,
     )
+
+
+def test_subject_shape_point_convention_table_matches_the_publication_profiles():
+    from fisheye.shared import mask_geometry
+    from fisheye.shared import subject_shape_coordinate_publication as publication
+
+    raster = mask_geometry.STORED_POINT_CONVENTION_RASTER_INDEX
+    edge = mask_geometry.STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE
+    assert catalog.SUBJECT_SHAPE_METHOD_POINT_CONVENTION == {
+        publication.CANONICAL_SUBJECT_SHAPE_METHOD: raster,
+        publication.CANONICAL_SUBJECT_SHAPE_BUNDLE_METHOD: raster,
+        publication.CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_METHOD: edge,
+    }
+    assert publication.subject_shape_bundle_edge_maintained_profile_record()[
+        publication.SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR
+    ] == edge

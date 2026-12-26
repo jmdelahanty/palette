@@ -1900,3 +1900,88 @@ def test_subject_shape_activation_rollback_preserves_takeover_after_epoch_write(
         **takeover_attrs,
     }
     assert run.attrs["stage_selector_eligible"] is False
+
+
+# --- v11 stored-point preservation golden -----------------------------------
+#
+# The v11 (refined-mask sourced) profile stores raster-index points under the
+# label ``continuous`` and must keep doing so: only the bundle-sourced v13
+# successor moves points to the edge ruler.  The golden below holds every point
+# array of the v11 run this fixture produces, captured from the commit named in
+# ``V11_POINT_GOLDEN_BASE`` (code without the v13 profile).  Values are compared
+# with an absolute tolerance far below the 0.5 px a wrong ruler would move
+# them, because float results differ in the last bits between machines.
+#
+# Re-capture: export the base commit with ``git archive``, append this block to
+# its copy of this file, and run this one test there with
+# ``PALETTE_WRITE_SUBJECT_SHAPE_POINT_GOLDENS=1``.
+V11_POINT_GOLDEN = (
+    Path(__file__).resolve().parents[2]
+    / "fixtures"
+    / "subject_shape_point_goldens"
+    / "v11_canonical_refined_shape_001.npz"
+)
+V11_POINT_GOLDEN_BASE = "e2fe70c7f"
+V11_POINT_GOLDEN_ATOL_PX = 5e-4
+_V11_POINT_ARRAYS = (
+    "component_centroid_xy",
+    "body_frame/origin_xy",
+    "components/subject_body/centroid_xy",
+    "components/swim_bladder/centroid_xy",
+    "components/eye_left/centroid_xy",
+    "components/eye_right/centroid_xy",
+    "components/subject_body/snout_tip_xy",
+    "components/subject_body/centerline_xy",
+    "components/subject_body/head_endpoint_xy",
+    "components/subject_body/tail_tip_xy",
+    "components/subject_body/tail_base_xy",
+    "components/subject_body/bspline_control_points_xy",
+    "components/subject_body/bspline_sample_xy",
+    "components/subject_body/tail_sample_xy",
+    "components/swim_bladder/caudal_contour_point_xy",
+    "relations/eye_pair/midpoint_xy",
+    "components/swim_bladder/ellipse_params",
+    "components/eye_left/ellipse_params",
+    "components/eye_right/ellipse_params",
+)
+
+
+def test_v11_run_stored_points_match_the_pre_v13_golden(
+    monkeypatch: pytest.MonkeyPatch,
+    canonical_refined_archive: tuple[zarr.Group, zarr.Group],
+) -> None:
+    import os
+
+    _patch_provenance(monkeypatch)
+    root, _refined = canonical_refined_archive
+    subject_shape_writer.write_subject_shape_run_group(
+        root,
+        refined_run="r1",
+        run_name="shape_001",
+        chunk_size=2,
+    )
+    run = root["analysis/subject_shape_runs/shape_001"]
+    assert run.attrs["method_version"] == 11
+    assert "stored_point_convention" not in run.attrs
+    observed = {
+        name.replace("/", "__"): np.asarray(run[name][...]) for name in _V11_POINT_ARRAYS
+    }
+    if os.environ.get("PALETTE_WRITE_SUBJECT_SHAPE_POINT_GOLDENS") == "1":
+        V11_POINT_GOLDEN.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(V11_POINT_GOLDEN, **observed)
+    with np.load(V11_POINT_GOLDEN) as stored:
+        assert set(stored.files) == set(observed)
+        for name, values in observed.items():
+            golden = stored[name]
+            assert golden.shape == values.shape and golden.dtype == values.dtype, name
+            finite = np.isfinite(golden)
+            np.testing.assert_array_equal(np.isfinite(values), finite, err_msg=name)
+            np.testing.assert_allclose(
+                values[finite],
+                golden[finite],
+                rtol=0.0,
+                atol=V11_POINT_GOLDEN_ATOL_PX,
+                err_msg=name,
+            )
+            # No array is empty: a wrong ruler would move each by 0.5 px.
+            assert np.count_nonzero(finite) > 0, name
