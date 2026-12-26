@@ -458,6 +458,9 @@ def test_materialize_tail_kinematics_stages_computes_and_atomically_publishes(
     run = parent["tail_001"]
     assert run.attrs["palette_run_completion_status"] == "complete"
     assert run.attrs["compute_kernel"] == "vectorized_shared_grid_v1"
+    # The real writer records the ruler it inherits from its shape source.
+    assert run.attrs["method_version"] == 2
+    assert run.attrs["stored_point_convention"] == "raster_index"
     assert run.attrs["cluster_output_staging"]["schema_id"] == mod.PUBLISH_SCHEMA_ID
     assert (
         run.attrs["cluster_output_staging"]["pre_pointer_validation"]["valid"] is True
