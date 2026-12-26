@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
 from pathlib import Path
@@ -61,6 +62,20 @@ SCHEMA_87_VIEW_SQL_SHA256 = {
     "recording_overview": "a8e67680b6c260a4982298c791c214df0294a45f4712dfb18df0d33346aa0b89",
     "recording_discovery": "7b81e03e15bae9291cdad075bd048368acf6ba3d7dd6c1af5067882ca6a4d9fd",
 }
+# sha256 of sqlite_master.sql of everything migration 088 creates, as stored by
+# a registry at schema 88. The registry owner's rehearsal on a copy of the live
+# registry (2026-12-26, commit 215b12015) stored the same two view texts. Once
+# 088 is applied to a registry this text must not drift: a later change to a
+# view builder or to the allowed classes has to freeze the 088 text first, the
+# way 080 and 085 were frozen here.
+SCHEMA_88_SQL_SHA256 = {
+    "recording_overview": "eb1efcfe46ff21d9d5448d01e10b56cbb370aabeea6b134eb5cefe86ea95e5dd",
+    "recording_discovery": "4b6af97af8f9e783da7dc346033afb4d1cedc19912f24de465d7532fd33cba27",
+    VALUE_INSERT_TRIGGER: "dfda4f75ceb7e9d447b2d3ce701d82afd61aa89f55c5f6fa33dc5c8c943c7145",
+    VALUE_UPDATE_TRIGGER: "7f807a9d348b6f6afda22d522fe88edefb580f041be9d5b25c838b8e8f753388",
+    IMMUTABILITY_TRIGGER: "2bda1494b8d5d494fbf1f22b84b110cf39b6a83b8073df857b8aaaab7e0deb10",
+    DUPLICATE_FRAME_TABLE_TRIGGER: "8a3ac2204463d654db25ab8e93d4610515d27f6a52cbac082674aeb7437381c9",
+}
 CONTEXT_COLUMNS = ("rig_id", "arena_id", "camera_id", "protocol_name", "canvas_name", "dish_design")
 PROVENANCE_SUBJECT_COLUMNS = (
     "species", "dpf_at_acquisition", "line_strain", "genotype", "sex", "subject_count",
@@ -85,6 +100,13 @@ class _RegistryAtPrevious(Registry):
 
     def _schema_migrations(self):
         return [item for item in super()._schema_migrations() if item[0] <= PREVIOUS]
+
+
+class _RegistryAtThisMigration(Registry):
+    """Opens a registry without applying any migration after 088."""
+
+    def _schema_migrations(self):
+        return [item for item in super()._schema_migrations() if item[0] <= VERSION]
 
 
 @pytest.fixture(scope="module")
@@ -405,6 +427,38 @@ def test_schema_87_view_text_is_what_main_stored(previous_template: Path) -> Non
     assert {
         name: hashlib.sha256(sql.encode("utf-8")).hexdigest() for name, sql in stored.items()
     } == SCHEMA_87_VIEW_SQL_SHA256
+
+
+def test_schema_88_text_is_what_migration_088_stored(tmp_path: Path) -> None:
+    # Built from scratch by migrations 1..88, so a later migration that
+    # redefines a view does not move these hashes; a change to what 088
+    # itself executes does.
+    registry = _RegistryAtThisMigration(tmp_path / "schema_88.sqlite")
+    try:
+        marks = ", ".join("?" for _ in SCHEMA_88_SQL_SHA256)
+        stored = dict(registry.conn.execute(
+            f"SELECT name, sql FROM sqlite_master WHERE name IN ({marks});",
+            tuple(SCHEMA_88_SQL_SHA256),
+        ).fetchall())
+    finally:
+        registry.close()
+    assert {
+        name: hashlib.sha256(sql.encode("utf-8")).hexdigest() for name, sql in stored.items()
+    } == SCHEMA_88_SQL_SHA256
+
+
+def test_no_source_file_replaces_a_recordings_row() -> None:
+    # INSERT OR REPLACE is a delete plus an insert: on a recordings row that
+    # has no identity yet it would replace the intake class without firing the
+    # immutability trigger.
+    source_root = Path(__file__).resolve().parents[3] / "src"
+    pattern = re.compile(r"REPLACE\s+INTO\s+recordings\b", re.IGNORECASE)
+    offenders = sorted(
+        str(path.relative_to(source_root))
+        for path in source_root.rglob("*.py")
+        if pattern.search(path.read_text(encoding="utf-8"))
+    )
+    assert offenders == []
 
 
 def test_existing_rows_stay_unlabelled_and_keep_every_earlier_view_value(
