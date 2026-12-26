@@ -1121,7 +1121,9 @@ def test_the_store_root_is_named_and_must_be_a_scratch_recordings_folder(
     plain = tmp_path / "somewhere"
     plain.mkdir()
     assert refused(plain) == "external_store_root_not_under_recordings"
+    # The retired store is refused by its path, mounted here or not.
     assert refused("/nvme1/recordings") == "retired_destination_root"
+    assert refused("/nvme1/recordings/not_a_folder_on_any_machine") == "retired_destination_root"
     link = tmp_path / "linked"
     link.symlink_to(_store(tmp_path))
     assert refused(link) == "external_store_root_is_a_link"

@@ -252,12 +252,14 @@ def _validated_store_root(store_root: Path | str | None) -> Path:
         raise IntakeRefused(
             f"store root {root} contains a symbolic link", code="external_store_root_is_a_link"
         )
+    # Decided from the path alone, so the answer does not depend on whether
+    # the retired store happens to be mounted on this machine.
+    require_live_destination_root(root)
     if not root.is_dir():
         raise IntakeRefused(
             f"store root {root} is not an existing folder; the import does not create it",
             code="external_store_root_missing",
         )
-    require_live_destination_root(root)
     if "recordings" not in {part.casefold() for part in root.parts}:
         # The identity owner's rule for every source recording
         # (registry/recording_identity_authority._resolve_regular_source_target).
