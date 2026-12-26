@@ -19,6 +19,13 @@ One more entry point is read-only and takes nothing in:
   and whether the folder fits the chosen producer profile
   (docs/design/2026-12-24-external-orange-intake, rollout step 1).
 
+And one takes in a recording of that kind, started by a person for one folder:
+
+- :func:`import_external` - each camera's video and frame table become one
+  recording in a store root the caller names, with the intake class
+  ``external_unsealed_v1``; nothing is registered (same design, rollout
+  step 3).
+
 The organizer, the recording import owner, the identity authority and the
 shadow-publication gateway stay the owners of what they write; this package
 sequences them and owns only the claims and the exit-code contract.
@@ -54,12 +61,16 @@ from fisheye.intake.registration import RegistryWriter, register_delivery
 
 
 def __getattr__(name: str):
-    # The read-only inspection is loaded on first use, so nothing in it can
-    # stop the sealed route's entry points from importing.
+    # The external route is loaded on first use, so nothing in it can stop the
+    # sealed route's entry points from importing.
     if name in {"ExternalInspection", "inspect_external"}:
         from fisheye.intake import external
 
         return getattr(external, name)
+    if name in {"ExternalImportResult", "import_external"}:
+        from fisheye.intake import external_import
+
+        return getattr(external_import, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -72,6 +83,7 @@ __all__ = [
     "EXIT_FAILED",
     "EXIT_HELD",
     "EXIT_REFUSED",
+    "ExternalImportResult",
     "ExternalInspection",
     "IntakeHeld",
     "IntakeRefused",
@@ -79,6 +91,7 @@ __all__ = [
     "RegistryWriter",
     "discover",
     "import_delivery",
+    "import_external",
     "inspect_external",
     "probe_import",
     "probe_register",

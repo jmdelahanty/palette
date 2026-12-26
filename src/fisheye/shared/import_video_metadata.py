@@ -302,11 +302,16 @@ def _probe_video(
     video_path: Path,
     *,
     producer_metadata: Mapping[str, Any] | None = None,
+    container_metadata: Mapping[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """Resolve producer, container, then OpenCV metadata with explicit evidence."""
 
     producer = dict(producer_metadata or {})
-    ffprobe = _probe_ffprobe(video_path)
+    ffprobe = (
+        dict(container_metadata)
+        if container_metadata is not None
+        else _probe_ffprobe(video_path)
+    )
     try:
         opencv = _probe_opencv(video_path)
     except (OSError, RuntimeError, ValueError):
@@ -768,10 +773,22 @@ def probe_video_metadata(
     video_path: Path,
     *,
     producer_metadata: Mapping[str, Any] | None = None,
+    container_metadata: Mapping[str, Any] | None = None,
 ) -> Dict[str, Any]:
-    """Resolve source metadata using producer, ffprobe, then OpenCV evidence."""
+    """Resolve source metadata using producer, ffprobe, then OpenCV evidence.
 
-    return _probe_video(video_path, producer_metadata=producer_metadata)
+    ``container_metadata`` is what ``probe_ffprobe_video_metadata`` already
+    returned for this file. A caller that judged the file by that reading
+    passes it here, so the metadata it writes is the reading it judged and the
+    container is not read a second time. Without it the container is probed
+    here, as before.
+    """
+
+    return _probe_video(
+        video_path,
+        producer_metadata=producer_metadata,
+        container_metadata=container_metadata,
+    )
 
 
 def probe_ffprobe_video_metadata(video_path: Path) -> Dict[str, Any]:
