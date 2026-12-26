@@ -112,7 +112,10 @@ from ..shared.zarr_run_completion import (
 from .promptable_mask_prompt_recipes import (
     LAYOUT_LEFT_RIGHT,
     PromptRecipe,
+    SeedRuleParameterError,
     effective_inference_parameters,
+    effective_seed_rule_parameters,
+    parse_seed_rule_parameters_json,
     prompt_recipe,
 )
 from .subject_mask_seed_crop_source import (
@@ -430,8 +433,15 @@ def seed_subject_masks_promptable(
     crop_row_naming: str | None = None,
     seed_recipe_id: str | None = None,
     trained_on_override: str | None = None,
+    seed_rule_parameters: str | None = None,
 ) -> dict[str, Any]:
     """Write ``subject_mask_runs/<run_name>``; return a summary. Raises ``SeedRefused``.
+
+    ``seed_rule_parameters`` (canonical JSON, the sealed task's) are the
+    effective values of the seed recipe's rule parameters: exactly the
+    recipe's names (``{}`` for a left/right recipe, which has none). Left
+    out, they are the recipe's defaults. The run is seeded with them and
+    records them in its model binding beside the recipe's defaults.
 
     ``prompt_recipe_id`` is the recipe the model was called with (the
     intermediate's). ``seed_recipe_id``, when given and different, is the
@@ -487,6 +497,12 @@ def seed_subject_masks_promptable(
         override_record = (
             None if trained_on_override is None else parse_trained_on_override_json(trained_on_override))
     except ValueError as exc:
+        raise SeedRefused(f"the sealed {exc}") from exc
+    try:
+        rule_parameters = (
+            effective_seed_rule_parameters(seed_recipe.recipe_id) if seed_rule_parameters is None
+            else parse_seed_rule_parameters_json(seed_recipe.recipe_id, seed_rule_parameters))
+    except SeedRuleParameterError as exc:
         raise SeedRefused(f"the sealed {exc}") from exc
     eye_rule_limits = seed_recipe.eye_rule_limits()
     effective = effective_inference_parameters(
@@ -614,6 +630,7 @@ def seed_subject_masks_promptable(
             crop_source_record=crop_source_record,
             named_rows=named_rows,
             seed_recipe=seed_recipe,
+            effective_recipe=seed_recipe.with_seed_rule_parameters(rule_parameters),
             override_record=override_record,
             binding={
                 "registered_run_id": str(model_run_id),
@@ -636,7 +653,10 @@ def seed_subject_masks_promptable(
                 # the model's recipe records what it always did.
                 **({"seed_recipe_id": seed_recipe.recipe_id}
                    if seed_recipe.recipe_id != str(prompt_recipe_id) else {}),
-                **({} if left_right else {"seed_rules": seed_recipe.seed_rules()}),
+                # ``seed_rules`` is the recipe's record, with its default
+                # parameters; ``seed_rule_parameters`` is what this run used.
+                **({} if left_right else {"seed_rules": seed_recipe.seed_rules(),
+                                          "seed_rule_parameters": dict(rule_parameters)}),
             },
             started=started,
             command=command,
@@ -671,6 +691,7 @@ def _write_run(
     started: float,
     command: str | None,
     seed_recipe: PromptRecipe,
+    effective_recipe: PromptRecipe,
     override_record: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     from . import seed_eyes_rostral_caudal as rostral_caudal
@@ -704,6 +725,8 @@ def _write_run(
     eye_midpoint = np.full((rows, 2), np.nan, dtype=np.float64)
     eye_separation = np.full((rows,), np.nan, dtype=np.float64)
     eye_area = np.full((rows, 2), np.nan, dtype=np.float64)
+    eye_pair_area_ratio = np.full((rows,), np.nan, dtype=np.float64)
+    eye_pair_separation_ratio = np.full((rows,), np.nan, dtype=np.float64)
     instance_distance = np.full((rows, 2), np.nan, dtype=np.float64)
     spatial = {
         "area_px": np.zeros((rows, 4), dtype=np.float32),
@@ -727,11 +750,13 @@ def _write_run(
             decided = rostral_caudal.decide_rows(
                 intermediate, start, stop,
                 part_outside_body_max_fraction=float(binding["part_outside_body_max_fraction"]),
-                recipe=seed_recipe, named_rows=named_rows,
+                recipe=effective_recipe, named_rows=named_rows,
             )
             eye_midpoint[start:stop] = decided["eye_midpoint"]
             eye_separation[start:stop] = decided["eye_separation"]
             eye_area[start:stop] = decided["eye_area"]
+            eye_pair_area_ratio[start:stop] = decided["eye_pair_area_ratio"]
+            eye_pair_separation_ratio[start:stop] = decided["eye_pair_separation_ratio"]
             instance_distance[start:stop] = decided["instance_distance"]
         masks_arr[start:stop] = decided["masks"]
         probs_arr[start:stop] = decided["probs"]
@@ -774,6 +799,8 @@ def _write_run(
             (rostral_caudal.EYE_MIDPOINT_METRIC, eye_midpoint),
             (rostral_caudal.EYE_SEPARATION_METRIC, eye_separation),
             (rostral_caudal.EYE_AREA_METRIC, eye_area),
+            (rostral_caudal.EYE_PAIR_AREA_RATIO_METRIC, eye_pair_area_ratio),
+            (rostral_caudal.EYE_PAIR_SEPARATION_RATIO_METRIC, eye_pair_separation_ratio),
             (rostral_caudal.INSTANCE_DISTANCE_METRIC, instance_distance))),
     ):
         metrics.create_array(name, data=data, chunks=(metric_rows, *data.shape[1:]), overwrite=False)
@@ -784,7 +811,8 @@ def _write_run(
     )
     crop_binding = crop_attrs.get(TRAINING_CROP_MATERIALIZATION_BINDING_ATTRIBUTE)
     crop_binding_digest = crop_binding.get("payload_digest") if isinstance(crop_binding, Mapping) else None
-    layout_records = None if left_right else rostral_caudal.run_records(seed_recipe, valid=valid, reasons=reasons)
+    layout_records = None if left_right else rostral_caudal.run_records(
+        effective_recipe, valid=valid, reasons=reasons, defaults=seed_recipe)
     eye_counts = {
         "eyes_assigned_rows": int(valid[:, EYE_LEFT].sum()),
         # Rows where the body centroid was the reference: never seeded (v3).
@@ -935,7 +963,8 @@ def _write_run(
         "crop_rows_without_named_pixels": int(np.count_nonzero(~named_rows)),
         # Only when they say something a left/right run of the model's own recipe does not.
         **({} if left_right else {"label_schema_id": seed_recipe.label_schema_id,
-                                  "seed_recipe_id": seed_recipe.recipe_id}),
+                                  "seed_recipe_id": seed_recipe.recipe_id,
+                                  "seed_rule_parameters": effective_recipe.seed_rule_parameters()}),
         **({"trained_on_override": dict(override_record)} if override_record is not None else {}),
     }
 
@@ -996,6 +1025,10 @@ def _parser() -> argparse.ArgumentParser:
                         help="the recipe whose rules, schema and labels the run is written with, as "
                              "the task sealed it; it must have the prompt recipe's prompts. "
                              "default: the prompt recipe")
+    parser.add_argument("--seed-rule-parameters", default=None,
+                        help="the effective values of the seed recipe's rule parameters, as the task "
+                             "sealed them (canonical JSON of exactly the recipe's parameters; {} for a "
+                             "left/right recipe). default: the seed recipe's defaults")
     parser.add_argument("--trained-on-override", default=None,
                         help="the task's sealed trained-on override (canonical JSON): "
                              '{"used":false}, or the record of a store sealed although its crops '
@@ -1037,6 +1070,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             crop_row_naming=args.crop_row_naming,
             seed_recipe_id=args.seed_recipe_id,
             trained_on_override=args.trained_on_override,
+            seed_rule_parameters=args.seed_rule_parameters,
             command=" ".join(["python -m fisheye.segmentation.seed_subject_masks_promptable", *arguments]),
         )
     except SeedRefused as exc:

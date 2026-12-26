@@ -274,6 +274,7 @@ def subject_mask_seed_run(values: Mapping[str, str]) -> str:
             crop_row_naming=values["crop_row_naming"],
             seed_recipe_id=values["seed_recipe_id"],
             trained_on_override=values["trained_on_override"],
+            seed_rule_parameters=values["seed_rule_parameters"],
         )
     except (SubjectMaskSeedValidationError, ValueError) as exc:
         raise ProbeNotSatisfied(f"not a valid seed run: {exc}") from exc

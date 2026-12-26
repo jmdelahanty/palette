@@ -21,11 +21,16 @@ import zarr
 
 from fisheye.segmentation import seed_eyes_rostral_caudal as erc
 from fisheye.segmentation import seed_subject_masks_promptable as seed_mod
+from fisheye.segmentation import measure_seed_rule_parameters as measure
 from fisheye.segmentation.promptable_mask_prompt_recipes import (
     LAYOUT_EYES_ROSTRAL_CAUDAL,
     PROMPT_RECIPE_DEFINITIONS,
+    SeedRuleParameterError,
+    effective_seed_rule_parameters,
+    parse_seed_rule_parameters_json,
     prompt_recipe,
     same_model_inputs,
+    seed_rule_parameters_json,
 )
 from fisheye.segmentation.subject_mask_seed_validation import (
     LEFT_RIGHT_REASON_CODES,
@@ -42,6 +47,11 @@ SCHEMA_ID = "subject_v1_eyes_rostral_caudal"
 LABELS = ("subject_body", "eyes_both", "swim_bladder_rostral", "swim_bladder_caudal")
 BODY, EYES, ROSTRAL, CAUDAL = range(4)
 CODE = SEED_REASON_CODES
+DEFAULT_PARAMETERS = {
+    "rostral_distance_min": 2.0, "rostral_distance_max": 3.1, "caudal_distance_min": 4.1,
+    "caudal_distance_max": 5.7, "chamber_min_distance_gap": 1.0, "eyes_area_ratio_max": 1.5,
+    "eye_separation_over_sqrt_body_area_min": 0.18, "eye_separation_over_sqrt_body_area_max": 0.34,
+}
 
 # The fish of every row: heading +x, eye centroids 10 px apart at x = 52, so
 # the eye midpoint is (52, 32) and d = (52 - x) / 10 for a bladder at (x, 32).
@@ -182,19 +192,24 @@ def test_the_recipe_has_the_v1_prompts_and_states_its_rules() -> None:
     assert (recipe.default_score_threshold, recipe.default_part_outside_body_max_fraction) == (0.5, 0.2)
     assert recipe.eye_rule_limits() == {"eyes_overlap_max_iou": 0.05}
     rules = recipe.seed_rules()
-    assert rules == recipe.as_record()["seed_rules"] and "single_chamber_split_distance" not in rules
+    assert rules == recipe.as_record()["seed_rules"]
     assert {key: rules[key] for key in (
         "layout", "label_schema_id", "mask_labels", "eyes_overlap_max_iou", "swim_bladders_overlap_max_iou",
-        "chamber_min_distance_gap", "rostral_distance_window", "caudal_distance_window", "distance_windows",
-        "eyes_area_ratio_max", "eye_separation_over_sqrt_body_area_range", "without_valid_eyes_both",
-        "contours", "eye_geometry", "eye_sides")} == {
+        "distance_windows", "without_valid_eyes_both", "contours", "eye_geometry", "eye_sides")} == {
         "layout": "eyes_both_swim_bladder_rostral_caudal", "label_schema_id": SCHEMA_ID,
         "mask_labels": list(LABELS), "eyes_overlap_max_iou": 0.05, "swim_bladders_overlap_max_iou": 0.05,
-        "chamber_min_distance_gap": 1.0, "rostral_distance_window": [2.0, 3.1],
-        "caudal_distance_window": [4.1, 5.7], "distance_windows": "inclusive_at_both_ends",
-        "eyes_area_ratio_max": 1.5, "eye_separation_over_sqrt_body_area_range": [0.18, 0.34],
+        "distance_windows": "inclusive_at_both_ends",
         "without_valid_eyes_both": "no_chamber_seeded_no_body_centroid_fallback",
         "contours": "none", "eye_geometry": "none", "eye_sides": "not_assigned"}
+    # The rule numbers are seeding parameters: the recipe holds their defaults.
+    assert rules["default_parameters"] == recipe.seed_rule_parameters() == DEFAULT_PARAMETERS
+    assert effective_seed_rule_parameters(NEW_RECIPE) == DEFAULT_PARAMETERS
+    for fixed in ("rostral_distance_window", "caudal_distance_window", "chamber_min_distance_gap",
+                  "eyes_area_ratio_max", "eye_separation_over_sqrt_body_area_range",
+                  "single_chamber_split_distance"):
+        assert fixed not in rules
+    # The left/right recipe has none, and its limits stay recipe constants.
+    assert v1.seed_rule_parameters() == {} == effective_seed_rule_parameters(fx.RECIPE)
     # The left/right recipe's record is what the registry recorded for it.
     assert v1.seed_rules() is None
     assert v1.as_record() == {
@@ -381,6 +396,9 @@ def test_the_run_declares_the_schema_its_rules_and_both_recipes(seeded) -> None:
     binding = attrs["seed_model_binding"]
     assert binding["prompt_recipe_id"] == fx.RECIPE and binding["seed_recipe_id"] == NEW_RECIPE
     assert binding["seed_rules"] == prompt_recipe(NEW_RECIPE).seed_rules()
+    # Seeded with the defaults: the effective parameters are recorded beside them.
+    assert binding["seed_rule_parameters"] == DEFAULT_PARAMETERS == binding["seed_rules"]["default_parameters"]
+    assert summary["seed_rule_parameters"] == DEFAULT_PARAMETERS
     assert binding["eye_rule_limits"] == {"eyes_overlap_max_iou": 0.05}
     assert binding["seed_method"] == attrs["method"]
     contract = attrs["seed_validity_contract"]
@@ -390,6 +408,8 @@ def test_the_run_declares_the_schema_its_rules_and_both_recipes(seeded) -> None:
         "chamber_ambiguous", "eyes_implausible"}
     chambers = attrs["chamber_assignment"]
     assert chambers["seed_recipe_id"] == NEW_RECIPE and chambers["rules"] == binding["seed_rules"]
+    assert chambers["parameters"] == chambers["parameter_defaults"] == DEFAULT_PARAMETERS
+    assert chambers["parameters_overridden"] == {}
     assert (chambers["both_chambers_rows"], chambers["rostral_only_rows"], chambers["caudal_only_rows"]) == (2, 2, 1)
     assert (chambers["chambers_too_close_rows"], chambers["swim_bladders_overlap_rows"],
             chambers["eye_reference_unavailable_rows"]) == (1, 1, 6)
@@ -424,6 +444,185 @@ def test_a_seed_recipe_with_other_rules_takes_no_keypoint_run_and_must_share_the
         store, **fx.seed_kwargs(store, tmp_path / "v1.npz", seed_recipe_id=fx.RECIPE))
     assert "seed_recipe_id" not in _run(store).attrs["seed_model_binding"]
     assert _run(store).attrs["label_schema_id"] == "subject_v1_lr"
+
+
+# --- the rule numbers are seeding parameters -----------------------------------------
+
+
+def _json(parameters: dict) -> str:
+    return json.dumps(parameters, sort_keys=True, separators=(",", ":"))
+
+
+def test_the_sealed_value_is_canonical_json_of_exactly_the_recipes_parameters() -> None:
+    text = seed_rule_parameters_json(DEFAULT_PARAMETERS)
+    assert text == _json(DEFAULT_PARAMETERS) and parse_seed_rule_parameters_json(NEW_RECIPE, text) == DEFAULT_PARAMETERS
+    assert parse_seed_rule_parameters_json(fx.RECIPE, "{}") == {} == json.loads(seed_rule_parameters_json({}))
+    for recipe_id, bad in (
+        (NEW_RECIPE, "{}"), (NEW_RECIPE, "windows"), (NEW_RECIPE, json.dumps(DEFAULT_PARAMETERS)),
+        (NEW_RECIPE, _json({**DEFAULT_PARAMETERS, "split": 3.7})),
+        (NEW_RECIPE, _json({key: value for key, value in DEFAULT_PARAMETERS.items() if key != "eyes_area_ratio_max"})),
+        (NEW_RECIPE, _json({**DEFAULT_PARAMETERS, "rostral_distance_max": 4.2})),
+        (NEW_RECIPE, _json([1, 2])),
+        (fx.RECIPE, _json(DEFAULT_PARAMETERS)), (fx.RECIPE, _json({"rostral_distance_max": 3.0})),
+    ):
+        with pytest.raises(SeedRuleParameterError):
+            parse_seed_rule_parameters_json(recipe_id, bad)
+    assert effective_seed_rule_parameters(NEW_RECIPE, {"caudal_distance_max": 6}) == {
+        **DEFAULT_PARAMETERS, "caudal_distance_max": 6.0}
+
+
+def test_other_parameters_change_which_rows_are_seeded_and_the_run_is_held_to_them(tmp_path) -> None:
+    # Wider windows and looser eye limits than the defaults.
+    given = {**DEFAULT_PARAMETERS, "rostral_distance_max": 3.6, "caudal_distance_min": 3.8,
+             "eyes_area_ratio_max": 20.0, "eye_separation_over_sqrt_body_area_min": 0.05,
+             "eye_separation_over_sqrt_body_area_max": 0.5}
+    store = fx.make_store(tmp_path / "rec_training.zarr", rows=ROWS)
+    summary = _seed(store, tmp_path, seed_rule_parameters=_json(given))
+    run = _run(store)
+    assert summary["seed_rule_parameters"] == given
+    # Refused under the defaults, seeded under these.
+    assert _reasons(run, ROW["one_bladder_between_the_windows"])[ROSTRAL:] == ("seeded", "chamber_not_detected")
+    assert _reasons(run, ROW["two_bladders_the_farther_outside_its_window"])[ROSTRAL:] == ("seeded", "seeded")
+    # Eyes 18 px apart are now accepted; measured from them the two bladders sit at
+    # d = 1.4 and 2.7, which no window names.
+    assert _reasons(run, ROW["eyes_too_far_apart_for_the_body"]) == (
+        "seeded", "seeded", "chamber_ambiguous", "chamber_ambiguous")
+    assert _reasons(run, ROW["eyes_too_close_for_the_body"])[EYES] == "seeded"
+    assert _reasons(run, ROW["fused_eyes_and_a_small_false_eye"])[EYES] == "seeded"
+    # What the parameters do not touch stays as it was.
+    assert _reasons(run, ROW["two_bladders_too_close_in_d"])[ROSTRAL:] == ("chambers_too_close",) * 2
+    assert _reasons(run, ROW["overlapping_eyes"])[EYES] == "eyes_overlap"
+    binding = run.attrs["seed_model_binding"]
+    assert binding["seed_rule_parameters"] == given
+    assert binding["seed_rules"] == prompt_recipe(NEW_RECIPE).seed_rules()  # the recipe, with its defaults
+    assert binding["seed_rules"]["default_parameters"] == DEFAULT_PARAMETERS
+    chambers = run.attrs["chamber_assignment"]
+    assert chambers["parameters"] == given and chambers["parameter_defaults"] == DEFAULT_PARAMETERS
+    assert chambers["parameters_overridden"] == {
+        name: {"default": DEFAULT_PARAMETERS[name], "effective": value}
+        for name, value in given.items() if value != DEFAULT_PARAMETERS[name]}
+    assert len(chambers["parameters_overridden"]) == 5
+
+    # Valid by its own parameters; held to the sealed ones when they are given.
+    digest = _validate(store)
+    assert _validate(store, seed_rule_parameters=_json(given)) == digest
+    with pytest.raises(SubjectMaskSeedValidationError, match="seed rule parameters .* the task sealed"):
+        _validate(store, seed_rule_parameters=_json(DEFAULT_PARAMETERS))
+    # Relabelled as seeded with the defaults, its rows no longer fit.
+    _tamper(store, attrs=_binding(seed_rule_parameters=DEFAULT_PARAMETERS))
+    with pytest.raises(SubjectMaskSeedValidationError, match="not plausible|do not name that way"):
+        _validate(store)
+
+
+def test_the_seed_command_refuses_parameters_that_are_not_the_recipes(tmp_path) -> None:
+    store = fx.make_store(tmp_path / "rec_training.zarr", rows=ROWS)
+    for bad in ("{}", json.dumps(DEFAULT_PARAMETERS), _json({"rostral_distance_max": 3.0}),
+                _json({**DEFAULT_PARAMETERS, "rostral_distance_min": 3.2})):
+        with pytest.raises(seed_mod.SeedRefused, match="the sealed seed rule parameters"):
+            _seed(store, tmp_path, seed_rule_parameters=bad)
+    # The left/right recipe takes "{}" and nothing else.
+    fx.write_intermediate(store, tmp_path / "v1.npz")
+    kwargs = fx.seed_kwargs(store, tmp_path / "v1.npz")
+    with pytest.raises(seed_mod.SeedRefused, match="has no seed rule parameters"):
+        seed_mod.seed_subject_masks_promptable(store, **kwargs, seed_rule_parameters=_json(DEFAULT_PARAMETERS))
+    assert "subject_mask_runs" not in zarr.open_group(str(store), mode="r", use_consolidated=False)
+    seed_mod.seed_subject_masks_promptable(store, **kwargs, seed_rule_parameters="{}")
+    assert "seed_rule_parameters" not in _run(store).attrs["seed_model_binding"]
+    assert len(_validate(store, seed_rule_parameters="{}")) == 64
+    with pytest.raises(SubjectMaskSeedValidationError, match="the task sealed"):
+        _validate(store, seed_rule_parameters=_json(DEFAULT_PARAMETERS))
+    _tamper(store, attrs=_binding(seed_rule_parameters=DEFAULT_PARAMETERS))
+    with pytest.raises(SubjectMaskSeedValidationError, match="does not have"):
+        _validate(store)
+
+
+def test_the_eye_pair_ratios_are_stored_for_accepted_and_refused_pairs(seeded) -> None:
+    run = _run(seeded[0])
+    area = np.asarray(run["metrics"][erc.EYE_PAIR_AREA_RATIO_METRIC][:])
+    separation = np.asarray(run["metrics"][erc.EYE_PAIR_SEPARATION_RATIO_METRIC][:])
+    body = np.sqrt(float(BODY_MASK.sum()))
+    # An accepted pair.
+    assert area[ROW["no_bladder"]] == 1.0 and separation[ROW["no_bladder"]] == pytest.approx(10.0 / body)
+    # Refused pairs keep theirs, so the limits can be chosen from the data.
+    assert area[ROW["fused_eyes_and_a_small_false_eye"]] > 1.5
+    assert separation[ROW["eyes_too_far_apart_for_the_body"]] == pytest.approx(18.0 / body)
+    assert separation[ROW["eyes_too_close_for_the_body"]] == pytest.approx(4.0 / body)
+    assert np.isfinite(area[ROW["overlapping_eyes"]])
+    # Not a pair: nothing to measure.
+    for name in ("one_eye", "three_eyes", "an_eye_outside_the_body", "no_eye_no_bladder", "two_fish"):
+        assert np.isnan(area[ROW[name]]) and np.isnan(separation[ROW[name]]), name
+
+
+# --- measuring the parameters on a seed run -----------------------------------------------
+
+
+def _files(store) -> dict:
+    return {str(path.relative_to(store)): path.read_bytes() for path in sorted(store.rglob("*")) if path.is_file()}
+
+
+def test_the_measurements_of_a_seed_run_are_read_without_writing(seeded, capsys) -> None:
+    store, _ = seeded
+    before = _files(store)
+    report = measure.measure_seed_rule_parameters(store, seed_run="seed_001")
+    assert _files(store) == before
+    assert report["rows"] == ROWS and report["seed_recipe_id"] == NEW_RECIPE
+    assert report["seed_rule_parameters"] == report["seed_rule_parameter_defaults"] == DEFAULT_PARAMETERS
+    d = report["swim_bladder_instance_distance"]
+    # Rows with valid eyes and one or two instances: 2 pairs named, 1 too close, 1 pair ambiguous,
+    # near, far, the row whose other bladder was outside the body, and the one between the windows.
+    assert d["count"] == 12 and d["rows_with_two_instances"] == 4
+    assert (d["in_rostral_window"], d["in_caudal_window"], d["in_neither_window"]) == (6, 3, 3)
+    assert d["percentiles"]["0"] == pytest.approx(2.6) and d["percentiles"]["100"] == pytest.approx(4.8)
+    histogram = d["histogram"]
+    assert histogram["bin_edges"][:3] == [0.0, 0.25, 0.5] and sum(histogram["counts"]) == 12
+    assert histogram["counts"][histogram["bin_edges"].index(2.5)] == 6  # d = 2.6
+    assert d["two_instance_gap"]["count"] == 4 and d["two_instance_gap"]["percentiles"]["0"] == pytest.approx(0.6)
+    ratio, separation = report["eye_pair_area_ratio"], report["eye_pair_separation_over_sqrt_body_area"]
+    pairs = sum(1 for _name, plan, _expected in CASES if len(plan.get("eye", [])) == 2 and len(plan["fish"]) == 1)
+    assert ratio["count"] == separation["count"] == pairs - 1  # one pair lost an eye outside the body
+    assert ratio["within_limit"] == ratio["count"] - 1 and ratio["histogram"]["above_last_edge"] == 1
+    assert separation["within_range"] == separation["count"] - 3  # too far, too close, the fused pair
+    assert report["eyes_both_valid_rows"] == int(np.asarray(_run(store)["seed_valid"][:, EYES]).sum())
+    refused = report["rows_refused_by_reason"]
+    assert list(refused) == list(LABELS)
+    assert refused["eyes_both"]["eyes_implausible"] == 3
+    assert refused["swim_bladder_caudal"]["chamber_ambiguous"] == 2
+    assert refused["swim_bladder_caudal"]["chamber_not_detected"] == 2
+    assert sum(refused["subject_body"].values()) == ROWS
+
+    assert measure.main([str(store), "--seed-run", "seed_001"]) == 0
+    text = capsys.readouterr().out
+    for part in ("rostral_distance_max = 3.1  (default 3.1)", "swim_bladder_instance_distance", "p50=",
+                 "in_neither_window 3", "eye_pair_area_ratio", "above 3: 1", "eyes_implausible 3",
+                 "chamber_ambiguous 2", "[ 2.50,  2.75)"):
+        assert part in text, part
+    assert measure.main([str(store), "--seed-run", "seed_001", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == json.loads(json.dumps(report))
+    assert _files(store) == before
+
+
+def test_the_measurements_show_the_parameters_a_run_was_seeded_with(tmp_path) -> None:
+    given = {**DEFAULT_PARAMETERS, "rostral_distance_max": 3.6}
+    store = fx.make_store(tmp_path / "rec_training.zarr", rows=ROWS)
+    _seed(store, tmp_path, seed_rule_parameters=_json(given))
+    report = measure.measure_seed_rule_parameters(store, seed_run="seed_001")
+    assert report["seed_rule_parameters"] == given and report["seed_rule_parameter_defaults"] == DEFAULT_PARAMETERS
+    # d = 3.5 and the 3.2 of the too-close pair are inside the wider window now.
+    assert report["swim_bladder_instance_distance"]["in_rostral_window"] == 8
+
+
+def test_the_measurement_refuses_what_it_cannot_measure(tmp_path, capsys) -> None:
+    store = fx.make_store(tmp_path / "rec_training.zarr")
+    fx.write_intermediate(store, tmp_path / "seed.npz")
+    seed_mod.seed_subject_masks_promptable(store, **fx.seed_kwargs(store, tmp_path / "seed.npz"))
+    with pytest.raises(measure.MeasureRefused, match="is not a seed run of layout"):
+        measure.measure_seed_rule_parameters(store, seed_run="seed_001")  # a left/right run
+    with pytest.raises(measure.MeasureRefused, match="seed run is absent"):
+        measure.measure_seed_rule_parameters(store, seed_run="seed_009")
+    assert measure.main([str(tmp_path / "nowhere.zarr"), "--seed-run", "seed_001"]) == 65
+    assert "store is absent" in capsys.readouterr().err
+    empty = measure.distribution(np.full((3, 2), np.nan), first=0.0, last=1.0, width=0.5)
+    assert empty["count"] == 0 and empty["percentiles"]["50"] is None and empty["histogram"]["counts"] == [0, 0]
 
 
 # --- rows without a named pixel format ----------------------------------------------
@@ -526,11 +725,11 @@ TAMPERINGS = {
     # ... and with the stored distances exchanged too: the order rule itself.
     "chambers_swapped_with_their_distances": (
         dict(masks=_swap_chambers(BOTH), metrics={erc.INSTANCE_DISTANCE_METRIC: _set(BOTH, [0, 1], [D_FAR, D_NEAR])}),
-        "which the recipe's windows .* do not name that way"),
+        "which the run's windows .* do not name that way"),
     # The single near chamber moved to the caudal channel, everything else consistent.
     "single_chamber_on_the_wrong_side": (
         dict(masks=_swap_chambers(NEAR_ONLY), valid=_swap_chambers(NEAR_ONLY), reasons=_swap_chambers(NEAR_ONLY)),
-        "which the recipe's windows .* do not name that way"),
+        "which the run's windows .* do not name that way"),
     "chambers_overlap": (
         dict(masks=lambda data: data.__setitem__((BOTH, CAUDAL), data[BOTH, ROSTRAL])),
         "overlapping swim bladder chambers"),
@@ -560,7 +759,7 @@ TAMPERINGS = {
     "single_chamber_outside_its_window": (
         dict(masks=lambda data: data.__setitem__((NEAR_ONLY, ROSTRAL), fx.disk((17, 32), 2)),
              metrics={erc.INSTANCE_DISTANCE_METRIC: _set(NEAR_ONLY, 0, 3.5)}),
-        "which the recipe's windows .* do not name that way"),
+        "which the run's windows .* do not name that way"),
     "ambiguous_marked_where_the_rule_would_not": (
         dict(reasons=_set(NO_BLADDER, [ROSTRAL, CAUDAL], CODE["chamber_ambiguous"])),
         "'chamber_ambiguous' on row .* does not refuse that way"),
@@ -590,9 +789,29 @@ TAMPERINGS = {
         "pixels outside the body"),
     "seed_rules_changed": (
         dict(attrs=_binding(seed_rules={**prompt_recipe(NEW_RECIPE).seed_rules(),
-                                        "rostral_distance_window": [2.0, 4.0]})),
+                                        "default_parameters": {**DEFAULT_PARAMETERS, "rostral_distance_max": 4.0}})),
         "records seed rules"),
     "seed_rules_removed": (dict(attrs=_binding(seed_rules=None)), "records seed rules"),
+    # The run's own parameters decide: narrowed after the fact, its seeded rows no longer fit.
+    "parameters_narrowed_after_seeding": (
+        dict(attrs=_binding(seed_rule_parameters={**DEFAULT_PARAMETERS, "rostral_distance_max": 2.5})),
+        "which the run's windows .* do not name that way"),
+    "eye_limit_narrowed_after_seeding": (
+        dict(attrs=_binding(seed_rule_parameters={**DEFAULT_PARAMETERS,
+                                                  "eye_separation_over_sqrt_body_area_max": 0.2})),
+        "two eyes are not plausible by the run's seed rule parameters"),
+    "parameters_removed": (dict(attrs=_binding(seed_rule_parameters=None)), "are not a set recipe"),
+    "a_parameter_missing": (
+        dict(attrs=_binding(seed_rule_parameters={
+            key: value for key, value in DEFAULT_PARAMETERS.items() if key != "chamber_min_distance_gap"})),
+        "must name exactly"),
+    "a_parameter_the_recipe_does_not_have": (
+        dict(attrs=_binding(seed_rule_parameters={**DEFAULT_PARAMETERS, "split": 3.7})), "are not a set recipe"),
+    "overlapping_windows_recorded": (
+        dict(attrs=_binding(seed_rule_parameters={**DEFAULT_PARAMETERS, "rostral_distance_max": 4.5})),
+        "windows overlap"),
+    "eye_pair_ratio_changed": (
+        dict(metrics={erc.EYE_PAIR_AREA_RATIO_METRIC: _set(BOTH, ..., 1.2)}), "stores eye pair ratios"),
     "eye_rule_limits_of_the_other_recipe": (
         dict(attrs=_binding(eye_rule_limits=prompt_recipe(fx.RECIPE).eye_rule_limits())), "eye-rule limits"),
     # Without the seed recipe the run claims the model's own recipe, whose schema is left/right.

@@ -66,6 +66,20 @@ task under ``<campaign-dir>/tasks/``:
   post-processing); both ids are sealed (``prompt_recipe_id``,
   ``seed_recipe_id``) and the seed run's model binding names both. The model
   registration is not changed.
+- The numbers of the seed recipe's rules (for
+  ``sam3_text_prompts_eyes_rostral_caudal_v1``: the rostral and caudal
+  distance windows, the minimum gap, the eye area ratio limit and the eye
+  separation range) are seeding parameters like the score threshold: the
+  recipe's defaults unless ``--seed-rule-parameter NAME=VALUE`` (repeatable)
+  gives others. The effective values are sealed
+  (``seed_rule_parameters``, canonical JSON; ``{}`` for a recipe that has
+  none), passed to the seed step, recorded on the seed run and checked by
+  its validator. Refused: a name the recipe does not have (any name, for the
+  left/right recipe), a value that is not a number, a window whose minimum
+  is not below its maximum, overlapping windows. Every parameter that
+  differs from the recipe's default is listed in the report and on stderr.
+  The values for a new camera, species or age are measured from a first
+  seed run with ``python -m fisheye.segmentation.measure_seed_rule_parameters``.
 - A crop run whose size or pixel contract name is not in the model's
   ``trained_on_crops`` is refused, unless
   ``--allow-crops-the-model-was-not-trained-on REASON`` is given. Then such a
@@ -119,9 +133,12 @@ from fisheye.flow.chain import (
 from fisheye.flow.config import FlowConfigError
 from fisheye.registry import promptable_mask_models as models
 from fisheye.segmentation.promptable_mask_prompt_recipes import (
+    SeedRuleParameterError,
     UnknownPromptRecipe,
     effective_inference_parameters,
+    effective_seed_rule_parameters,
     prompt_recipe,
+    seed_rule_parameters_json,
 )
 from fisheye.segmentation.subject_mask_seed_validation import (
     TRAINED_ON_OVERRIDE_NOT_USED_JSON,
@@ -280,6 +297,40 @@ def _require_trained_on(
     return record
 
 
+def parse_seed_rule_parameter_options(items: Sequence[str]) -> dict[str, float]:
+    """``NAME=VALUE`` options as a mapping; refuses a malformed item, a non-number and a repeated name."""
+
+    parameters: dict[str, float] = {}
+    for item in items:
+        name, separator, text = str(item).partition("=")
+        name = name.strip()
+        if not separator or not name:
+            raise SealRefused(f"--seed-rule-parameter takes NAME=VALUE; got {item!r}")
+        try:
+            value = float(text)
+        except ValueError:
+            raise SealRefused(f"--seed-rule-parameter {name}: {text!r} is not a number") from None
+        if name in parameters:
+            raise SealRefused(f"--seed-rule-parameter names {name} twice")
+        parameters[name] = value
+    return parameters
+
+
+def resolve_seed_rule_parameters(
+    seed_recipe_id: str, overrides: Mapping[str, float] | None
+) -> tuple[dict[str, float], dict[str, float], dict[str, dict[str, float]]]:
+    """(effective parameters, the recipe's defaults, what differs) for a seed recipe."""
+
+    try:
+        defaults = effective_seed_rule_parameters(seed_recipe_id)
+        effective = effective_seed_rule_parameters(seed_recipe_id, overrides)
+    except SeedRuleParameterError as exc:
+        raise SealRefused(str(exc)) from None
+    differing = {name: {"default": defaults[name], "sealed": value}
+                 for name, value in effective.items() if value != defaults[name]}
+    return effective, defaults, differing
+
+
 def resolve_seed_recipe(model: models.PromptableMaskModel, seed_recipe: str | None) -> str:
     """The recipe a seed is written with: the model's, or a named one with the same prompts."""
 
@@ -342,6 +393,7 @@ def seal_store(
     task_keys: Sequence[str],
     seed_recipe_id: str | None = None,
     trained_on_override_reason: str | None = None,
+    seed_rule_parameters: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     task_id = store.name[: -len(".zarr")] if store.name.endswith(".zarr") else store.name
     if not _TASK_ID.fullmatch(task_id):
@@ -354,6 +406,8 @@ def seal_store(
                           f"rows; roi_images stores {facts['rows']}")
     override = _require_trained_on(model, facts, label=str(store), override_reason=trained_on_override_reason)
     seed_recipe_id = model.prompt_recipe_id if seed_recipe_id is None else str(seed_recipe_id)
+    rule_parameters, rule_defaults, rule_differing = resolve_seed_rule_parameters(
+        seed_recipe_id, seed_rule_parameters)
     inventory = refined_component_inventory(store, exclude_run=editable_run)
     edited = [item for item in inventory if item["status"] == "pending_with_edits"]
     if edited:
@@ -391,6 +445,7 @@ def seal_store(
         "model_base_weights_sha256": model.base_weights.sha256,
         "prompt_recipe_id": model.prompt_recipe_id,
         "seed_recipe_id": seed_recipe_id,
+        "seed_rule_parameters": seed_rule_parameters_json(rule_parameters),
         "trained_on_override": (TRAINED_ON_OVERRIDE_NOT_USED_JSON if override is None
                                 else trained_on_override_json(override)),
         "score_threshold": repr(float(parameters["score_threshold"])),
@@ -421,6 +476,9 @@ def seal_store(
             "prompt_recipe_id": model.prompt_recipe_id,
             "seed_recipe_id": seed_recipe_id,
             "seed_label_schema_id": prompt_recipe(seed_recipe_id).label_schema_id,
+            "seed_rule_parameters": rule_parameters,
+            "seed_rule_parameter_defaults": rule_defaults,
+            "seed_rule_parameters_not_default": rule_differing,
             "trained_on_override": {"used": False} if override is None else override,
             "trained_on_override_note": "" if override is None else (
                 f"crops of {facts['roi_height']}x{facts['roi_width']} px with pixel contract "
@@ -447,6 +505,7 @@ def seal(
     part_outside_body_max_fraction: Optional[float] = None,
     seed_recipe: Optional[str] = None,
     allow_crops_the_model_was_not_trained_on: Optional[str] = None,
+    seed_rule_parameters: Optional[Mapping[str, float]] = None,
 ) -> dict[str, Any]:
     if allow_crops_the_model_was_not_trained_on is not None and not str(
             allow_crops_the_model_was_not_trained_on).strip():
@@ -472,6 +531,8 @@ def seal(
     files = models.verify_promptable_mask_model_files(model)
     environment = model_environment(model)
     seed_recipe_id = resolve_seed_recipe(model, seed_recipe)
+    rule_parameters, rule_defaults, rule_differing = resolve_seed_rule_parameters(
+        seed_recipe_id, seed_rule_parameters)
     parameters = effective_inference_parameters(
         seed_recipe_id, score_threshold=score_threshold,
         part_outside_body_max_fraction=part_outside_body_max_fraction,
@@ -481,6 +542,7 @@ def seal(
                    intermediate_dir=intermediate_dir, crop_run=crop_run, seed_run=seed_run,
                    editable_run=editable_run, model=model, environment=environment,
                    parameters=parameters, task_keys=task_keys, seed_recipe_id=seed_recipe_id,
+                   seed_rule_parameters=seed_rule_parameters,
                    trained_on_override_reason=allow_crops_the_model_was_not_trained_on)
         for target in targets
     ]
@@ -488,6 +550,9 @@ def seal(
             "model_status_at_seal": model.status, "verified_files": files,
             "prompt_recipe_id": model.prompt_recipe_id, "seed_recipe_id": seed_recipe_id,
             "seed_recipe": prompt_recipe(seed_recipe_id).as_record(),
+            "seed_rule_parameters": rule_parameters,
+            "seed_rule_parameter_defaults": rule_defaults,
+            "seed_rule_parameters_not_default": rule_differing,
             "inference_parameters": dict(parameters), "sealed": sealed}
 
 
@@ -517,6 +582,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="Write the seed with this recipe's rules, schema and labels in place of "
                              "the model's registered recipe's. Allowed only when its prompts are "
                              "exactly the registered recipe's. Both ids are sealed.")
+    parser.add_argument("--seed-rule-parameter", metavar="NAME=VALUE", action="append", default=[],
+                        help="Seal this value of one of the seed recipe's rule parameters in place of "
+                             "the recipe's default; repeatable. For "
+                             "sam3_text_prompts_eyes_rostral_caudal_v1: rostral_distance_min, "
+                             "rostral_distance_max, caudal_distance_min, caudal_distance_max, "
+                             "chamber_min_distance_gap, eyes_area_ratio_max, "
+                             "eye_separation_over_sqrt_body_area_min, "
+                             "eye_separation_over_sqrt_body_area_max. The left/right recipe has none.")
     parser.add_argument("--allow-crops-the-model-was-not-trained-on", metavar="REASON", default=None,
                         help="Seal a store whose crop size or pixel contract name is not in the "
                              "model's trained_on_crops, and record that, with this reason, in the "
@@ -539,11 +612,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             score_threshold=args.score_threshold,
             part_outside_body_max_fraction=args.part_outside_body_max_fraction,
             seed_recipe=args.seed_recipe,
+            seed_rule_parameters=parse_seed_rule_parameter_options(args.seed_rule_parameter),
             allow_crops_the_model_was_not_trained_on=args.allow_crops_the_model_was_not_trained_on,
         )
     except (SealRefused, models.PromptableMaskModelError, FlowConfigError, FileExistsError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 65
+    for name, values in sorted(result["seed_rule_parameters_not_default"].items()):
+        print(f"note: seed rule parameter {name} is sealed as {values['sealed']!r}; recipe "
+              f"{result['seed_recipe_id']!r} defaults to {values['default']!r}. Every task of this "
+              "sealing carries it; the seed runs will record it.", file=sys.stderr)
     for item in result["sealed"]:
         if item["trained_on_override_note"]:
             print(f"note: {item['task_id']}: OVERRIDE USED: {item['trained_on_override_note']}. The task "

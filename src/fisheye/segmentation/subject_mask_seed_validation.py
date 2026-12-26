@@ -40,9 +40,12 @@ import numpy as np
 from .promptable_mask_prompt_recipes import (
     LAYOUT_LEFT_RIGHT,
     PART_OUTSIDE_BODY_RULE,
+    SeedRuleParameterError,
     UnknownPromptRecipe,
     effective_inference_parameters,
+    effective_seed_rule_parameters,
     prompt_recipe,
+    seed_rule_parameters_json,
 )
 from .subject_mask_seed_crop_source import (
     SEED_CROP_SOURCE_ATTR,
@@ -439,8 +442,16 @@ def validate_subject_mask_seed_run(
     crop_row_naming: str | None = None,
     seed_recipe_id: str | None = None,
     trained_on_override: str | None = None,
+    seed_rule_parameters: str | None = None,
 ) -> str:
     """Return the evidence digest of a valid seed run, or raise why not.
+
+    A run of a recipe with seed rule parameters records the values it was
+    seeded with (``seed_model_binding.seed_rule_parameters``): they must be a
+    complete, consistent set for the recipe, and the run's rows are held to
+    THEM, not to the recipe's defaults. ``seed_rule_parameters`` (canonical
+    JSON), when given, is the sealed task's and must be exactly the recorded
+    set (``{}`` for a left/right run, which records none).
 
     The run is held to the schema, labels and rules of its seed recipe: the
     recipe its model binding names as ``seed_recipe_id``, or, when it names
@@ -552,6 +563,27 @@ def validate_subject_mask_seed_run(
     if binding.get("seed_rules") != seed_recipe.seed_rules() or ("seed_rules" in binding) == left_right:
         _fail(f"{label} records seed rules {binding.get('seed_rules')!r}, not recipe "
               f"{seed_recipe.recipe_id!r}'s {seed_recipe.seed_rules()!r}")
+    recorded_parameters = binding.get("seed_rule_parameters")
+    if left_right:
+        if "seed_rule_parameters" in binding:
+            _fail(f"{label} records seed rule parameters, which recipe {seed_recipe.recipe_id!r} does not have")
+        recorded_parameters = {}
+    else:
+        try:
+            if not isinstance(recorded_parameters, Mapping):
+                raise SeedRuleParameterError("none recorded")
+            complete = effective_seed_rule_parameters(seed_recipe.recipe_id, recorded_parameters)
+            if dict(recorded_parameters) != complete:
+                raise SeedRuleParameterError(f"they must name exactly {sorted(complete)}")
+        except SeedRuleParameterError as exc:
+            _fail(f"{label} seed rule parameters {recorded_parameters!r} are not a set recipe "
+                  f"{seed_recipe.recipe_id!r} can be seeded with: {exc}")
+    if seed_rule_parameters is not None and seed_rule_parameters_json(
+            recorded_parameters) != str(seed_rule_parameters):
+        _fail(f"{label} was seeded with seed rule parameters {seed_rule_parameters_json(recorded_parameters)}; "
+              f"the task sealed {seed_rule_parameters}")
+    # The rules as this run applied them: the recipe with the run's own parameters.
+    applied_recipe = seed_recipe.with_seed_rule_parameters(recorded_parameters)
     effective = effective_inference_parameters(
         seed_recipe.recipe_id,
         score_threshold=score_threshold,
@@ -733,7 +765,7 @@ def validate_subject_mask_seed_run(
         from .seed_eyes_rostral_caudal import check_eyes_rostral_caudal_run
 
         problem = check_eyes_rostral_caudal_run(
-            masks, valid=valid, reasons=reasons, metrics=metrics, recipe=seed_recipe)
+            masks, valid=valid, reasons=reasons, metrics=metrics, recipe=applied_recipe)
         if problem:
             _fail(f"{label} {problem}")
     else:

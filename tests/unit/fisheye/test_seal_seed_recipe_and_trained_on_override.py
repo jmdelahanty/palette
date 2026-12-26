@@ -57,6 +57,11 @@ from tests.unit.fisheye.test_seed_eyes_rostral_caudal import (
 )
 
 V1_RECIPE = "sam3_text_prompts_v1"
+DEFAULT_PARAMETERS = {
+    "rostral_distance_min": 2.0, "rostral_distance_max": 3.1, "caudal_distance_min": 4.1,
+    "caudal_distance_max": 5.7, "chamber_min_distance_gap": 1.0, "eyes_area_ratio_max": 1.5,
+    "eye_separation_over_sqrt_body_area_min": 0.18, "eye_separation_over_sqrt_body_area_max": 0.34,
+}
 NOT_USED = '{"used":false}'
 REASON = "adult Danionella pilot: 896 px crops from the new recorder; seeds are reviewed by a person"
 OTHER_CONTRACT = "danionella_recorder_luma_uint8_v0"
@@ -179,6 +184,7 @@ def test_without_the_option_the_seed_recipe_is_the_models(world) -> None:
     values = _task(world)["values"]
     assert values["prompt_recipe_id"] == values["seed_recipe_id"] == V1_RECIPE
     assert values["trained_on_override"] == NOT_USED
+    assert values["seed_rule_parameters"] == "{}" and result["seed_rule_parameters"] == {}
     assert (result["prompt_recipe_id"], result["seed_recipe_id"]) == (V1_RECIPE, V1_RECIPE)
     assert result["seed_recipe"] == recipes.prompt_recipe(V1_RECIPE).as_record()
     report = result["sealed"][0]
@@ -193,12 +199,14 @@ def test_a_recipe_with_the_models_prompts_is_sealed_beside_the_models(world) -> 
     result = _seal(world, seed_recipe=NEW_RECIPE)
     assert mfx.sha(world["registry"]) == before  # the registration is read, never changed
     values = _task(world)["values"]
-    assert set(values) == set(DEFINITION.task_keys) and len(values) == 25
+    assert set(values) == set(DEFINITION.task_keys) and len(values) == 26
     assert (values["prompt_recipe_id"], values["seed_recipe_id"]) == (V1_RECIPE, NEW_RECIPE)
     assert (values["score_threshold"], values["part_outside_body_max_fraction"]) == ("0.5", "0.2")
     assert (result["prompt_recipe_id"], result["seed_recipe_id"]) == (V1_RECIPE, NEW_RECIPE)
     # The report carries the recipe's rules, so the sealing output says what the seed will be.
-    assert result["seed_recipe"]["seed_rules"]["rostral_distance_window"] == [2.0, 3.1]
+    assert result["seed_recipe"]["seed_rules"]["default_parameters"]["rostral_distance_max"] == 3.1
+    assert json.loads(values["seed_rule_parameters"]) == result["seed_rule_parameters"] == DEFAULT_PARAMETERS
+    assert result["seed_rule_parameters_not_default"] == {}
     assert result["sealed"][0]["seed_label_schema_id"] == SCHEMA_ID
     # The infer step is given the model's recipe (its prompts); the seed step both.
     infer, seed, _editable = DEFINITION.steps
@@ -619,3 +627,136 @@ def test_an_editable_run_of_a_seed_without_the_override_carries_none(world) -> N
     writable.attrs["seed_trained_on_override"] = {"used": True, "reason": "x"}
     with pytest.raises(chain.ProbeNotSatisfied, match="does not carry its seed's trained-on override"):
         chain._validated(editable, values, None)
+
+
+# --- seed rule parameters: recipe defaults, sealed per campaign ---------------------------
+
+
+def _canonical(parameters: dict) -> str:
+    return json.dumps(parameters, sort_keys=True, separators=(",", ":"))
+
+
+# Row 4: one instance at d = 3.5, between the default windows.
+BETWEEN_PLAN = {**{row: PLAN[row] for row in range(4)},
+                4: {"fish": FISH, "eye": TWO_EYES, "swim bladder": [(sfx.disk((17, 32), 2), 0.9)]}}
+
+
+def test_given_parameters_are_sealed_reported_and_seed_the_rows_they_allow(world) -> None:
+    given = {"rostral_distance_max": 3.6, "caudal_distance_min": 4.0}
+    with pytest.raises(sealer.SealRefused, match="has no seed rule parameters"):
+        _seal(world, seed_rule_parameters=given)  # the model's left/right recipe has none
+    assert not (world["campaign"] / "tasks").exists()
+    result = _seal(world, seed_recipe=NEW_RECIPE, seed_rule_parameters=given)
+    effective = {**DEFAULT_PARAMETERS, **given}
+    values = _task(world)["values"]
+    assert values["seed_rule_parameters"] == _canonical(effective)
+    differing = {"rostral_distance_max": {"default": 3.1, "sealed": 3.6},
+                 "caudal_distance_min": {"default": 4.1, "sealed": 4.0}}
+    for report in (result, result["sealed"][0]):
+        assert report["seed_rule_parameters"] == effective
+        assert report["seed_rule_parameter_defaults"] == DEFAULT_PARAMETERS
+        assert report["seed_rule_parameters_not_default"] == differing
+    # The defaults are another task.
+    with pytest.raises(FileExistsError, match="different content"):
+        _seal(world, seed_recipe=NEW_RECIPE)
+
+    infer, seed, editable = DEFINITION.steps
+    _run_infer_plan(world, values, BETWEEN_PLAN)
+    command = chain.job_argv(seed, values)
+    assert command[command.index("--seed-rule-parameters") + 1] == values["seed_rule_parameters"]
+    assert seed_mod.main(command[command.index("--") + 3:]) == seed_mod.EXIT_DONE
+    assert len(chain._validated(seed, values, None)) == 64
+    run = zarr.open_group(str(world["store_a"]), mode="r", use_consolidated=False)["subject_mask_runs/seed_001"]
+    # Row 4 (d = 3.5) is rostral under the sealed window; under the default it is nobody's.
+    assert np.asarray(run["seed_valid"][4]).tolist() == [True, True, True, False]
+    binding = run.attrs["seed_model_binding"]
+    assert binding["seed_rule_parameters"] == effective
+    assert binding["seed_rules"]["default_parameters"] == DEFAULT_PARAMETERS
+    assert run.attrs["chamber_assignment"]["parameters_overridden"] == {
+        "rostral_distance_max": {"default": 3.1, "effective": 3.6},
+        "caudal_distance_min": {"default": 4.1, "effective": 4.0}}
+    # The seed check holds the run to the sealed parameters, not to the defaults.
+    with pytest.raises(chain.ProbeNotSatisfied, match="seed rule parameters .* the task sealed"):
+        chain._validated(seed, {**values, "seed_rule_parameters": _canonical(DEFAULT_PARAMETERS)}, None)
+
+
+def _run_infer_plan(world: dict, values: dict, plan: dict) -> None:
+    infer = DEFINITION.steps[0]
+    command = chain.job_argv(infer, values)
+    command = command[command.index("--") + 1:]
+    script = sfx.load_infer_script()
+    args = script._parser().parse_args(command[1:])
+    script.run(
+        store=args.store, crop_run=args.crop_run, predictor=_Predictor(plan, (sfx.SIZE, sfx.SIZE)),
+        recipe_id=args.prompt_recipe_id, score_threshold=args.score_threshold, output=args.output,
+        model={"base_weights_path": str(args.base_weights), "base_weights_sha256": args.base_weights_sha256,
+               "finetuned_state_path": str(args.finetuned_state),
+               "finetuned_state_sha256": args.finetuned_state_sha256, "load_report": {}},
+    )
+
+
+def test_the_default_parameters_leave_that_row_unseeded(world) -> None:
+    _seal(world, seed_recipe=NEW_RECIPE)
+    values = _task(world)["values"]
+    assert json.loads(values["seed_rule_parameters"]) == DEFAULT_PARAMETERS
+    _run_infer_plan(world, values, BETWEEN_PLAN)
+    command = chain.job_argv(DEFINITION.steps[1], values)
+    assert seed_mod.main(command[command.index("--") + 3:]) == seed_mod.EXIT_DONE
+    run = zarr.open_group(str(world["store_a"]), mode="r", use_consolidated=False)["subject_mask_runs/seed_001"]
+    assert np.asarray(run["seed_valid"][4]).tolist() == [True, True, False, False]
+    assert np.asarray(run["seed_reason_code"][4, 2:]).tolist() == [SEED_REASON_CODES["chamber_ambiguous"]] * 2
+    assert run.attrs["chamber_assignment"]["parameters_overridden"] == {}
+
+
+@pytest.mark.parametrize("given, message", [
+    ({"rostral_window": 3.0}, "has no seed rule parameter \\['rostral_window'\\]"),
+    ({"rostral_distance_min": 3.1}, "rostral_distance_min < rostral_distance_max"),
+    ({"rostral_distance_min": 3.5}, "rostral_distance_min < rostral_distance_max"),
+    ({"caudal_distance_max": 4.0}, "caudal_distance_min < caudal_distance_max"),
+    ({"rostral_distance_max": 4.1}, "windows overlap"),
+    ({"rostral_distance_max": 4.5}, "windows overlap"),
+    ({"caudal_distance_min": 3.0}, "windows overlap"),
+    ({"eye_separation_over_sqrt_body_area_min": 0.4}, "eye separation range"),
+    ({"eyes_area_ratio_max": 0.9}, "at least 1"),
+    ({"chamber_min_distance_gap": -1.0}, "must not be negative"),
+    ({"eyes_area_ratio_max": float("nan")}, "finite number"),
+    ({"eyes_area_ratio_max": "1.5"}, "finite number"),
+    ({"eyes_area_ratio_max": True}, "finite number"),
+])
+def test_parameters_that_cannot_be_sealed_are_refused(world, given, message) -> None:
+    with pytest.raises(sealer.SealRefused, match=message):
+        _seal(world, seed_recipe=NEW_RECIPE, seed_rule_parameters=given)
+    assert not (world["campaign"] / "tasks").exists()
+
+
+def test_the_parameter_option_on_the_command_line(world, capsys, monkeypatch) -> None:
+    monkeypatch.delenv("LSB_JOBID", raising=False)
+    option = "--seed-rule-parameter"
+    for extra, message in (
+        ([option, "rostral_distance_max=wide"], "'wide' is not a number"),
+        ([option, "rostral_distance_max"], "takes NAME=VALUE"),
+        ([option, "=3"], "takes NAME=VALUE"),
+        ([option, "rostral_distance_max=3.2", option, "rostral_distance_max=3.3"], "twice"),
+        ([option, "split=3.7"], "has no seed rule parameter"),
+        ([option, "rostral_distance_max=4.2"], "windows overlap"),
+    ):
+        assert sealer.main(_cli(world, "--seed-recipe", NEW_RECIPE, *extra)) == 65
+        assert message in capsys.readouterr().err, message
+    # The left/right recipe refuses the option.
+    assert sealer.main(_cli(world, option, "rostral_distance_max=3.2")) == 65
+    assert "has no seed rule parameters" in capsys.readouterr().err
+    assert not (world["campaign"] / "tasks").exists()
+
+    assert sealer.main(_cli(world, "--seed-recipe", NEW_RECIPE, option, "rostral_distance_max=3.2",
+                            option, "eyes_area_ratio_max=2")) == 0
+    captured = capsys.readouterr()
+    out = json.loads(captured.out)
+    assert out["seed_rule_parameters_not_default"] == {
+        "rostral_distance_max": {"default": 3.1, "sealed": 3.2},
+        "eyes_area_ratio_max": {"default": 1.5, "sealed": 2.0}}
+    assert ("note: seed rule parameter rostral_distance_max is sealed as 3.2; recipe "
+            f"{NEW_RECIPE!r} defaults to 3.1") in captured.err
+    assert "note: seed rule parameter eyes_area_ratio_max is sealed as 2.0" in captured.err
+    assert "caudal_distance_min" not in captured.err  # only what differs
+    assert json.loads(_task(world)["values"]["seed_rule_parameters"]) == {
+        **DEFAULT_PARAMETERS, "rostral_distance_max": 3.2, "eyes_area_ratio_max": 2.0}

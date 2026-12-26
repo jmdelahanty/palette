@@ -59,6 +59,18 @@ area of the stored body mask; the stored areas must also add up to the union's
 area within the allowed overlap. It cannot check that ``eyes_both`` is the
 union of two instances, nor that the stored reference and areas are theirs.
 
+The numbers of steps 4 and 6 (the two windows, the gap, the area ratio limit
+and the separation range) are seeding parameters with recipe defaults
+(``promptable_mask_prompt_recipes.effective_seed_rule_parameters``). The
+functions here take a recipe that already carries the effective values
+(``PromptRecipe.with_seed_rule_parameters``), so nothing in this module reads
+a default. To choose values for another camera, species or age, the run also
+stores, for every row with exactly two eye instances inside the body, whether
+they were accepted or not, their area ratio and their separation over
+sqrt(body area), and for every row with a valid ``eyes_both`` the d of its
+instances, named or refused; ``measure_seed_rule_parameters`` prints their
+distributions.
+
 No contours, no eye geometry and no eye-pair relation are written.
 """
 
@@ -77,6 +89,9 @@ CHAMBERS = (ROSTRAL, CAUDAL)
 EYE_MIDPOINT_METRIC = "eye_reference_midpoint_xy"
 EYE_SEPARATION_METRIC = "eye_reference_separation_px"
 EYE_AREA_METRIC = "eye_instance_area_px"
+# For every row with exactly two eye instances inside the body, accepted or refused.
+EYE_PAIR_AREA_RATIO_METRIC = "eye_pair_area_ratio"
+EYE_PAIR_SEPARATION_RATIO_METRIC = "eye_pair_separation_over_sqrt_body_area"
 INSTANCE_DISTANCE_METRIC = "swim_bladder_instance_distance"
 _AXIS_EPS = 1.0e-6
 _CODE = SEED_REASON_CODES
@@ -138,12 +153,26 @@ def eyes_plausible(first_area: float, second_area: float, separation_px: float, 
     ``eye_separation_over_sqrt_body_area_range`` (both ends inclusive).
     """
 
-    smaller, larger = sorted((float(first_area), float(second_area)))
-    if not smaller > 0.0 or not float(body_area_px) > 0.0:
+    ratio = eye_area_ratio(first_area, second_area)
+    scaled = eye_separation_ratio(separation_px, body_area_px)
+    if not np.isfinite(ratio) or not np.isfinite(scaled):
         return False
     low, high = recipe.eye_separation_over_sqrt_body_area_range
-    scaled = float(separation_px) / float(np.sqrt(float(body_area_px)))
-    return larger / smaller <= float(recipe.eyes_area_ratio_max) and float(low) <= scaled <= float(high)
+    return ratio <= float(recipe.eyes_area_ratio_max) and float(low) <= scaled <= float(high)
+
+
+def eye_area_ratio(first_area: float, second_area: float) -> float:
+    """The larger of two eye instance areas over the smaller (NaN when one is empty)."""
+
+    smaller, larger = sorted((float(first_area), float(second_area)))
+    return larger / smaller if smaller > 0.0 else float("nan")
+
+
+def eye_separation_ratio(separation_px: float, body_area_px: float) -> float:
+    """The distance between two eye centroids over sqrt(body area in pixels) (NaN without a body)."""
+
+    return (float(separation_px) / float(np.sqrt(float(body_area_px)))
+            if float(body_area_px) > 0.0 else float("nan"))
 
 
 def name_chambers(distances: Sequence[float], recipe: PromptRecipe) -> tuple[dict[int, int], str | None]:
@@ -194,6 +223,8 @@ def decide_rows(
     midpoint = np.full((count, 2), np.nan, dtype=np.float64)
     separation = np.full((count,), np.nan, dtype=np.float64)
     eye_area = np.full((count, 2), np.nan, dtype=np.float64)
+    pair_area_ratio = np.full((count,), np.nan, dtype=np.float64)
+    pair_separation_ratio = np.full((count,), np.nan, dtype=np.float64)
     distance = np.full((count, 2), np.nan, dtype=np.float64)
     fish = intermediate.detections["fish"]
     eyes = intermediate.detections["eye"]
@@ -227,6 +258,9 @@ def decide_rows(
             first, second = (eyes.mask(int(index), width) for index in eye_ix)
             first_xy, second_xy = centroid_xy(first), centroid_xy(second)
             apart = float(np.hypot(*(second_xy - first_xy)))
+            # Stored for every pair, accepted or refused, so the limits can be re-measured.
+            pair_area_ratio[offset] = eye_area_ratio(np.count_nonzero(first), np.count_nonzero(second))
+            pair_separation_ratio[offset] = eye_separation_ratio(apart, np.count_nonzero(body_mask))
             if apart <= _AXIS_EPS:
                 reasons[offset, EYES] = _CODE["eyes_coincident"]
             elif mask_iou(first, second) > float(recipe.eyes_overlap_max_iou):
@@ -274,14 +308,22 @@ def decide_rows(
         "masks": masks, "probs": probs, "reasons": reasons, "scores": scores,
         "detection_count": detection_count, "outside_dropped": outside_dropped,
         "eye_midpoint": midpoint, "eye_separation": separation, "eye_area": eye_area,
+        "eye_pair_area_ratio": pair_area_ratio, "eye_pair_separation_ratio": pair_separation_ratio,
         "instance_distance": distance,
     }
 
 
-def run_records(recipe: PromptRecipe, *, valid: np.ndarray, reasons: np.ndarray) -> dict[str, Any]:
-    """The run attributes of this layout that the left/right layout writes differently."""
+def run_records(
+    recipe: PromptRecipe, *, valid: np.ndarray, reasons: np.ndarray, defaults: PromptRecipe
+) -> dict[str, Any]:
+    """The run attributes of this layout that the left/right layout writes differently.
+
+    ``recipe`` carries the effective seed rule parameters, ``defaults`` is the
+    recipe as defined.
+    """
 
     code = _CODE
+    effective, default = recipe.seed_rule_parameters(), defaults.seed_rule_parameters()
     chambers = reasons[:, list(CHAMBERS)]
     return {
         "count_rules": dict(COUNT_RULES),
@@ -289,7 +331,16 @@ def run_records(recipe: PromptRecipe, *, valid: np.ndarray, reasons: np.ndarray)
         "chamber_assignment": {
             "method": CHAMBER_ASSIGNMENT_METHOD,
             "seed_recipe_id": recipe.recipe_id,
-            "rules": recipe.seed_rules(),
+            "rules": defaults.seed_rules(),
+            # What this run was seeded with, the recipe's defaults, and what differs.
+            "parameters": effective,
+            "parameter_defaults": default,
+            "parameters_overridden": {
+                name: {"default": default[name], "effective": value}
+                for name, value in effective.items() if value != default[name]},
+            "eye_pair_area_ratio": f"metrics/{EYE_PAIR_AREA_RATIO_METRIC}",
+            "eye_pair_separation_over_sqrt_body_area": f"metrics/{EYE_PAIR_SEPARATION_RATIO_METRIC}",
+            "eye_pair_metrics": "every_row_with_exactly_two_eye_instances_inside_the_body_accepted_or_refused",
             "eye_reference_midpoint": f"metrics/{EYE_MIDPOINT_METRIC}",
             "eye_reference_separation": f"metrics/{EYE_SEPARATION_METRIC}",
             "eye_instance_area": f"metrics/{EYE_AREA_METRIC}",
@@ -354,7 +405,8 @@ def check_eyes_rostral_caudal_run(
     if np.any(neither & (reasons[:, ROSTRAL] != reasons[:, CAUDAL])):
         return "gives the two chambers different reasons on a row that seeds neither"
     for name, shape in ((EYE_MIDPOINT_METRIC, (rows, 2)), (EYE_SEPARATION_METRIC, (rows,)),
-                        (EYE_AREA_METRIC, (rows, 2)), (INSTANCE_DISTANCE_METRIC, (rows, 2))):
+                        (EYE_AREA_METRIC, (rows, 2)), (INSTANCE_DISTANCE_METRIC, (rows, 2)),
+                        (EYE_PAIR_AREA_RATIO_METRIC, (rows,)), (EYE_PAIR_SEPARATION_RATIO_METRIC, (rows,))):
         if (metrics is None or name not in metrics or np.dtype(metrics[name].dtype) != np.float64
                 or tuple(int(v) for v in metrics[name].shape) != shape):
             return f"lacks metrics/{name} as {shape} float64"
@@ -362,6 +414,8 @@ def check_eyes_rostral_caudal_run(
     separation = np.asarray(metrics[EYE_SEPARATION_METRIC][:])
     eye_area = np.asarray(metrics[EYE_AREA_METRIC][:])
     stored = np.asarray(metrics[INSTANCE_DISTANCE_METRIC][:])
+    pair_area_ratio = np.asarray(metrics[EYE_PAIR_AREA_RATIO_METRIC][:])
+    pair_separation_ratio = np.asarray(metrics[EYE_PAIR_SEPARATION_RATIO_METRIC][:])
     referenced = (np.isfinite(midpoint).all(axis=1) & np.isfinite(separation) & (separation > _AXIS_EPS)
                   & np.isfinite(eye_area).all(axis=1))
     if not np.array_equal(referenced, eyes_valid) or np.any(~eyes_valid & ~(
@@ -379,9 +433,14 @@ def check_eyes_rostral_caudal_run(
                 if not (eye_area[row] > 0).all() or not union <= total <= union * (1.0 + overlap) + 1.0e-6:
                     return (f"stores eye instance areas {eye_area[row].tolist()} on row {row}; its eyes_both "
                             f"mask has {union} pixels")
-                if not eyes_plausible(eye_area[row, 0], eye_area[row, 1], separation[row],
-                                      np.count_nonzero(block[offset, BODY]), recipe):
-                    return f"has an eyes_both seed whose two eyes are not plausible by the recipe (row {row})"
+                body_area = np.count_nonzero(block[offset, BODY])
+                if not eyes_plausible(eye_area[row, 0], eye_area[row, 1], separation[row], body_area, recipe):
+                    return (f"has an eyes_both seed whose two eyes are not plausible by the run's seed rule "
+                            f"parameters (row {row})")
+                if (pair_area_ratio[row] != eye_area_ratio(eye_area[row, 0], eye_area[row, 1])
+                        or pair_separation_ratio[row] != eye_separation_ratio(separation[row], body_area)):
+                    return (f"stores eye pair ratios {pair_area_ratio[row]}, {pair_separation_ratio[row]} on "
+                            f"row {row} that its eye areas, separation and body do not give")
             if reasons[row, ROSTRAL] in refused:
                 finite = [float(value) for value in stored[row] if np.isfinite(value)]
                 if not finite or finite != sorted(finite) or name_chambers(finite, recipe)[1] != refused[
@@ -403,7 +462,7 @@ def check_eyes_rostral_caudal_run(
             named, _refusal = name_chambers(sorted(measured), recipe)
             if measured != sorted(measured) or sorted(named) != seeded:
                 return (f"seeds {[recipe.mask_labels[chamber] for chamber in seeded]} on row {row} at "
-                        f"distances {measured}, which the recipe's windows "
+                        f"distances {measured}, which the run's windows "
                         f"{list(recipe.rostral_distance_window)} and {list(recipe.caudal_distance_window)} "
                         f"and gap {float(recipe.chamber_min_distance_gap)} do not name that way")
     return None
@@ -414,11 +473,15 @@ __all__ = [
     "CHAMBER_ASSIGNMENT_METHOD",
     "EYE_AREA_METRIC",
     "EYE_MIDPOINT_METRIC",
+    "EYE_PAIR_AREA_RATIO_METRIC",
+    "EYE_PAIR_SEPARATION_RATIO_METRIC",
     "EYE_SEPARATION_METRIC",
     "INSTANCE_DISTANCE_METRIC",
     "chamber_distance",
     "check_eyes_rostral_caudal_run",
     "decide_rows",
+    "eye_area_ratio",
+    "eye_separation_ratio",
     "eyes_plausible",
     "in_window",
     "mask_iou",

@@ -41,6 +41,17 @@ bladder instances named rostral and caudal by their distance from the eyes.
 Its rule parameters are in ``seed_rules()``, which every seed run made with it
 records in its model binding and the validator compares with the recipe.
 
+The numbers of that recipe's rules (the two distance windows, the minimum
+gap, the eye area ratio limit and the eye separation range) are seeding
+parameters, like the score threshold: the recipe holds defaults, the sealing
+command may be given other values for a campaign (other cameras, species or
+ages need other values), the effective values are sealed in the task
+(``seed_rule_parameters``), recorded in the seed run's model binding beside
+the recipe's defaults, and the validator holds a run to its recorded and
+sealed values, not to the defaults (``effective_seed_rule_parameters``). The
+left/right recipe has no such parameters; its eye-rule limits stay recipe
+constants.
+
 Two recipes with the same prompts are the same model inputs with different
 post-processing (``same_model_inputs``): a model registered for one may seed
 with the other when the sealing command is told so, and both ids are sealed.
@@ -48,7 +59,8 @@ with the other when the sealing command is told so, and both ids are sealed.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import math
 from typing import Any, Mapping
 
 from ..shared.zarr.subject_mask_schema import (
@@ -135,6 +147,44 @@ class PromptRecipe:
             "heading_min_body_lead": float(self.heading_min_body_lead),
         }
 
+    def seed_rule_parameters(self) -> dict[str, float]:
+        """The recipe's values of its seeding rule parameters, by name; empty for left/right.
+
+        For a recipe as defined these are the defaults; for one returned by
+        ``with_seed_rule_parameters`` they are the effective values.
+        """
+
+        if self.layout == LAYOUT_LEFT_RIGHT:
+            return {}
+        return {
+            "rostral_distance_min": float(self.rostral_distance_window[0]),
+            "rostral_distance_max": float(self.rostral_distance_window[1]),
+            "caudal_distance_min": float(self.caudal_distance_window[0]),
+            "caudal_distance_max": float(self.caudal_distance_window[1]),
+            "chamber_min_distance_gap": float(self.chamber_min_distance_gap),
+            "eyes_area_ratio_max": float(self.eyes_area_ratio_max),
+            "eye_separation_over_sqrt_body_area_min": float(self.eye_separation_over_sqrt_body_area_range[0]),
+            "eye_separation_over_sqrt_body_area_max": float(self.eye_separation_over_sqrt_body_area_range[1]),
+        }
+
+    def with_seed_rule_parameters(self, parameters: Mapping[str, float]) -> "PromptRecipe":
+        """This recipe with the given complete, checked parameter set in place of its defaults."""
+
+        if self.layout == LAYOUT_LEFT_RIGHT:
+            if parameters:
+                raise SeedRuleParameterError(f"recipe {self.recipe_id!r} has no seed rule parameters")
+            return self
+        return replace(
+            self,
+            rostral_distance_window=(parameters["rostral_distance_min"], parameters["rostral_distance_max"]),
+            caudal_distance_window=(parameters["caudal_distance_min"], parameters["caudal_distance_max"]),
+            chamber_min_distance_gap=parameters["chamber_min_distance_gap"],
+            eyes_area_ratio_max=parameters["eyes_area_ratio_max"],
+            eye_separation_over_sqrt_body_area_range=(
+                parameters["eye_separation_over_sqrt_body_area_min"],
+                parameters["eye_separation_over_sqrt_body_area_max"]),
+        )
+
     def seed_rules(self) -> dict[str, Any] | None:
         """The rules of a layout other than left/right, as every seed run records them.
 
@@ -158,9 +208,6 @@ class PromptRecipe:
             "eyes_plausibility": (
                 "larger_area_over_smaller_at_most_eyes_area_ratio_max_and_centroid_separation_over_"
                 "sqrt_body_area_px_within_range_inclusive"),
-            "eyes_area_ratio_max": float(self.eyes_area_ratio_max),
-            "eye_separation_over_sqrt_body_area_range": [
-                float(value) for value in self.eye_separation_over_sqrt_body_area_range],
             "eye_sides": "not_assigned",
             "swim_bladder_instances": "at_most_two_inside_the_body",
             "swim_bladders_overlap_max_iou": float(self.swim_bladders_overlap_max_iou),
@@ -168,18 +215,20 @@ class PromptRecipe:
             "chamber_distance": (
                 "distance_from_eye_midpoint_to_instance_centroid_over_distance_between_eye_centroids"),
             "distance_windows": "inclusive_at_both_ends",
-            "rostral_distance_window": [float(value) for value in self.rostral_distance_window],
-            "caudal_distance_window": [float(value) for value in self.caudal_distance_window],
             "two_instances": (
                 "nearer_is_rostral_farther_is_caudal_only_if_nearer_in_rostral_window_and_farther_in_"
                 "caudal_window_else_neither_chamber"),
-            "chamber_min_distance_gap": float(self.chamber_min_distance_gap),
             "one_instance": (
                 "rostral_if_distance_in_rostral_window_caudal_if_in_caudal_window_other_chamber_empty_"
                 "not_valid_else_neither_chamber"),
             "without_valid_eyes_both": "no_chamber_seeded_no_body_centroid_fallback",
             "contours": "none",
             "eye_geometry": "none",
+            # The numbers of the rules above are seeding parameters: sealed per
+            # task and recorded per run as ``seed_rule_parameters``. These are
+            # the values a task gets when the sealing command is given none.
+            "parameters": "seed_rule_parameters_sealed_in_the_task_and_recorded_in_the_model_binding",
+            "default_parameters": self.seed_rule_parameters(),
         }
 
     def as_record(self) -> dict[str, object]:
@@ -239,7 +288,9 @@ PROMPT_RECIPE_DEFINITIONS: Mapping[str, PromptRecipe] = {
         # 2.0), 3 at 6 or more, none between 3.0 and 4.4. Outside the two
         # windows no chamber is named. Eye area ratio larger/smaller at most
         # 1.173; eye separation over sqrt(body area) 0.230-0.276. All of it
-        # must be re-measured on the first real store; a change is a new recipe.
+        # must be re-measured on the first real store. These five are defaults
+        # of seeding parameters (``seed_rule_parameters``), not fixed values:
+        # a campaign on another camera, species or age seals its own.
         chamber_min_distance_gap=1.0,
         rostral_distance_window=(2.0, 3.1),
         caudal_distance_window=(4.1, 5.7),
@@ -281,6 +332,88 @@ def effective_inference_parameters(
     }
 
 
+class SeedRuleParameterError(ValueError):
+    """Seed rule parameters that the recipe does not have or that contradict each other."""
+
+
+def effective_seed_rule_parameters(
+    recipe_id: str, overrides: Mapping[str, Any] | None = None
+) -> dict[str, float]:
+    """The recipe's default seed rule parameters with any given value in their place, checked.
+
+    Empty for a recipe of the left/right layout, which has none (any override
+    is refused). Refused: a name the recipe does not have, a value that is
+    not a finite number, a window or range whose minimum is not below its
+    maximum, rostral and caudal windows that overlap or touch, a negative
+    distance or gap, an area ratio limit below 1, a separation minimum that
+    is not positive.
+    """
+
+    recipe = prompt_recipe(recipe_id)
+    parameters = recipe.seed_rule_parameters()
+    overrides = dict(overrides or {})
+    if not parameters:
+        if overrides:
+            raise SeedRuleParameterError(
+                f"recipe {recipe.recipe_id!r} has no seed rule parameters; got {sorted(overrides)}")
+        return {}
+    unknown = sorted(set(overrides) - set(parameters))
+    if unknown:
+        raise SeedRuleParameterError(
+            f"recipe {recipe.recipe_id!r} has no seed rule parameter {unknown}; it has {sorted(parameters)}")
+    for name, value in overrides.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise SeedRuleParameterError(f"seed rule parameter {name} must be a finite number; got {value!r}")
+        parameters[name] = float(value)
+    p = parameters
+    problems = [message for wrong, message in (
+        (p["rostral_distance_min"] < 0.0, "rostral_distance_min must not be negative"),
+        (not p["rostral_distance_min"] < p["rostral_distance_max"],
+         "the rostral window needs rostral_distance_min < rostral_distance_max"),
+        (not p["caudal_distance_min"] < p["caudal_distance_max"],
+         "the caudal window needs caudal_distance_min < caudal_distance_max"),
+        (not p["rostral_distance_max"] < p["caudal_distance_min"],
+         "the rostral and caudal windows overlap (rostral_distance_max must be below caudal_distance_min)"),
+        (p["chamber_min_distance_gap"] < 0.0, "chamber_min_distance_gap must not be negative"),
+        (p["eyes_area_ratio_max"] < 1.0, "eyes_area_ratio_max must be at least 1"),
+        (not 0.0 < p["eye_separation_over_sqrt_body_area_min"] < p["eye_separation_over_sqrt_body_area_max"],
+         "the eye separation range needs 0 < eye_separation_over_sqrt_body_area_min < "
+         "eye_separation_over_sqrt_body_area_max"),
+    ) if wrong]
+    if problems:
+        raise SeedRuleParameterError(f"seed rule parameters {parameters}: " + "; ".join(problems))
+    return parameters
+
+
+def seed_rule_parameters_json(parameters: Mapping[str, float]) -> str:
+    """Canonical JSON of a parameter set (the sealed task value; ``{}`` for left/right)."""
+
+    import json
+
+    return json.dumps({str(key): float(value) for key, value in parameters.items()},
+                      sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def parse_seed_rule_parameters_json(recipe_id: str, text: str) -> dict[str, float]:
+    """A sealed parameter set: canonical JSON of exactly the recipe's parameters, checked."""
+
+    import json
+
+    try:
+        document = json.loads(str(text))
+    except ValueError as exc:
+        raise SeedRuleParameterError(f"seed rule parameters are not JSON: {exc}") from exc
+    if not isinstance(document, dict):
+        raise SeedRuleParameterError("seed rule parameters must be a JSON object")
+    parameters = effective_seed_rule_parameters(recipe_id, document)
+    if set(document) != set(parameters):
+        raise SeedRuleParameterError(
+            f"seed rule parameters must name exactly {sorted(parameters)}; got {sorted(document)}")
+    if seed_rule_parameters_json(parameters) != str(text):
+        raise SeedRuleParameterError("seed rule parameters are not canonical JSON (sorted keys, no whitespace)")
+    return parameters
+
+
 def same_model_inputs(first_recipe_id: str, second_recipe_id: str) -> bool:
     """True when the two recipes call the model with exactly the same prompts."""
 
@@ -293,8 +426,12 @@ __all__ = [
     "PART_OUTSIDE_BODY_RULE",
     "PROMPT_RECIPE_DEFINITIONS",
     "PromptRecipe",
+    "SeedRuleParameterError",
     "UnknownPromptRecipe",
     "effective_inference_parameters",
+    "effective_seed_rule_parameters",
+    "parse_seed_rule_parameters_json",
     "prompt_recipe",
     "same_model_inputs",
+    "seed_rule_parameters_json",
 ]

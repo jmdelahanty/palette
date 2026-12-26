@@ -77,7 +77,9 @@ def test_the_sealed_task_has_exactly_the_chain_keys_and_the_registered_model(wor
     assert mfx.sha(world["registry"]) == before  # read-only
     task = _task(world)
     values = task["values"]
-    assert set(values) == set(DEFINITION.task_keys) and len(values) == 25
+    assert set(values) == set(DEFINITION.task_keys) and len(values) == 26
+    # The left/right recipe has no rule parameters.
+    assert values["seed_rule_parameters"] == "{}"
     # The model's own recipe and no trained-on override: the two fixed values.
     assert values["seed_recipe_id"] == values["prompt_recipe_id"] == "sam3_text_prompts_v1"
     assert values["trained_on_override"] == '{"used":false}'
@@ -517,13 +519,14 @@ def test_the_seed_step_refuses_a_crop_run_whose_compression_changed_after_sealin
     assert not (world["store_a"] / "subject_mask_runs").exists()
 
 
-_RECIPE_KEYS = ("seed_recipe_id", "trained_on_override")
+_RECIPE_KEYS = ("seed_recipe_id", "trained_on_override", "seed_rule_parameters")
 
 
 @pytest.mark.parametrize("absent, count", [
     (("crop_pixel_contract", "crop_source_compression", "crop_row_naming", *_RECIPE_KEYS), 20),
     (("crop_row_naming", *_RECIPE_KEYS), 22),
     (_RECIPE_KEYS, 23),
+    (("seed_rule_parameters",), 25),
 ])
 def test_a_task_sealed_before_the_crop_source_keys_is_never_driven_again_and_its_done_steps_stay_done(
     world, absent, count
@@ -533,7 +536,8 @@ def test_a_task_sealed_before_the_crop_source_keys_is_never_driven_again_and_its
     A task of the 22-key definition (the crop source keys without the row
     naming; none was ever sealed) is handled the same way, and so is a task of
     the 23-key definition (before the seed recipe and the trained-on override
-    were sealed).
+    were sealed) and of the 25-key definition (before the seed rule parameters
+    were).
     """
 
     _seal(world)
