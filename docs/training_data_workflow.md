@@ -212,7 +212,10 @@ left rows out: root attribute
 only the ones its row gate had selected). The rows exported are, as always,
 the export's own `source_index/source_roi_idx`. An export with no such source
 has no such key and is what it was. The rows are listed in full, not
-digested (a crop run like the 2026-12-07 one has 2 fallback rows of 2266).
+digested. On the real training stores as of 2026-12-25, three crop runs have
+such rows: the 2026-12-07 pigmented store (2 of 2,266) and two reviewed
+Batman stores of 2026-07-21T20-12-57Z, arena_1 and arena_3
+(`..._reviewed_acquisition_crops_384_v1_training.zarr`, 1 of 200 each).
 
 A source left with no row gives no row and stays listed, with its source
 record, as a source with no rows always did (a keypoint source whose selected
