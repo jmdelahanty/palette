@@ -265,6 +265,28 @@ def _source_run(family: str, attrs: Mapping[str, Any]) -> str | None:
     return None
 
 
+# Which ruler a subject-shape run's stored points are on, by its method. Both
+# are labelled ``continuous`` in the store; only the bundle v13 successor holds
+# what that label means. Mirrors the profile constants in
+# ``fisheye.shared.subject_shape_coordinate_publication`` (a test keeps the two
+# in step); spelled out here because this module reads attrs from ``zarr.json``
+# without importing the analysis stack.
+SUBJECT_SHAPE_METHOD_POINT_CONVENTION = {
+    "subject_shape_from_refined_masks_v11": "raster_index",
+    "subject_shape_from_recording_mask_bundle_v12": "raster_index",
+    "subject_shape_from_recording_mask_bundle_v13": "continuous_pixel_edge",
+}
+
+
+def subject_shape_point_convention(attrs: Mapping[str, Any]) -> str | None:
+    """``raster_index`` or ``continuous_pixel_edge`` for a known method, else None.
+
+    Nothing is inferred from stored values or from an older method name.
+    """
+
+    return SUBJECT_SHAPE_METHOD_POINT_CONVENTION.get(str(attrs.get("method")))
+
+
 class _AttrsOnly:
     """A run's attrs as read from its ``zarr.json``, for readers that take a group."""
 
@@ -373,6 +395,11 @@ def scan_runs(zarr_path: Path) -> list[dict[str, Any]]:
                     "source_run": _source_run(family, attrs),
                     "point_coordinate_space": attrs.get("point_coordinate_space") or attrs.get("coordinate_system"),
                     **(crop_compression_columns(attrs) if family == "crop_runs" else {}),
+                    **(
+                        {"stored_point_convention": subject_shape_point_convention(attrs)}
+                        if family == "analysis/subject_shape_runs"
+                        else {}
+                    ),
                 }
             )
     return rows
@@ -793,7 +820,9 @@ def _git_commit() -> str | None:
         return None
 
 
-# Filled only for mask-derived keypoint versions (see resolve_mask_derivation);
+# Filled only for mask-derived keypoint versions (see resolve_mask_derivation),
+# except stored_point_convention, which is also filled for subject-shape runs
+# from their method (see subject_shape_point_convention);
 # run_schema_id is the run's own schema_id attr and is filled for every run.
 MASK_DERIVATION_COLUMNS = (
     "run_schema_id", "stored_point_convention", "mask_derivation_status",
