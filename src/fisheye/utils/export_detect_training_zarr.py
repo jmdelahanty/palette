@@ -64,6 +64,11 @@ from fisheye.shared.training_zarr_helpers import (
     split_by_recording,
     split_recording_row_counts,
 )
+from fisheye.shared.zarr.detect_training_box_source import (
+    require_no_box_sources_for_copy_export,
+    training_export_box_sources,
+    verify_manifest_box_source,
+)
 from fisheye.shared.zarr_metadata import get_downsample_array_name, get_downsample_array_path
 from fisheye.shared.zarr.training_image_storage import (
     direct_resize_preserves_aspect,
@@ -2013,6 +2018,11 @@ def _discover_merge_sources(
         if "raw_video" not in root:
             raise KeyError(f"{source_zarr}: missing raw_video group.")
         raw = root["raw_video"]
+        # A manifest that names its box run (prepare_detect_training --refined-run)
+        # has that run admitted again here; a manifest without the record is unchanged.
+        verify_manifest_box_source(
+            root, dataset, manifest=manifest, source_zarr=source_zarr
+        )
         # What planning reads from this source; the copy adds to it.
         reads = SourceReadLog()
 
@@ -3059,6 +3069,10 @@ def _export_merged(
         SOURCE_RUN_DIGESTS_KEY: build_source_run_digests(
             source_digest_records, export_tool=SOURCE_DIGEST_EXPORT_TOOL
         ),
+        # Which reviewed box run each source's boxes are, when the manifest names it.
+        **training_export_box_sources(
+            manifest.datasets, [spec.dataset_id for spec in source_specs]
+        ),
     }
     # A split by recording replaces the ratio-and-seed record; nothing else changes.
     if split_record is not None:
@@ -3740,6 +3754,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     run_name = f"training_export_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    require_no_box_sources_for_copy_export(manifest.datasets)
     plans = _build_plan(manifest, out_dir)
 
     print(f"Manifest: {args.manifest}")
