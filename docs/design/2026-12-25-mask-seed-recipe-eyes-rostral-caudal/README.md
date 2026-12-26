@@ -57,33 +57,62 @@ Measurements taken afterwards from the same trial output, to set the limits belo
   "eyes_both": "union_of_exactly_two_plausible_eye_instances_inside_the_body_with_iou_at_most_eyes_overlap_max_iou",
   "eyes_overlap_max_iou": 0.05,
   "eyes_plausibility": "larger_area_over_smaller_at_most_eyes_area_ratio_max_and_centroid_separation_over_sqrt_body_area_px_within_range_inclusive",
-  "eyes_area_ratio_max": 1.5,
-  "eye_separation_over_sqrt_body_area_range": [
-    0.18,
-    0.34
-  ],
   "eye_sides": "not_assigned",
   "swim_bladder_instances": "at_most_two_inside_the_body",
   "swim_bladders_overlap_max_iou": 0.05,
   "chamber_reference": "eyes_both_valid_midpoint_of_the_two_eye_instance_centroids",
   "chamber_distance": "distance_from_eye_midpoint_to_instance_centroid_over_distance_between_eye_centroids",
   "distance_windows": "inclusive_at_both_ends",
-  "rostral_distance_window": [
-    2.0,
-    3.1
-  ],
-  "caudal_distance_window": [
-    4.1,
-    5.7
-  ],
   "two_instances": "nearer_is_rostral_farther_is_caudal_only_if_nearer_in_rostral_window_and_farther_in_caudal_window_else_neither_chamber",
-  "chamber_min_distance_gap": 1.0,
   "one_instance": "rostral_if_distance_in_rostral_window_caudal_if_in_caudal_window_other_chamber_empty_not_valid_else_neither_chamber",
   "without_valid_eyes_both": "no_chamber_seeded_no_body_centroid_fallback",
   "contours": "none",
-  "eye_geometry": "none"
+  "eye_geometry": "none",
+  "parameters": "seed_rule_parameters_sealed_in_the_task_and_recorded_in_the_model_binding",
+  "default_parameters": {
+    "rostral_distance_min": 2.0,
+    "rostral_distance_max": 3.1,
+    "caudal_distance_min": 4.1,
+    "caudal_distance_max": 5.7,
+    "chamber_min_distance_gap": 1.0,
+    "eyes_area_ratio_max": 1.5,
+    "eye_separation_over_sqrt_body_area_min": 0.18,
+    "eye_separation_over_sqrt_body_area_max": 0.34
+  }
 }
 ```
+
+### The rule numbers are seeding parameters, not fixed values
+
+The owner, on the windows and limits (2026-12-25): "this can't be hardcoded, we have different cameras and videos that we will be training on/seeding from." The quantities stay scale-free (eye separations; ratios), and their values are seeding parameters that work the way `score_threshold` and `part_outside_body_max_fraction` already do:
+
+| parameter | default | meaning |
+|---|---|---|
+| `rostral_distance_min`, `rostral_distance_max` | 2.0, 3.1 | the rostral window of d, both ends inclusive |
+| `caudal_distance_min`, `caudal_distance_max` | 4.1, 5.7 | the caudal window of d, both ends inclusive |
+| `chamber_min_distance_gap` | 1.0 | two instances closer than this in d are refused |
+| `eyes_area_ratio_max` | 1.5 | larger eye instance area over the smaller |
+| `eye_separation_over_sqrt_body_area_min`, `..._max` | 0.18, 0.34 | eye centroid separation over sqrt(body area in pixels), inclusive |
+
+- **Recipe default:** `PromptRecipe.seed_rule_parameters()`; in the recipe record as `seed_rules.default_parameters`.
+- **Sealer option:** `--seed-rule-parameter NAME=VALUE`, repeatable. Refused: a name the recipe does not have, a value that is not a finite number, a name given twice, a window or range whose minimum is not below its maximum, rostral and caudal windows that overlap or touch, a negative distance or gap, an area ratio limit below 1, and any parameter at all for a recipe that has none (the left/right recipe).
+- **Sealed:** one task key, `seed_rule_parameters`, the canonical JSON of the complete effective set (all eight, defaults included), or `{}` for the left/right recipe.
+- **Seed step:** `--seed-rule-parameters JSON`; refused unless it is canonical JSON of exactly the recipe's parameters and consistent.
+- **Recorded on the seed run:** `seed_model_binding.seed_rule_parameters` (effective) beside `seed_model_binding.seed_rules.default_parameters` (the recipe's), and `chamber_assignment.parameters`, `parameter_defaults` and `parameters_overridden` (name to default and effective), so a reader sees what was overridden. A left/right run records none of it.
+- **Validated:** the run's rows are held to the run's own recorded parameters, and, given the task's values, the recorded set must be the sealed one. Nothing is compared with the recipe's defaults.
+- **Reported:** the sealing result and each store's report carry `seed_rule_parameters`, `seed_rule_parameter_defaults` and `seed_rule_parameters_not_default`; one stderr note per parameter that differs from the default.
+- The two IoU limits (`eyes_overlap_max_iou`, `swim_bladders_overlap_max_iou`) and the left/right recipe's eye-rule limits stay recipe constants, checked against the recipe as before. `sam3_text_prompts_v1.as_record()` is unchanged.
+
+### Choosing the parameters for a campaign
+
+The right values for another camera, species or age are not known before seeding. A seed run of this recipe stores what the rules measured, also where they refused:
+
+- `metrics/swim_bladder_instance_distance`: d of every instance on rows with a valid `eyes_both` and one or two instances, named or refused;
+- `metrics/eye_pair_area_ratio` and `metrics/eye_pair_separation_over_sqrt_body_area`: for every row with exactly two eye instances inside the body, accepted or refused.
+
+`python -m fisheye.segmentation.measure_seed_rule_parameters STORE --seed-run RUN [--json]` (function `measure_seed_rule_parameters`; read-only, unconsolidated, writes nothing) prints, for those three quantities, the count, percentiles (0, 1, 5, 25, 50, 75, 95, 99, 100) and a coarse histogram; how many values lie inside the run's own parameters; the gap between the two instances of a row; and how many rows each rule refused per component. The intended use: seed a first store (the defaults, or wide values), read the distributions, seal the next campaign with values chosen from them.
+
+What it cannot show: d on a row whose eyes were refused (no reference to measure from). Choose the eye parameters first, seed again, then read d. Rows with three or more instances, overlapping instances or no body store no d.
 
 ### The rules, per row, in this order (`fisheye.segmentation.seed_eyes_rostral_caudal.decide_rows`)
 
@@ -91,15 +120,15 @@ Measurements taken afterwards from the same trial output, to set the limits belo
 2. **Body: exactly one fish instance**, by the left/right recipe's own function. More than one is `too_many_detections`; the highest-scoring one is not taken (see "Where the brief and the code disagreed"). Without a valid body nothing else is seeded: `body_unavailable` for a part that was detected, `no_detection` otherwise. The eye rule is therefore never reached without a valid body.
 3. **Part-inside-body rule**, as today and before counting: an eye or swim bladder instance with more than the sealed fraction of its pixels outside the body is dropped.
 4. **`eyes_both`:** exactly two eye instances left (`no_detection`, `one_eye_only`, `too_many_detections` otherwise), whose centroids are not the same point (`eyes_coincident`), whose IoU is at most `eyes_overlap_max_iou` (`eyes_overlap`), and which are **plausibly the two eyes** (`eyes_implausible` otherwise):
-   - the larger area over the smaller is at most `eyes_area_ratio_max` (1.5; measured at most 1.173);
-   - the distance between the two centroids over sqrt(body area in pixels) is within `eye_separation_over_sqrt_body_area_range` (0.18 to 0.34, both ends inclusive; measured 0.230 to 0.276).
+   - the larger area over the smaller is at most `eyes_area_ratio_max` (default 1.5; measured at most 1.173);
+   - the distance between the two centroids over sqrt(body area in pixels) is within `eye_separation_over_sqrt_body_area_min` to `..._max` (default 0.18 to 0.34, both ends inclusive; measured 0.230 to 0.276).
 
    The mask is the OR of the two; the probability is their per-pixel maximum; `metrics/model_score` is the lower of the two scores. No left/right, no heading rule, no keypoint cross-check (the seed command refuses a keypoint run with this recipe). The case this is for: both real eyes fused into one instance plus a small false "eye" elsewhere would otherwise give a wrong reference, and a bladder truly at the caudal place could be named rostral. With it the eyes are not seeded and nothing is named.
 5. **Swim bladder:** none left is `no_detection` on both chambers; more than two is `too_many_detections` on both; two whose IoU exceeds `swim_bladders_overlap_max_iou` is `swim_bladders_overlap` on both.
-6. **Rostral and caudal** need a valid `eyes_both`; without one both chambers are `eye_reference_unavailable` (the body centroid is never used instead). d is as defined above, in float64. A chamber is named only when its d lies in its window: rostral `[2.0, 3.1]`, caudal `[4.1, 5.7]`, **both ends inclusive**. Between and outside the windows is "don't know".
+6. **Rostral and caudal** need a valid `eyes_both`; without one both chambers are `eye_reference_unavailable` (the body centroid is never used instead). d is as defined above, in float64. A chamber is named only when its d lies in its window: by default rostral `[2.0, 3.1]`, caudal `[4.1, 5.7]`, **both ends inclusive**. Between and outside the windows is "don't know".
    - Two instances: if their d differ by less than `chamber_min_distance_gap` (1.0), both are refused, `chambers_too_close`. Otherwise the nearer is `swim_bladder_rostral` and the farther `swim_bladder_caudal` only when the nearer lies in the rostral window **and** the farther in the caudal window; if not, neither chamber is seeded, `chamber_ambiguous` on both.
    - One instance: rostral inside the rostral window, caudal inside the caudal window; the other chamber is then empty and not valid, `chamber_not_detected` (an empty seed the labeler draws or marks absent). Outside both windows neither chamber is seeded, `chamber_ambiguous` on both. A curled fish whose only blob is at d 3.5, and one blob spanning both chambers at about 3.65 to 3.7, seed nothing.
-   - The gap is implied by the windows (they are 1.0 apart) and is kept, recorded and checked. One consequence of floating point: 4.1 - 3.1 is 0.9999999999999996, so a pair exactly at the two facing ends is refused as too close. Nothing is named wrongly by it.
+   - With the default values the gap is implied by the windows (they are 1.0 apart); it is kept, recorded and checked, and with other windows it is a rule of its own. One consequence of floating point: 4.1 - 3.1 is 0.9999999999999996, so a pair exactly at the two facing ends is refused as too close. Nothing is named wrongly by it.
 7. All four channels are written as available. Every empty is `seed_valid` false with its reason. No contours, no eye geometry and no eye-pair relation are written, and `component_contours_components` is not declared.
 
 ### Reason codes
@@ -120,9 +149,9 @@ A run of the left/right layout lists codes 0 to 13 in `seed_validity_contract.re
 ### What a run of this recipe holds
 
 - `method` `promptable_subject_mask_seed_v4`, `label_schema_id` `subject_v1_eyes_rostral_caudal`, the four labels, `(N, 4, H, W)` masks and probabilities, `(N, 4)` `seed_valid` and `seed_reason_code`.
-- `seed_model_binding`: `prompt_recipe_id` (the model's recipe, the one the intermediate was made with), `seed_recipe_id` (this recipe), `prompts`, `eye_rule_limits` (`{"eyes_overlap_max_iou": 0.05}`), `seed_rules` (the record above).
+- `seed_model_binding`: `prompt_recipe_id` (the model's recipe, the one the intermediate was made with), `seed_recipe_id` (this recipe), `prompts`, `eye_rule_limits` (`{"eyes_overlap_max_iou": 0.05}`), `seed_rules` (the record above, with the default parameters), `seed_rule_parameters` (the effective parameters).
 - `seed_validity_contract.count_rules` for the four components; `chamber_assignment` (method, the rules, where the measurements are, row counts by outcome).
-- `metrics`: the common arrays, and in place of `eye_assignment_reference`, `eye_assignment_body_fallback` and `eye_keypoint_check`: `eye_reference_midpoint_xy` `(N, 2)`, `eye_reference_separation_px` `(N,)`, `eye_instance_area_px` `(N, 2)` and `swim_bladder_instance_distance` `(N, 2)`, float64, NaN where not measured. The distances are nearer first and are kept for refused instances too.
+- `metrics`: the common arrays, and in place of `eye_assignment_reference`, `eye_assignment_body_fallback` and `eye_keypoint_check`: `eye_reference_midpoint_xy` `(N, 2)`, `eye_reference_separation_px` `(N,)`, `eye_instance_area_px` `(N, 2)`, `eye_pair_area_ratio` `(N,)`, `eye_pair_separation_over_sqrt_body_area` `(N,)` and `swim_bladder_instance_distance` `(N, 2)`, float64, NaN where not measured. The two pair ratios are stored for refused pairs too. The distances are nearer first and are kept for refused instances too.
 - Per-component provenance with the prompt key; the chambers also name the assignment method.
 
 ## Which recipe a seed uses
@@ -160,18 +189,19 @@ A store whose crops the model *was* trained on seals with the fixed value `{"use
 
 **What the validator cannot check.** It does not open the registry, so it cannot tell that a run *should* carry an override. A run whose record was removed validates when no sealed task is given; the chain always gives the sealed task, and then it is refused.
 
-## Task keys: 23 to 25
+## Task keys: 23 to 26
 
-Two keys were added to `workflows/chains/subject_mask_seed.json`, both always present so the chain has one definition:
+Three keys were added to `workflows/chains/subject_mask_seed.json`, all always present so the chain has one definition:
 
 | key | value when the option is not used | example when used |
 |---|---|---|
 | `seed_recipe_id` | the model's `prompt_recipe_id` (`sam3_text_prompts_v1`) | `sam3_text_prompts_eyes_rostral_caudal_v1` |
 | `trained_on_override` | `{"used":false}` | the canonical JSON of the record above |
+| `seed_rule_parameters` | `{}` for the left/right recipe; the eight defaults for this recipe | `{"caudal_distance_max":5.7,"caudal_distance_min":4.0,"chamber_min_distance_gap":1.0,"eye_separation_over_sqrt_body_area_max":0.34,"eye_separation_over_sqrt_body_area_min":0.18,"eyes_area_ratio_max":1.5,"rostral_distance_max":3.6,"rostral_distance_min":2.0}` |
 
-`seed_recipe_id` is a plain id, not a JSON record: with `prompt_recipe_id` beside it, both ids are sealed and nothing else needs to be said. The definition's digest is `39b1c4e9…c007` (25 keys); it was `38b1a285…5b67` with 23.
+`seed_recipe_id` is a plain id, not a JSON record: with `prompt_recipe_id` beside it, both ids are sealed and nothing else needs to be said. The definition's digest is `1c92a733…eedd` (26 keys); it was `38b1a285…5b67` with 23.
 
-**Tasks of earlier definitions** are handled as before (`docs/design/2026-12-24-seed-crop-compression/README.md`, "What happens to what exists"): `chain.load_task` refuses a task whose keys are not exactly the definition's, `plan` lists it as skipped, and a step with a sentinel stays done without the task being read. An old task with an unfinished step cannot be finished under this definition. This now applies to 23-key tasks too. If this change is deployed before any store is sealed under PR #695's definition, no 23-key task will exist outside tests; that is expected, and nothing depends on it: a test covers the 20-, 22- and 23-key tasks.
+**Tasks of earlier definitions** are handled as before (`docs/design/2026-12-24-seed-crop-compression/README.md`, "What happens to what exists"): `chain.load_task` refuses a task whose keys are not exactly the definition's, `plan` lists it as skipped, and a step with a sentinel stays done without the task being read. An old task with an unfinished step cannot be finished under this definition. This now applies to 23-key and 25-key tasks too (25 keys: this change before the parameters were sealed; it existed only on this branch). If this change is deployed before any store is sealed under PR #695's definition, no 23-key task will exist outside tests; that is expected, and nothing depends on it: a test covers the 20-, 22-, 23- and 25-key tasks.
 
 ## Version decisions
 
@@ -207,14 +237,14 @@ A seed run that carries `seed_trained_on_override` with `used` true has that rec
 
 - **Scientific/schema change:** a new seeding recipe with its own rules, writing a schema no seed wrote before. Added beside the existing recipe.
 - **A refusal lifted, deliberately and only on request:** a store whose crops are not in the model's `trained_on_crops` is sealed when the override option is given, and the override is recorded.
-- **Persisted-grammar changes:** two task keys (new definition digest; old tasks handled as above); reason codes 14 to 19; `seed_model_binding.seed_recipe_id` and `seed_rules`, `chamber_assignment`, four metrics and `seed_trained_on_override` (on the seed run and, copied, on its editable run), all only on runs that use the new recipe or the override. The seed method and the `seed_crop_source` schema are unchanged.
+- **Persisted-grammar changes:** three task keys (new definition digest; old tasks handled as above); reason codes 14 to 19; `seed_model_binding.seed_recipe_id`, `seed_rules` and `seed_rule_parameters`, `chamber_assignment`, six metrics and `seed_trained_on_override` (on the seed run and, copied, on its editable run), all only on runs that use the new recipe or the override. The seed method and the `seed_crop_source` schema are unchanged.
 - **Enforcement correction:** assembly refuses a source run of the new schema by every route.
 - **Identical, with one exception** (the exception: `seed_intermediate.producer.script_sha256` changes for every left/right run seeded after this deploys, because the infer script's recipe table gained an entry and that attribute is the script file's hash; the script's behaviour for a left/right task is unchanged. The fingerprint leaves `seed_intermediate` out for this reason, with the timestamps, `run_provenance` and `seed_crop_source`, which hold paths, times and code versions). Pinned by the existing tests, which pass unchanged except for the task key count, and by a fingerprint of a `sam3_text_prompts_v1` run captured on `7f5204052` before this change: payload digest, every array, every metric, the attribute set, the binding, the component provenance): everything a run of `sam3_text_prompts_v1` holds; `PromptRecipe.as_record()` for that recipe (what a model registration records); v3 validation and the v3 and v4 evidence digests; the trained-on refusal without the option; the crop-source reader and every refusal of PR #695; the infer step's command for a task; the intermediate format; the editable-run step; the registry, the registration manifest and the registered model; an editable run made from a seed without an override.
-- **New reported fields:** `prompt_recipe_id`, `seed_recipe_id`, `seed_recipe` (the recipe record) in the sealing result; per store `prompt_recipe_id`, `seed_recipe_id`, `seed_label_schema_id`, `trained_on_override`, `trained_on_override_note`. For a run of the new recipe the seed command's summary adds `label_schema_id` and `seed_recipe_id`.
+- **New reported fields:** `prompt_recipe_id`, `seed_recipe_id`, `seed_recipe` (the recipe record) in the sealing result; per store `prompt_recipe_id`, `seed_recipe_id`, `seed_label_schema_id`, `trained_on_override`, `trained_on_override_note`, `seed_rule_parameters`, `seed_rule_parameter_defaults`, `seed_rule_parameters_not_default`. A new read-only command, `fisheye.segmentation.measure_seed_rule_parameters`. For a run of the new recipe the seed command's summary adds `label_schema_id` and `seed_recipe_id`.
 
 ## What the validator checks on a run of this recipe, and what it cannot
 
-Checked: the schema and labels; the binding's recipes, prompts, limits and rule record; shapes `(N, 4, ...)`; `seed_valid` against the reasons and against emptiness; the reasons each component may carry; containment in the body; a chamber valid only with a valid `eyes_both`; `eye_reference_unavailable` only without one; two chambers refused together with one reason, or one seeded with `chamber_not_detected` on the other; the stored eye reference and the two stored eye areas present exactly on rows with a valid `eyes_both`; the two areas adding up to the pixel count of the stored `eyes_both` mask within the allowed overlap; the eye plausibility rule on the stored areas, the stored separation and the area of the stored body mask; the two chambers not overlapping beyond the limit; and, with each seeded chamber's d recomputed from its mask and the stored reference: equal to the stored d, and such that the rule (`name_chambers`: windows and gap) names exactly the seeded chambers. A row marked `chamber_ambiguous` or `chambers_too_close` must store distances the rule refuses in that way.
+Checked: the schema and labels; the binding's recipes, prompts, limits and rule record; shapes `(N, 4, ...)`; `seed_valid` against the reasons and against emptiness; the reasons each component may carry; containment in the body; a chamber valid only with a valid `eyes_both`; `eye_reference_unavailable` only without one; two chambers refused together with one reason, or one seeded with `chamber_not_detected` on the other; the stored eye reference and the two stored eye areas present exactly on rows with a valid `eyes_both`; the two areas adding up to the pixel count of the stored `eyes_both` mask within the allowed overlap; the eye plausibility rule on the stored areas, the stored separation and the area of the stored body mask; the two chambers not overlapping beyond the limit; and, with each seeded chamber's d recomputed from its mask and the stored reference: equal to the stored d, and such that the rule (`name_chambers`: windows and gap) names exactly the seeded chambers; the stored pair ratios equal to what the stored areas, separation and body give. Every one of these uses the run's own recorded `seed_rule_parameters`, which must be a complete and consistent set for the recipe and, given the task's values, the sealed set. A row marked `chamber_ambiguous` or `chambers_too_close` must store distances the rule refuses in that way.
 
 Not checkable from the output: that `eyes_both` is the union of two instances, and that the stored eye midpoint, separation and areas are those of the two instances (the union does not determine them; the areas are held to the union's pixel count only). The metrics are not in the payload digest. For `eyes_both` the containment check allows the fraction times `1 + eyes_overlap_max_iou`, because the union of two instances that each passed can exceed the fraction by at most that factor.
 
@@ -224,7 +254,8 @@ Not checkable from the output: that `eyes_both` is the union of two instances, a
 - **"Trained on" is still decided by crop size and pixel contract name only.** Nothing records which layout a model was trained to produce; the left/right model is used for this layout because its prompts are the same.
 - **Relabelling a finished run's override record** (another reason, another trained-on list) is accepted by the seed validator when it is called without the task's values. The chain always passes them, and then the record must be the sealed one. The same holds for removing the record.
 - One eye plus one stray piece of similar size and distance passes the eye plausibility rule; the rule catches unequal or misplaced pairs, not every false pair.
-- The windows, the gap and the eye limits are per recipe, not per fish size or age: d and the eye separation are normalised (by the eye separation and by sqrt(body area)), which is the only allowance for size.
+- The parameters are one set per sealed campaign, not per recording or per fish: stores that need different values are sealed in separate sealing runs.
+- A run relabelled with other `seed_rule_parameters` under which its rows still fit is accepted by the validator when it is called without the task's values (the chain always passes them).
 
 ## Not done
 
@@ -233,7 +264,7 @@ Not checkable from the output: that `eyes_both` is the union of two instances, a
 - **Analysis consumers** that read left/right eyes and one swim bladder by name (listed in the schema design).
 - **A Danionella store does not exist yet.** Nothing was sealed or seeded.
 - **The crop run's pixel format name is undecided.** A crop run must declare a contract (or be named by the reader) to be sealed; the override covers a name the model was not trained on, not a missing one. The Danionella crop recorder's compression will most likely be `not_recorded`, which the crop-source reader accepts only beside a declared contract.
-- **The windows, the gap and the eye limits are not validated** beyond the one trial; re-measure on the first real store.
+- **The default parameters are not validated** beyond the one trial; measure on the first real store of each camera, species and age (`measure_seed_rule_parameters`) and seal the values chosen.
 - **The merged mask export does not record the override.** The editable run carries it; recording it in the export is a later change by the export owner, and the export was not edited.
 - **Labeling app** display, contours and tail refresh for the new components (labeling owner; listed in the schema design).
 - The intermediate's memory use at 896 px (above).
@@ -252,3 +283,4 @@ Not checkable from the output: that `eyes_both` is the union of two instances, a
 - 2026-12-25: the owner decided one "swim bladder" prompt with rostral/caudal by position, and that crops outside the model's `trained_on_crops` may be seeded when the override is explicit and recorded.
 - 2026-12-25: built. Seed recipe sealed as `seed_recipe_id` beside `prompt_recipe_id`; infer keeps the model's recipe; seed method stays v4 with the recipe in the binding; override as its own sealed key and run attribute; reason codes 14 to 17; registry untouched.
 - 2026-12-25, after the independent review of PR #704 (no must-fix; the owner agreed with the recommendation on all three points): the single split 3.7 is replaced by two distance windows with a "don't know" zone, `chamber_ambiguous` (18); two eye instances must be plausible before `eyes_both` is seeded, `eyes_implausible` (19); the trained-on override is copied onto the editable run and the chain's editable-run check requires it; assembly refuses a source run of this schema by every route. The recipe id stays `..._v1`: nothing was sealed or seeded with the earlier rules.
+- 2026-12-25: the owner: "this can't be hardcoded, we have different cameras and videos that we will be training on/seeding from." The windows, the gap and the eye limits became seeding parameters with recipe defaults: `--seed-rule-parameter NAME=VALUE`, one sealed key `seed_rule_parameters` (26 keys), recorded on the run beside the defaults, validated against the recorded and sealed values; the eye pair ratios are stored for refused pairs too; `measure_seed_rule_parameters` prints the distributions of a seed run.

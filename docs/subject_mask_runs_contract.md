@@ -500,24 +500,36 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   - body and containment rule as above;
   - `eyes_both` is the OR of exactly two eye instances whose IoU is at most
     `eyes_overlap_max_iou` and which are plausibly the two eyes: larger area
-    over smaller at most `eyes_area_ratio_max` (1.5), and centroid separation
-    over sqrt(body area in pixels) within
-    `eye_separation_over_sqrt_body_area_range` (0.18 to 0.34, inclusive);
-    `eyes_implausible` otherwise (no side, no heading, no keypoint check);
+    over smaller at most `eyes_area_ratio_max` (default 1.5), and centroid
+    separation over sqrt(body area in pixels) within
+    `eye_separation_over_sqrt_body_area_min` to `..._max` (default 0.18 to
+    0.34, inclusive); `eyes_implausible` otherwise (no side, no heading, no
+    keypoint check);
   - at most two swim bladder instances, not overlapping beyond
     `swim_bladders_overlap_max_iou`; with a valid `eyes_both`, d = distance
     from the midpoint of the two eye centroids to the instance centroid over
     the distance between the eye centroids. A chamber is named only when its
-    d lies in its window, both ends inclusive: `rostral_distance_window`
-    (2.0 to 3.1), `caudal_distance_window` (4.1 to 5.7). Two instances are
+    d lies in its window, both ends inclusive: `rostral_distance_min` to
+    `rostral_distance_max` (default 2.0 to 3.1), `caudal_distance_min` to
+    `caudal_distance_max` (default 4.1 to 5.7). Two instances are
     refused when their d differ by less than `chamber_min_distance_gap`, and
     are rostral (nearer) and caudal (farther) only when the nearer is in the
     rostral window and the farther in the caudal one; one instance is
     rostral or caudal by the window it lies in, and the other chamber is an
     empty, not-valid seed; anything else seeds neither chamber
-    (`chamber_ambiguous`). The limits are fitted to one recording of one
-    fish and are to be re-measured on the first real store from the stored
-    metrics;
+    (`chamber_ambiguous`);
+  - those eight numbers are seeding parameters, like the score threshold:
+    the recipe holds defaults (fitted to one recording of one fish), the
+    sealing command may be given others (`--seed-rule-parameter NAME=VALUE`),
+    the effective set is sealed in the task (`seed_rule_parameters`) and
+    recorded as `seed_model_binding.seed_rule_parameters` beside the
+    defaults (`seed_model_binding.seed_rules.default_parameters`;
+    `chamber_assignment.parameters_overridden` lists what differs). The
+    validator holds a run to its recorded parameters and, given the task's
+    values, to the sealed ones, never to the defaults. A left/right run
+    records no `seed_rule_parameters` (its task seals `{}`).
+    `python -m fisheye.segmentation.measure_seed_rule_parameters` prints the
+    distributions of a seed run's stored measurements for choosing them;
   - reason codes 14 `swim_bladders_overlap`, 15 `chambers_too_close`,
     16 `chamber_not_detected`, 17 `eye_reference_unavailable`,
     18 `chamber_ambiguous` (chamber components) and 19 `eyes_implausible`
@@ -526,9 +538,11 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   - `seed_model_binding.seed_rules` is the recipe's rule record and
     `chamber_assignment` repeats it with row counts; `metrics` holds
     `eye_reference_midpoint_xy` `(N, 2)`, `eye_reference_separation_px` `(N,)`,
-    `eye_instance_area_px` `(N, 2)` and `swim_bladder_instance_distance`
-    `(N, 2)` (float64, NaN where not measured; distances nearer first, kept
-    for refused instances too) in place of the three `eye_assignment_*` /
+    `eye_instance_area_px` `(N, 2)`, `eye_pair_area_ratio` `(N,)`,
+    `eye_pair_separation_over_sqrt_body_area` `(N,)` and
+    `swim_bladder_instance_distance` `(N, 2)` (float64, NaN where not
+    measured; distances nearer first; the distances and the two pair ratios
+    are kept for refused instances and pairs too) in place of the three `eye_assignment_*` /
     `eye_keypoint_check` arrays; there is no `eye_assignment` attribute, no
     contours and no eye geometry.
 - `seed_trained_on_override` (v4, only on a run whose task was sealed with
