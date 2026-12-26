@@ -499,24 +499,36 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   all four channels available, shape `(N, 4, H, W)`:
   - body and containment rule as above;
   - `eyes_both` is the OR of exactly two eye instances whose IoU is at most
-    `eyes_overlap_max_iou` (no side, no heading, no keypoint check);
+    `eyes_overlap_max_iou` and which are plausibly the two eyes: larger area
+    over smaller at most `eyes_area_ratio_max` (1.5), and centroid separation
+    over sqrt(body area in pixels) within
+    `eye_separation_over_sqrt_body_area_range` (0.18 to 0.34, inclusive);
+    `eyes_implausible` otherwise (no side, no heading, no keypoint check);
   - at most two swim bladder instances, not overlapping beyond
     `swim_bladders_overlap_max_iou`; with a valid `eyes_both`, d = distance
     from the midpoint of the two eye centroids to the instance centroid over
-    the distance between the eye centroids; two instances are rostral
-    (nearer) and caudal (farther) unless their d differ by less than
-    `chamber_min_distance_gap`; one instance is rostral when d is below
-    `single_chamber_split_distance` and caudal otherwise, and the other
-    chamber is an empty, not-valid seed;
+    the distance between the eye centroids. A chamber is named only when its
+    d lies in its window, both ends inclusive: `rostral_distance_window`
+    (2.0 to 3.1), `caudal_distance_window` (4.1 to 5.7). Two instances are
+    refused when their d differ by less than `chamber_min_distance_gap`, and
+    are rostral (nearer) and caudal (farther) only when the nearer is in the
+    rostral window and the farther in the caudal one; one instance is
+    rostral or caudal by the window it lies in, and the other chamber is an
+    empty, not-valid seed; anything else seeds neither chamber
+    (`chamber_ambiguous`). The limits are fitted to one recording of one
+    fish and are to be re-measured on the first real store from the stored
+    metrics;
   - reason codes 14 `swim_bladders_overlap`, 15 `chambers_too_close`,
-    16 `chamber_not_detected`, 17 `eye_reference_unavailable` occur only in
-    such runs, on the chamber components; a left/right run lists and may hold
-    codes 0 to 13 only;
+    16 `chamber_not_detected`, 17 `eye_reference_unavailable`,
+    18 `chamber_ambiguous` (chamber components) and 19 `eyes_implausible`
+    (`eyes_both`) occur only in such runs; a left/right run lists and may
+    hold codes 0 to 13 only;
   - `seed_model_binding.seed_rules` is the recipe's rule record and
     `chamber_assignment` repeats it with row counts; `metrics` holds
-    `eye_reference_midpoint_xy` `(N, 2)`, `eye_reference_separation_px` `(N,)`
-    and `swim_bladder_instance_distance` `(N, 2)` (float64, NaN where not
-    measured, nearer first) in place of the three `eye_assignment_*` /
+    `eye_reference_midpoint_xy` `(N, 2)`, `eye_reference_separation_px` `(N,)`,
+    `eye_instance_area_px` `(N, 2)` and `swim_bladder_instance_distance`
+    `(N, 2)` (float64, NaN where not measured; distances nearer first, kept
+    for refused instances too) in place of the three `eye_assignment_*` /
     `eye_keypoint_check` arrays; there is no `eye_assignment` attribute, no
     contours and no eye geometry.
 - `seed_trained_on_override` (v4, only on a run whose task was sealed with
@@ -525,7 +537,14 @@ Design: `docs/design/2026-12-20-sam3-mask-seeds/README.md`. Written by
   (`roi_height`, `roi_width`, `pixel_contract`, `compression_status`). The
   validator requires `store_crop` to describe the crop run as it is and not
   to be one of the listed crops, and, given the sealed task, the record to be
-  the sealed one (absent when the task sealed `{"used":false}`).
+  the sealed one (absent when the task sealed `{"used":false}`). The editable
+  run made from such a seed carries the same record under the same name and
+  `seed_trained_on_override_source` (`source_stage`, `source_run`); an
+  editable run of any other seed carries neither.
+- `seed_intermediate.producer.script_sha256` is the hash of the infer script
+  file. It changed for every run seeded after 2026-12-25, left/right runs
+  included, because the script's recipe table gained an entry; nothing else
+  a left/right run holds changed.
 - `seed_crop_source` (v4; design
   `docs/design/2026-12-24-seed-crop-compression/README.md`), schema
   `palette.subject_mask_seed_crop_source.v2`, exactly these fields:
