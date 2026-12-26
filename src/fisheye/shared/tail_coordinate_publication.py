@@ -75,7 +75,9 @@ from fisheye.shared.subject_shape_coordinate_publication import (
     SUBJECT_SHAPE_PUBLICATION_OWNER_ATTR,
     load_completed_ineligible_subject_shape_coordinate_publication,
     load_persisted_subject_shape_coordinate_publication,
+    subject_shape_admitted_run_stored_point_convention,
 )
+from fisheye.shared.mask_geometry import STORED_POINT_CONVENTION_RASTER_INDEX
 from fisheye.shared.zarr_run_completion import (
     RUN_COMPLETION_STATUS_ATTR,
     RUN_STATUS_COMPLETE,
@@ -927,6 +929,11 @@ def _stamp_or_load_measurement_collection_axis(
     return record
 
 
+_TAIL_STORED_POINT_CONVENTION_ATTR = "stored_point_convention"
+_TAIL_METHOD_VERSION_WITHOUT_POINT_CONVENTION = 1
+_TAIL_METHOD_VERSION_WITH_POINT_CONVENTION = 2
+
+
 def _derivation_record(
     run: Any,
     kind: str,
@@ -935,17 +942,53 @@ def _derivation_record(
     collection_axis: BoundCoordinateRecord,
     measurement_collection_axis: BoundCoordinateRecord,
 ) -> dict[str, Any]:
+    # Tail points are copied or interpolated from the source subject-shape
+    # run, so they are on that run's ruler.  Method version 2 records it in
+    # ``stored_point_convention`` and the record must equal the source's.
+    # Method version 1 predates the record and means raster-index points; it
+    # is admitted only on a raster-index source, never on an edge-ruler one.
+    source_point_convention = subject_shape_admitted_run_stored_point_convention(
+        source._run
+    )
+    method_version = run.attrs.get("method_version")
+    if type(method_version) is not int or method_version not in (
+        _TAIL_METHOD_VERSION_WITHOUT_POINT_CONVENTION,
+        _TAIL_METHOD_VERSION_WITH_POINT_CONVENTION,
+    ):
+        _fail(
+            "Tail derivation method version is not an admitted one: "
+            f"{method_version!r}."
+        )
+    declared_point_convention = run.attrs.get(_TAIL_STORED_POINT_CONVENTION_ATTR)
+    if method_version == _TAIL_METHOD_VERSION_WITH_POINT_CONVENTION:
+        if declared_point_convention != source_point_convention:
+            _fail(
+                "Tail stored point convention differs from its source "
+                "subject-shape run: "
+                f"declared={declared_point_convention!r}, "
+                f"source={source_point_convention!r}."
+            )
+    elif (
+        declared_point_convention is not None
+        or source_point_convention != STORED_POINT_CONVENTION_RASTER_INDEX
+    ):
+        _fail(
+            "Tail method version 1 records no stored point convention and is "
+            "admitted only on a raster-index subject-shape source: "
+            f"declared={declared_point_convention!r}, "
+            f"source={source_point_convention!r}."
+        )
     expected_parameters = (
         {
             "method": "tail_metrics_from_subject_shape",
-            "method_version": 1,
+            "method_version": method_version,
             "tail_angle_reference_axis": "caudal_axis=-forward_axis",
             "tail_angle_positive_direction": "anatomical_left",
         }
         if kind == _KINEMATICS_KIND
         else {
             "method": "tail_posture_view_from_subject_shape",
-            "method_version": 1,
+            "method_version": method_version,
             "angle_convention": "megabouts_cumulative_segment_angle",
         }
     )
@@ -977,6 +1020,8 @@ def _derivation_record(
             "angle_convention",
         )
     )
+    if method_version == _TAIL_METHOD_VERSION_WITH_POINT_CONVENTION:
+        parameter_names = (*parameter_names, _TAIL_STORED_POINT_CONVENTION_ATTR)
     output_names = sorted(
         name
         for name in (
