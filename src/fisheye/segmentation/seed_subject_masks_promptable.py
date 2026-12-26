@@ -703,6 +703,7 @@ def _write_run(
     # The rostral/caudal layout's chamber measurements (float64, NaN where not measured).
     eye_midpoint = np.full((rows, 2), np.nan, dtype=np.float64)
     eye_separation = np.full((rows,), np.nan, dtype=np.float64)
+    eye_area = np.full((rows, 2), np.nan, dtype=np.float64)
     instance_distance = np.full((rows, 2), np.nan, dtype=np.float64)
     spatial = {
         "area_px": np.zeros((rows, 4), dtype=np.float32),
@@ -730,6 +731,7 @@ def _write_run(
             )
             eye_midpoint[start:stop] = decided["eye_midpoint"]
             eye_separation[start:stop] = decided["eye_separation"]
+            eye_area[start:stop] = decided["eye_area"]
             instance_distance[start:stop] = decided["instance_distance"]
         masks_arr[start:stop] = decided["masks"]
         probs_arr[start:stop] = decided["probs"]
@@ -771,6 +773,7 @@ def _write_run(
            ("eye_keypoint_check", keypoint_check)) if left_right else (
             (rostral_caudal.EYE_MIDPOINT_METRIC, eye_midpoint),
             (rostral_caudal.EYE_SEPARATION_METRIC, eye_separation),
+            (rostral_caudal.EYE_AREA_METRIC, eye_area),
             (rostral_caudal.INSTANCE_DISTANCE_METRIC, instance_distance))),
     ):
         metrics.create_array(name, data=data, chunks=(metric_rows, *data.shape[1:]), overwrite=False)

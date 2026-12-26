@@ -89,17 +89,27 @@ class PromptRecipe:
     # instances are refused when their IoU exceeds the first; d is the
     # distance from the midpoint of the two eye centroids to an instance's
     # centroid, in units of the distance between the two eye centroids; two
-    # instances are refused when their d differ by less than the second; a
-    # single instance is rostral when its d is below the third.
+    # instances are refused when their d differ by less than the second. A
+    # chamber is named only when its d lies in its window (both ends
+    # inclusive): a single instance is rostral inside the rostral window,
+    # caudal inside the caudal window and neither anywhere else; of two, the
+    # nearer must lie in the rostral window and the farther in the caudal one.
     swim_bladders_overlap_max_iou: float | None = None
     chamber_min_distance_gap: float | None = None
-    single_chamber_split_distance: float | None = None
+    rostral_distance_window: tuple[float, float] | None = None
+    caudal_distance_window: tuple[float, float] | None = None
+    # The two eye instances must be plausible before ``eyes_both`` is seeded:
+    # larger area over smaller at most the first; the distance between their
+    # centroids over sqrt(body area in pixels) within the second (inclusive).
+    eyes_area_ratio_max: float | None = None
+    eye_separation_over_sqrt_body_area_range: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         heading = (self.heading_min_separation_ratio, self.eye_axis_max_deviation_deg,
                    self.heading_min_body_lead)
         chambers = (self.swim_bladders_overlap_max_iou, self.chamber_min_distance_gap,
-                    self.single_chamber_split_distance)
+                    self.rostral_distance_window, self.caudal_distance_window,
+                    self.eyes_area_ratio_max, self.eye_separation_over_sqrt_body_area_range)
         if self.layout not in _LAYOUT_SCHEMAS:
             raise ValueError(f"recipe {self.recipe_id!r}: unknown layout {self.layout!r}")
         left_right = self.layout == LAYOUT_LEFT_RIGHT
@@ -141,18 +151,32 @@ class PromptRecipe:
             "mask_labels": list(self.mask_labels),
             "subject_body": "exactly_one_fish",
             "part_outside_body_rule": PART_OUTSIDE_BODY_RULE,
-            "eyes_both": "union_of_exactly_two_eye_instances_inside_the_body_with_iou_at_most_eyes_overlap_max_iou",
+            "eyes_both": (
+                "union_of_exactly_two_plausible_eye_instances_inside_the_body_with_iou_at_most_"
+                "eyes_overlap_max_iou"),
             "eyes_overlap_max_iou": float(self.eyes_overlap_max_iou),
+            "eyes_plausibility": (
+                "larger_area_over_smaller_at_most_eyes_area_ratio_max_and_centroid_separation_over_"
+                "sqrt_body_area_px_within_range_inclusive"),
+            "eyes_area_ratio_max": float(self.eyes_area_ratio_max),
+            "eye_separation_over_sqrt_body_area_range": [
+                float(value) for value in self.eye_separation_over_sqrt_body_area_range],
             "eye_sides": "not_assigned",
             "swim_bladder_instances": "at_most_two_inside_the_body",
             "swim_bladders_overlap_max_iou": float(self.swim_bladders_overlap_max_iou),
             "chamber_reference": "eyes_both_valid_midpoint_of_the_two_eye_instance_centroids",
             "chamber_distance": (
                 "distance_from_eye_midpoint_to_instance_centroid_over_distance_between_eye_centroids"),
-            "two_instances": "nearer_is_rostral_farther_is_caudal",
+            "distance_windows": "inclusive_at_both_ends",
+            "rostral_distance_window": [float(value) for value in self.rostral_distance_window],
+            "caudal_distance_window": [float(value) for value in self.caudal_distance_window],
+            "two_instances": (
+                "nearer_is_rostral_farther_is_caudal_only_if_nearer_in_rostral_window_and_farther_in_"
+                "caudal_window_else_neither_chamber"),
             "chamber_min_distance_gap": float(self.chamber_min_distance_gap),
-            "one_instance": "rostral_if_distance_below_split_else_caudal_other_chamber_empty_not_valid",
-            "single_chamber_split_distance": float(self.single_chamber_split_distance),
+            "one_instance": (
+                "rostral_if_distance_in_rostral_window_caudal_if_in_caudal_window_other_chamber_empty_"
+                "not_valid_else_neither_chamber"),
             "without_valid_eyes_both": "no_chamber_seeded_no_body_centroid_fallback",
             "contours": "none",
             "eye_geometry": "none",
@@ -209,13 +233,18 @@ PROMPT_RECIPE_DEFINITIONS: Mapping[str, PromptRecipe] = {
         layout=LAYOUT_EYES_ROSTRAL_CAUDAL,
         # The two instances never overlapped in the trial; the eye limit is reused.
         swim_bladders_overlap_max_iou=0.05,
-        # Fitted to ONE recording of ONE fish with no ground truth (236 crops,
-        # 2026-12-25): the nearer instance sat at d 2.49-2.71 and the farther
-        # at 4.68-5.13 (5th-95th percentile). The split is between the two
-        # ranges and the gap is well under their separation (about 2). Both
+        # Fitted to ONE recording of ONE fish with no ground truth (2026-12-25:
+        # 235 crops with two eyes and a body, 304 swim bladder instances):
+        # 112 instances at d 2.33-2.74, 188 at 4.44-5.29, 1 below 2.4 (above
+        # 2.0), 3 at 6 or more, none between 3.0 and 4.4. Outside the two
+        # windows no chamber is named. Eye area ratio larger/smaller at most
+        # 1.173; eye separation over sqrt(body area) 0.230-0.276. All of it
         # must be re-measured on the first real store; a change is a new recipe.
         chamber_min_distance_gap=1.0,
-        single_chamber_split_distance=3.7,
+        rostral_distance_window=(2.0, 3.1),
+        caudal_distance_window=(4.1, 5.7),
+        eyes_area_ratio_max=1.5,
+        eye_separation_over_sqrt_body_area_range=(0.18, 0.34),
     ),
 }
 

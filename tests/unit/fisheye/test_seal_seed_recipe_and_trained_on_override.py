@@ -198,7 +198,7 @@ def test_a_recipe_with_the_models_prompts_is_sealed_beside_the_models(world) -> 
     assert (values["score_threshold"], values["part_outside_body_max_fraction"]) == ("0.5", "0.2")
     assert (result["prompt_recipe_id"], result["seed_recipe_id"]) == (V1_RECIPE, NEW_RECIPE)
     # The report carries the recipe's rules, so the sealing output says what the seed will be.
-    assert result["seed_recipe"]["seed_rules"]["single_chamber_split_distance"] == 3.7
+    assert result["seed_recipe"]["seed_rules"]["rostral_distance_window"] == [2.0, 3.1]
     assert result["sealed"][0]["seed_label_schema_id"] == SCHEMA_ID
     # The infer step is given the model's recipe (its prompts); the seed step both.
     infer, seed, _editable = DEFINITION.steps
@@ -221,7 +221,8 @@ def test_an_unknown_recipe_and_a_recipe_with_other_prompts_are_refused(world, mo
         prompts=(("fish", "danionella"), ("eye", "eye"), ("swim_bladder", "swim bladder")),
         default_score_threshold=0.5, default_part_outside_body_max_fraction=0.2, eyes_overlap_max_iou=0.05,
         layout=recipes.LAYOUT_EYES_ROSTRAL_CAUDAL, swim_bladders_overlap_max_iou=0.05,
-        chamber_min_distance_gap=1.0, single_chamber_split_distance=3.7)
+        chamber_min_distance_gap=1.0, rostral_distance_window=(2.0, 3.1), caudal_distance_window=(4.1, 5.7),
+        eyes_area_ratio_max=1.5, eye_separation_over_sqrt_body_area_range=(0.18, 0.34))
     monkeypatch.setitem(recipes.PROMPT_RECIPE_DEFINITIONS, other.recipe_id, other)
     with pytest.raises(sealer.SealRefused, match="must have the same prompts") as refusal:
         _seal(world, seed_recipe=other.recipe_id)
@@ -446,6 +447,10 @@ def test_a_sealed_task_drives_the_chain_to_an_editable_run_of_the_new_schema(tmp
     assert refined.attrs["label_schema_id"] == SCHEMA_ID and refined.attrs["mask_labels"] == list(LABELS)
     np.testing.assert_array_equal(refined["seed_valid"][:], expected)
     np.testing.assert_array_equal(refined["masks_roi"][:], seed_run["masks_roi"][:])
+    # The run a person reviews carries the override and the seed it came from.
+    assert refined.attrs["seed_trained_on_override"] == override
+    assert refined.attrs["seed_trained_on_override_source"] == {
+        "source_stage": "subject_mask_runs", "source_run": "seed_001"}
     assert "eye_geometry" not in refined and "component_contours_components" not in refined.attrs
     summary = validate_refined_subject_mask_contract(store, run_name="refined_seed_001")
     assert summary["valid"] is True, summary["errors"]
@@ -520,3 +525,97 @@ def test_the_validator_holds_a_run_to_its_override_record(tmp_path) -> None:
     with pytest.raises(SubjectMaskSeedValidationError, match="trained-on override None; the task sealed"):
         validate(trained_on_override=values["trained_on_override"])
     assert len(validate(trained_on_override=NOT_USED)) == 64
+
+
+# --- the override on the editable run ---------------------------------------------------
+
+
+def _chain_to_editable(world: dict, plan=None, shape=(sfx.SIZE, sfx.SIZE), **seal_kwargs) -> dict:
+    _seal(world, **seal_kwargs)
+    values = _task(world)["values"]
+    infer, seed, editable = DEFINITION.steps
+    command = chain.job_argv(infer, values)
+    command = command[command.index("--") + 1:]
+    script = sfx.load_infer_script()
+    args = script._parser().parse_args(command[1:])
+    predictor = sfx.FakePredictor(sfx.default_plan()) if plan is None else _Predictor(plan, shape)
+    script.run(
+        store=args.store, crop_run=args.crop_run, predictor=predictor,
+        recipe_id=args.prompt_recipe_id, score_threshold=args.score_threshold, output=args.output,
+        model={"base_weights_path": str(args.base_weights), "base_weights_sha256": args.base_weights_sha256,
+               "finetuned_state_path": str(args.finetuned_state),
+               "finetuned_state_sha256": args.finetuned_state_sha256, "load_report": {}},
+    )
+    command = chain.job_argv(seed, values)
+    assert seed_mod.main(command[command.index("--") + 3:]) == seed_mod.EXIT_DONE
+    assert len(chain._validated(seed, values, None)) == 64
+    command = chain.job_argv(editable, values)
+    assert prepare_mod.main(command[command.index("--") + 3:]) == prepare_mod.EXIT_DONE
+    return values
+
+
+def _refined(world, mode="r"):
+    return zarr.open_group(str(world["store_a"]), mode=mode, use_consolidated=False)[
+        "refined_subject_masks_runs/refined_seed_001"]
+
+
+OVERRIDE_ATTRS = ("seed_trained_on_override", "seed_trained_on_override_source")
+
+
+def test_the_left_right_recipe_with_the_override_carries_the_record_to_the_editable_run(tmp_path) -> None:
+    """The model's own recipe on crops it was not trained on: sealed, seeded, and said on both runs."""
+
+    world = _world(tmp_path, trained_on=MODEL_CROPS)
+    values = _chain_to_editable(world, allow_crops_the_model_was_not_trained_on=REASON)
+    assert values["seed_recipe_id"] == values["prompt_recipe_id"] == V1_RECIPE
+    record = json.loads(values["trained_on_override"])
+    assert record["used"] is True and record["store_crop"]["roi_height"] == sfx.SIZE
+    root = zarr.open_group(str(world["store_a"]), mode="r", use_consolidated=False)
+    seed_run, refined = root["subject_mask_runs/seed_001"], _refined(world)
+    assert seed_run.attrs["label_schema_id"] == "subject_v1_lr"
+    assert "seed_recipe_id" not in seed_run.attrs["seed_model_binding"]
+    assert seed_run.attrs["seed_trained_on_override"] == record
+    assert refined.attrs["label_schema_id"] == "subject_v1_lr"
+    assert refined.attrs["seed_trained_on_override"] == record
+    assert refined.attrs["seed_trained_on_override_source"] == {
+        "source_stage": "subject_mask_runs", "source_run": "seed_001"}
+    editable = DEFINITION.steps[2]
+    digest = chain._validated(editable, values, None)
+    assert len(digest) == 64
+
+    # The editable step's check: the record must be the seed's, and name the seed.
+    writable = _refined(world, "r+")
+    for name, changed in (
+        ("seed_trained_on_override", {**record, "reason": "another reason"}),
+        ("seed_trained_on_override", {**record, "used": False}),
+        ("seed_trained_on_override_source", {"source_stage": "subject_mask_runs", "source_run": "seed_002"}),
+    ):
+        kept = writable.attrs[name]
+        writable.attrs[name] = changed
+        with pytest.raises(chain.ProbeNotSatisfied, match="does not carry its seed's trained-on override"):
+            chain._validated(editable, values, None)
+        writable.attrs[name] = kept
+    assert chain._validated(editable, values, None) == digest
+    for name in OVERRIDE_ATTRS:
+        kept = writable.attrs[name]
+        del writable.attrs[name]
+        with pytest.raises(chain.ProbeNotSatisfied, match="does not carry its seed's trained-on override"):
+            chain._validated(editable, values, None)
+        writable.attrs[name] = kept
+    assert chain._validated(editable, values, None) == digest
+
+
+def test_an_editable_run_of_a_seed_without_the_override_carries_none(world) -> None:
+    values = _chain_to_editable(world, allow_crops_the_model_was_not_trained_on=REASON)
+    assert values["trained_on_override"] == NOT_USED  # the model was trained on these crops
+    root = zarr.open_group(str(world["store_a"]), mode="r", use_consolidated=False)
+    assert "seed_trained_on_override" not in root["subject_mask_runs/seed_001"].attrs
+    refined = _refined(world)
+    assert not set(OVERRIDE_ATTRS) & set(refined.attrs)
+    editable = DEFINITION.steps[2]
+    assert len(chain._validated(editable, values, None)) == 64
+    # A record on the editable run that its seed does not have is refused.
+    writable = _refined(world, "r+")
+    writable.attrs["seed_trained_on_override"] = {"used": True, "reason": "x"}
+    with pytest.raises(chain.ProbeNotSatisfied, match="does not carry its seed's trained-on override"):
+        chain._validated(editable, values, None)

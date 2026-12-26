@@ -56,6 +56,7 @@ from .subject_mask_seed_crop_source import (
 from ..shared.subject_mask_seed_validity import (
     SEED_METHOD_PREFIX,
     SEED_RUN_SEMANTICS,
+    SEED_TRAINED_ON_OVERRIDE_ATTR,
     SEED_VALID_ARRAY,
     SEED_VALIDITY_CONTRACT_ATTR,
 )
@@ -98,7 +99,6 @@ SEED_METHODS_WITHOUT_CROP_SOURCE = (f"{SEED_METHOD_PREFIX}v3",)
 # binding names (``seed_recipe_id`` when present, else ``prompt_recipe_id``),
 # so a run says unambiguously which recipe made it. A v3 run names no seed
 # recipe and is always of the left/right layout.
-SEED_TRAINED_ON_OVERRIDE_ATTR = "seed_trained_on_override"
 TRAINED_ON_OVERRIDE_NOT_USED_JSON = '{"used":false}'
 TRAINED_ON_OVERRIDE_FIELDS = ("used", "reason", "model_trained_on_crops", "store_crop")
 TRAINED_ON_OVERRIDE_STORE_CROP_FIELDS = (
@@ -135,9 +135,10 @@ SEED_REASON_LABELS: dict[int, str] = {
     # the row, whatever the model detected. Only in runs that record
     # ``seed_crop_source``.
     13: "crop_pixels_not_named",
-    # 14-17: only in runs of the rostral/caudal layout
-    # (``sam3_text_prompts_eyes_rostral_caudal_v1``), on the two chamber
-    # components. Two swim bladder instances overlap more than the recipe allows.
+    # 14-19: only in runs of the rostral/caudal layout
+    # (``sam3_text_prompts_eyes_rostral_caudal_v1``); 14-18 on the two chamber
+    # components, 19 on ``eyes_both``. Two swim bladder instances overlap more
+    # than the recipe allows.
     14: "swim_bladders_overlap",
     # Two instances whose distances from the eyes differ by less than the
     # recipe's minimum gap: which is rostral is not decided.
@@ -148,6 +149,13 @@ SEED_REASON_LABELS: dict[int, str] = {
     # Swim bladder instances were found, but the row has no valid ``eyes_both``
     # to measure their distance from (the body centroid is never used instead).
     17: "eye_reference_unavailable",
+    # One or two instances whose distances from the eyes do not lie in the
+    # recipe's rostral and caudal windows: neither chamber is named.
+    18: "chamber_ambiguous",
+    # Two eye instances that are not plausibly the two eyes (too unequal in
+    # area, or too close or too far apart for the body): ``eyes_both`` is not
+    # seeded, and so no chamber is.
+    19: "eyes_implausible",
 }
 SEED_REASON_CODES = {label: code for code, label in SEED_REASON_LABELS.items()}
 # The codes a run of the left/right layout may hold and lists in its

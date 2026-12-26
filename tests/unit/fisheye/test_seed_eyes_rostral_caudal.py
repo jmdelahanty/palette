@@ -110,6 +110,27 @@ CASES = [
     ("no_eye_no_bladder",
      {"fish": FISH},
      ("no_detection", "no_detection", "no_detection")),
+    # Both real eyes fused into one instance plus a small false "eye" elsewhere, and one
+    # bladder truly at the caudal place: no eyes, so nothing may be named rostral or caudal.
+    ("fused_eyes_and_a_small_false_eye",
+     {"fish": FISH, "eye": [(EYE_1 | EYE_2 | fx.disk((52, 32), 3), 0.9), (fx.disk((40, 32), 1), 0.6)],
+      "swim bladder": [(FAR, 0.9)]},
+     ("eyes_implausible", "eye_reference_unavailable", "eye_reference_unavailable")),
+    ("eyes_too_far_apart_for_the_body",  # 18 px apart: 0.46 of sqrt(body area), over 0.34
+     {"fish": FISH, "eye": [(fx.disk((52, 23), 2), 0.8), (fx.disk((52, 41), 2), 0.7)],
+      "swim bladder": [(NEAR, 0.9), (FAR, 0.8)]},
+     ("eyes_implausible", "eye_reference_unavailable", "eye_reference_unavailable")),
+    ("eyes_too_close_for_the_body",  # 4 px apart: 0.10 of sqrt(body area), under 0.18
+     {"fish": FISH, "eye": [(fx.disk((52, 30), 1), 0.8), (fx.disk((52, 34), 1), 0.7)]},
+     ("eyes_implausible", "no_detection", "no_detection")),
+    # A curled fish whose only blob sits between the two places (d = 3.5).
+    ("one_bladder_between_the_windows",
+     {"fish": FISH, "eye": TWO_EYES, "swim bladder": [(fx.disk((17, 32), 2), 0.9)]},
+     ("seeded", "chamber_ambiguous", "chamber_ambiguous")),
+    # The nearer in the rostral window, the farther short of the caudal one (d = 2.6, 3.9).
+    ("two_bladders_the_farther_outside_its_window",
+     {"fish": FISH, "eye": TWO_EYES, "swim bladder": [(NEAR, 0.9), (fx.disk((13, 32), 2), 0.8)]},
+     ("seeded", "chamber_ambiguous", "chamber_ambiguous")),
 ]
 ROW = {name: index for index, (name, _plan, _expected) in enumerate(CASES)}
 ROWS = len(CASES)
@@ -161,14 +182,17 @@ def test_the_recipe_has_the_v1_prompts_and_states_its_rules() -> None:
     assert (recipe.default_score_threshold, recipe.default_part_outside_body_max_fraction) == (0.5, 0.2)
     assert recipe.eye_rule_limits() == {"eyes_overlap_max_iou": 0.05}
     rules = recipe.seed_rules()
-    assert rules == recipe.as_record()["seed_rules"]
+    assert rules == recipe.as_record()["seed_rules"] and "single_chamber_split_distance" not in rules
     assert {key: rules[key] for key in (
         "layout", "label_schema_id", "mask_labels", "eyes_overlap_max_iou", "swim_bladders_overlap_max_iou",
-        "chamber_min_distance_gap", "single_chamber_split_distance", "without_valid_eyes_both",
+        "chamber_min_distance_gap", "rostral_distance_window", "caudal_distance_window", "distance_windows",
+        "eyes_area_ratio_max", "eye_separation_over_sqrt_body_area_range", "without_valid_eyes_both",
         "contours", "eye_geometry", "eye_sides")} == {
         "layout": "eyes_both_swim_bladder_rostral_caudal", "label_schema_id": SCHEMA_ID,
         "mask_labels": list(LABELS), "eyes_overlap_max_iou": 0.05, "swim_bladders_overlap_max_iou": 0.05,
-        "chamber_min_distance_gap": 1.0, "single_chamber_split_distance": 3.7,
+        "chamber_min_distance_gap": 1.0, "rostral_distance_window": [2.0, 3.1],
+        "caudal_distance_window": [4.1, 5.7], "distance_windows": "inclusive_at_both_ends",
+        "eyes_area_ratio_max": 1.5, "eye_separation_over_sqrt_body_area_range": [0.18, 0.34],
         "without_valid_eyes_both": "no_chamber_seeded_no_body_centroid_fallback",
         "contours": "none", "eye_geometry": "none", "eye_sides": "not_assigned"}
     # The left/right recipe's record is what the registry recorded for it.
@@ -183,11 +207,11 @@ def test_the_recipe_has_the_v1_prompts_and_states_its_rules() -> None:
 
 
 def test_the_new_reason_codes_follow_the_existing_ones() -> None:
-    assert {code: SEED_REASON_LABELS[code] for code in (14, 15, 16, 17)} == {
+    assert {code: SEED_REASON_LABELS[code] for code in range(14, 20)} == {
         14: "swim_bladders_overlap", 15: "chambers_too_close", 16: "chamber_not_detected",
-        17: "eye_reference_unavailable"}
+        17: "eye_reference_unavailable", 18: "chamber_ambiguous", 19: "eyes_implausible"}
     assert SEED_REASON_LABELS[13] == "crop_pixels_not_named" and LEFT_RIGHT_REASON_CODES == tuple(range(14))
-    assert sorted(SEED_REASON_LABELS) == list(range(18))
+    assert sorted(SEED_REASON_LABELS) == list(range(20))
 
 
 # --- the rules, one case per row ---------------------------------------------------
@@ -247,46 +271,90 @@ def test_a_single_bladder_goes_to_its_side_of_the_split(seeded) -> None:
     np.testing.assert_array_equal(run["masks_roi"][far, CAUDAL].astype(bool), FAR)
     assert distance[near, 0] == pytest.approx(D_NEAR) and np.isnan(distance[near, 1])
     assert distance[far, 0] == pytest.approx(D_FAR) and np.isnan(distance[far, 1])
-    assert D_NEAR < prompt_recipe(NEW_RECIPE).single_chamber_split_distance <= D_FAR
-
-
-def test_the_split_is_exclusive_below_and_the_gap_inclusive_above(tmp_path) -> None:
-    """d < split is rostral, d >= split caudal; a gap of exactly the minimum is seeded."""
-
     recipe = prompt_recipe(NEW_RECIPE)
-    assert (recipe.single_chamber_split_distance, recipe.chamber_min_distance_gap) == (3.7, 1.0)
-    # Single pixels, so the centroids are exact: d = (52 - x) / 10.
-    def dot(x):
-        mask = np.zeros((fx.SIZE, fx.SIZE), dtype=bool)
-        mask[32, x] = True
-        return mask
+    assert erc.in_window(D_NEAR, recipe.rostral_distance_window)
+    assert erc.in_window(D_FAR, recipe.caudal_distance_window)
 
-    plan = {
-        0: {"fish": FISH, "eye": TWO_EYES, "swim bladder": [(dot(15), 0.9)]},  # d = 3.7
-        1: {"fish": FISH, "eye": TWO_EYES, "swim bladder": [(dot(16), 0.9)]},  # d = 3.6
-        2: {"fish": FISH, "eye": TWO_EYES, "swim bladder": [(dot(30), 0.9), (dot(20), 0.8)]},  # 2.2, 3.2
-        3: {"fish": FISH, "eye": TWO_EYES, "swim bladder": [(dot(30), 0.9), (dot(21), 0.8)]},  # 2.2, 3.1
-    }
-    store = fx.make_store(tmp_path / "rec_training.zarr", rows=4)
-    _seed(store, tmp_path, plan=plan)
-    run = _run(store)
-    assert [_reasons(run, row)[ROSTRAL:] for row in range(4)] == [
-        ("chamber_not_detected", "seeded"), ("seeded", "chamber_not_detected"),
-        ("seeded", "seeded"), ("chambers_too_close", "chambers_too_close")]
-    # A refused pair keeps its two distances for re-measuring the gap.
-    assert np.asarray(run["metrics"][erc.INSTANCE_DISTANCE_METRIC][3]).tolist() == pytest.approx([2.2, 3.1])
-    assert len(_validate(store)) == 64
+
+def test_the_windows_are_inclusive_at_both_ends_and_nothing_is_named_outside_them() -> None:
+    recipe = prompt_recipe(NEW_RECIPE)
+    assert (recipe.rostral_distance_window, recipe.caudal_distance_window) == ((2.0, 3.1), (4.1, 5.7))
+    assert recipe.chamber_min_distance_gap == 1.0
+    below, above = (lambda v: float(np.nextafter(v, -np.inf))), (lambda v: float(np.nextafter(v, np.inf)))
+    rostral, caudal, neither = ({erc.ROSTRAL: 0}, None), ({erc.CAUDAL: 0}, None), ({}, "chamber_ambiguous")
+    # One instance: each end of each window is inside; the next float outside is not.
+    for d, expected in ((2.0, rostral), (3.1, rostral), (4.1, caudal), (5.7, caudal), (2.6, rostral),
+                        (4.8, caudal), (below(2.0), neither), (above(3.1), neither), (below(4.1), neither),
+                        (above(5.7), neither), (3.5, neither), (3.65, neither), (3.7, neither), (0.5, neither),
+                        (6.0, neither)):
+        assert erc.name_chambers([d], recipe) == expected, d
+    # Two instances: the nearer in the rostral window and the farther in the caudal one.
+    both = ({erc.ROSTRAL: 0, erc.CAUDAL: 1}, None)
+    for pair, expected in (((2.0, 4.1), both), ((3.1, 5.7), both), ((3.0, 4.1), both), ((2.6, 4.8), both),
+                           ((below(2.0), 4.8), neither), ((2.6, above(5.7)), neither),
+                           ((above(3.1), 4.8), neither), ((2.6, below(4.1)), neither),
+                           ((4.2, 5.6), neither), ((2.2, 3.1), ({}, "chambers_too_close")),
+                           # One blob read as two pieces across both chambers.
+                           ((3.65, 3.7), ({}, "chambers_too_close")), ((2.6, 3.2), ({}, "chambers_too_close"))):
+        assert erc.name_chambers(list(pair), recipe) == expected, pair
+    # The gap is applied first. The windows are 1.0 apart, so it adds nothing except at
+    # the two facing ends, where 4.1 - 3.1 is 0.9999999999999996 in floating point: that
+    # one pair is refused as too close, not named.
+    assert recipe.caudal_distance_window[0] - recipe.rostral_distance_window[1] == pytest.approx(1.0)
+    assert erc.name_chambers([3.1, 4.1], recipe) == ({}, "chambers_too_close")
+
+
+def test_an_instance_outside_the_windows_seeds_neither_chamber_and_keeps_its_distance(seeded) -> None:
+    run = _run(seeded[0])
+    distance = np.asarray(run["metrics"][erc.INSTANCE_DISTANCE_METRIC][:])
+    single, pair = ROW["one_bladder_between_the_windows"], ROW["two_bladders_the_farther_outside_its_window"]
+    for row in (single, pair, ROW["two_bladders_too_close_in_d"]):
+        assert not np.asarray(run["seed_valid"][row, ROSTRAL:]).any()
+        assert not np.asarray(run["masks_roi"][row, ROSTRAL:]).any()
+        assert bool(run["seed_valid"][row, EYES])
+    # The distances stay, so the windows can be re-measured on a real store.
+    assert distance[single, 0] == pytest.approx(3.5) and np.isnan(distance[single, 1])
+    assert distance[pair].tolist() == pytest.approx([2.6, 3.9])
+    assert distance[ROW["two_bladders_too_close_in_d"]].tolist() == pytest.approx([2.6, 3.2])
+
+
+def test_implausible_eyes_are_not_seeded_and_name_no_chamber(seeded) -> None:
+    run = _run(seeded[0])
+    row = ROW["fused_eyes_and_a_small_false_eye"]
+    # The one bladder is truly at the caudal place; measured from the false eye
+    # pair it would be anywhere. Nothing is named.
+    assert _reasons(run, row) == ("seeded", "eyes_implausible", "eye_reference_unavailable",
+                                  "eye_reference_unavailable")
+    assert not np.asarray(run["masks_roi"][row, EYES:]).any()
+    recipe = prompt_recipe(NEW_RECIPE)
+    body = float(BODY_MASK.sum())
+    assert (recipe.eyes_area_ratio_max, recipe.eye_separation_over_sqrt_body_area_range) == (1.5, (0.18, 0.34))
+    # Both limits, each end inclusive (areas in pixels, separation in pixels).
+    low, high = 0.18 * np.sqrt(body), 0.34 * np.sqrt(body)
+    for areas, separation, expected in (
+        ((20, 30), 10.0, True), ((30, 20), 10.0, True), ((20, 31), 10.0, False), ((0, 30), 10.0, False),
+        ((29, 29), float(np.nextafter(low, np.inf)), True), ((29, 29), float(np.nextafter(low, -np.inf)), False),
+        ((29, 29), float(np.nextafter(high, -np.inf)), True), ((29, 29), float(np.nextafter(high, np.inf)), False),
+    ):
+        assert erc.eyes_plausible(*areas, separation, body, recipe) is expected, (areas, separation)
+    assert erc.eyes_plausible(29, 29, 0.18 * 10.0, 100.0, recipe) and erc.eyes_plausible(29, 29, 3.4, 100.0, recipe)
+    # A seeded pair stores its two areas.
+    assert np.asarray(run["metrics"][erc.EYE_AREA_METRIC][ROW["no_bladder"]]).tolist() == [
+        float(EYE_1.sum()), float(EYE_2.sum())]
 
 
 def test_no_chamber_is_seeded_without_valid_eyes_and_the_body_is_never_the_reference(seeded) -> None:
     run = _run(seeded[0])
     valid = np.asarray(run["seed_valid"][:])
     assert not (valid[:, ROSTRAL:].any(axis=1) & ~valid[:, EYES]).any()
-    for name in ("one_eye", "three_eyes", "overlapping_eyes", "an_eye_outside_the_body"):
+    for name in ("one_eye", "three_eyes", "overlapping_eyes", "an_eye_outside_the_body",
+                 "fused_eyes_and_a_small_false_eye", "eyes_too_far_apart_for_the_body",
+                 "eyes_too_close_for_the_body"):
         row = ROW[name]
         assert valid[row, BODY] and not valid[row, EYES:].any(), name
         assert not np.asarray(run["masks_roi"][row, EYES:]).any(), name
         assert np.isnan(np.asarray(run["metrics"][erc.EYE_MIDPOINT_METRIC][row])).all(), name
+        assert np.isnan(np.asarray(run["metrics"][erc.EYE_AREA_METRIC][row])).all(), name
         assert np.isnan(np.asarray(run["metrics"][erc.INSTANCE_DISTANCE_METRIC][row])).all(), name
 
 
@@ -317,13 +385,15 @@ def test_the_run_declares_the_schema_its_rules_and_both_recipes(seeded) -> None:
     assert binding["seed_method"] == attrs["method"]
     contract = attrs["seed_validity_contract"]
     assert contract["count_rules"] == erc.COUNT_RULES and set(contract["count_rules"]) == set(LABELS)
-    assert {contract["reason_labels"][str(code)] for code in (14, 15, 16, 17)} == {
-        "swim_bladders_overlap", "chambers_too_close", "chamber_not_detected", "eye_reference_unavailable"}
+    assert {contract["reason_labels"][str(code)] for code in range(14, 20)} == {
+        "swim_bladders_overlap", "chambers_too_close", "chamber_not_detected", "eye_reference_unavailable",
+        "chamber_ambiguous", "eyes_implausible"}
     chambers = attrs["chamber_assignment"]
     assert chambers["seed_recipe_id"] == NEW_RECIPE and chambers["rules"] == binding["seed_rules"]
     assert (chambers["both_chambers_rows"], chambers["rostral_only_rows"], chambers["caudal_only_rows"]) == (2, 2, 1)
     assert (chambers["chambers_too_close_rows"], chambers["swim_bladders_overlap_rows"],
-            chambers["eye_reference_unavailable_rows"]) == (1, 1, 4)
+            chambers["eye_reference_unavailable_rows"]) == (1, 1, 6)
+    assert (chambers["chamber_ambiguous_rows"], chambers["eyes_implausible_rows"]) == (2, 3)
     assert summary["label_schema_id"] == SCHEMA_ID and summary["seed_recipe_id"] == NEW_RECIPE
     assert set(summary["seed_valid_counts"]) == set(LABELS)
     assert "trained_on_override" not in summary and "seed_trained_on_override" not in attrs
@@ -456,11 +526,11 @@ TAMPERINGS = {
     # ... and with the stored distances exchanged too: the order rule itself.
     "chambers_swapped_with_their_distances": (
         dict(masks=_swap_chambers(BOTH), metrics={erc.INSTANCE_DISTANCE_METRIC: _set(BOTH, [0, 1], [D_FAR, D_NEAR])}),
-        "caudal chamber not farther from the eyes than the rostral one"),
+        "which the recipe's windows .* do not name that way"),
     # The single near chamber moved to the caudal channel, everything else consistent.
     "single_chamber_on_the_wrong_side": (
         dict(masks=_swap_chambers(NEAR_ONLY), valid=_swap_chambers(NEAR_ONLY), reasons=_swap_chambers(NEAR_ONLY)),
-        "wrong side of the recipe's split"),
+        "which the recipe's windows .* do not name that way"),
     "chambers_overlap": (
         dict(masks=lambda data: data.__setitem__((BOTH, CAUDAL), data[BOTH, ROSTRAL])),
         "overlapping swim bladder chambers"),
@@ -486,6 +556,27 @@ TAMPERINGS = {
     "eye_reference_unavailable_beside_valid_eyes": (
         dict(reasons=_set(NO_BLADDER, [ROSTRAL, CAUDAL], CODE["eye_reference_unavailable"])),
         "'eye_reference_unavailable' on a row with a valid eyes_both"),
+    # A single chamber moved between the windows (d = 3.5), its stored distance moved with it.
+    "single_chamber_outside_its_window": (
+        dict(masks=lambda data: data.__setitem__((NEAR_ONLY, ROSTRAL), fx.disk((17, 32), 2)),
+             metrics={erc.INSTANCE_DISTANCE_METRIC: _set(NEAR_ONLY, 0, 3.5)}),
+        "which the recipe's windows .* do not name that way"),
+    "ambiguous_marked_where_the_rule_would_not": (
+        dict(reasons=_set(NO_BLADDER, [ROSTRAL, CAUDAL], CODE["chamber_ambiguous"])),
+        "'chamber_ambiguous' on row .* does not refuse that way"),
+    "too_close_marked_on_a_pair_that_is_not": (
+        dict(reasons=_set(ROW["two_bladders_the_farther_outside_its_window"], [ROSTRAL, CAUDAL],
+                          CODE["chambers_too_close"])),
+        "'chambers_too_close' on row .* does not refuse that way"),
+    # The two disks have 29 pixels each; these areas still add up to the union.
+    "eye_areas_too_unequal": (
+        dict(metrics={erc.EYE_AREA_METRIC: _set(BOTH, [0, 1], [40.0, 18.0])}), "two eyes are not plausible"),
+    "eye_areas_do_not_add_up_to_the_union": (
+        dict(metrics={erc.EYE_AREA_METRIC: _set(BOTH, [0, 1], [29.0, 60.0])}), "stores eye instance areas"),
+    "eye_separation_too_large_for_the_body": (
+        dict(metrics={erc.EYE_SEPARATION_METRIC: _set(NO_BLADDER, ..., 14.0)}), "two eyes are not plausible"),
+    "eye_areas_removed": (
+        dict(metrics={erc.EYE_AREA_METRIC: _set(BOTH, [0, 1], np.nan)}), "does not store the eye reference"),
     "eye_reference_removed": (
         dict(metrics={erc.EYE_SEPARATION_METRIC: _set(BOTH, ..., np.nan)}), "does not store the eye reference"),
     "eye_reference_moved": (
@@ -498,7 +589,8 @@ TAMPERINGS = {
         dict(masks=lambda data: data.__setitem__((NEAR_ONLY, ROSTRAL), fx.disk((30, 54), 3))),
         "pixels outside the body"),
     "seed_rules_changed": (
-        dict(attrs=_binding(seed_rules={**prompt_recipe(NEW_RECIPE).seed_rules(), "single_chamber_split_distance": 9.0})),
+        dict(attrs=_binding(seed_rules={**prompt_recipe(NEW_RECIPE).seed_rules(),
+                                        "rostral_distance_window": [2.0, 4.0]})),
         "records seed rules"),
     "seed_rules_removed": (dict(attrs=_binding(seed_rules=None)), "records seed rules"),
     "eye_rule_limits_of_the_other_recipe": (
@@ -552,7 +644,15 @@ def test_a_left_right_run_cannot_hold_the_new_reason_codes(tmp_path) -> None:
 
 
 def _fingerprint(store) -> dict:
-    """What a left/right seed of the default plan holds, without times, paths and code versions."""
+    """What a left/right seed of the default plan holds, without times, paths and code versions.
+
+    Left out: the timestamps and duration, ``run_provenance`` (command, code
+    version, paths), ``seed_crop_source`` (pinned by its own tests) and
+    ``seed_intermediate``. The last holds the intermediate's path and time and
+    ``producer.script_sha256``, the hash of the infer script file, which DOES
+    differ from before: the script's recipe table gained an entry. So "the run
+    it wrote before" means everything a left/right run holds except that hash.
+    """
 
     def digest(array) -> str:
         data = np.ascontiguousarray(np.asarray(array))

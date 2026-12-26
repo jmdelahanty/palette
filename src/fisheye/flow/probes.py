@@ -284,12 +284,15 @@ def refined_subject_mask_editable_run(values: Mapping[str, str]) -> str:
 
     Calls ``validate_refined_subject_mask_contract`` and
     ``check_editable_run_seed_validity``, and requires the run to name the
-    sealed seed run as its source.
+    sealed seed run as its source. A seed sealed with the recorded trained-on
+    override must have its record on the editable run too, naming the seed;
+    an editable run of any other seed must carry none.
     """
 
     from fisheye.shared.subject_mask_seed_validity import (
         SeedValidityError,
         check_editable_run_seed_validity,
+        check_editable_run_trained_on_override,
     )
     from fisheye.utils.validate_refined_subject_mask_contract import (
         validate_refined_subject_mask_contract,
@@ -325,7 +328,14 @@ def refined_subject_mask_editable_run(values: Mapping[str, str]) -> str:
         carried = check_editable_run_seed_validity(root, editable_run=run, seed_run=seed_run)
     except SeedValidityError as exc:
         raise ProbeNotSatisfied(f"the editable run does not carry its seed's validity: {exc}") from exc
+    try:
+        override = check_editable_run_trained_on_override(root, editable_run=run, seed_run=seed_run)
+    except SeedValidityError as exc:
+        raise ProbeNotSatisfied(
+            f"the editable run does not carry its seed's trained-on override: {exc}") from exc
     return _digest({
+        # Only for a seed sealed with the override, so every other digest is unchanged.
+        **({"trained_on_override": override} if override is not None else {}),
         "run_name": run,
         "seed_run": seed_run,
         "mask_labels": report["mask_labels"],
