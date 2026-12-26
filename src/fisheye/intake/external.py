@@ -2,11 +2,12 @@
 
 ``inspect_external`` answers one question for one folder: what would Palette
 record about this recording, and does the folder fit the chosen producer
-profile? It opens files for reading only. It writes nothing, claims nothing,
-mints no identity and touches neither the recording store nor the registry.
-(The shared frame-table and video readers it uses import the GPU array
-library, which makes its own empty cache folder in the home directory, as in
-every Palette command. Nothing else is created anywhere.)
+profile? It opens files for reading only. It writes nothing in the inspected
+folder, claims nothing, mints no identity and touches neither the recording
+store nor the registry. (The shared frame-table and video readers it uses
+import the GPU array library, which on an account where it has never run makes
+its own empty cache folder in the home directory, as in every Palette command
+that loads them. Nothing else is created anywhere.)
 
 Every fact is reported with one of three origins (design section 3):
 
@@ -74,6 +75,13 @@ MEANING = (
     "Nothing was imported, identified or registered."
 )
 
+WRITES = "nothing_in_the_inspected_folder_or_any_store"
+
+# What the producer's code writes for an integer: decimal digits with an
+# optional minus sign and no leading zero. Python's int() also takes a plus
+# sign, digit-group underscores and padding, which the producer never writes.
+_INTEGER = re.compile(r"-?(?:0|[1-9][0-9]*)")
+
 VideoProbe = Callable[[Path], Mapping[str, Any]]
 
 
@@ -140,9 +148,7 @@ def _column_values(
                     blank[name] += 1
                     first.setdefault((name, "blank"), row_number)
                     continue
-                try:
-                    int(value)
-                except ValueError:
+                if _INTEGER.fullmatch(value) is None:
                     wrong[name] += 1
                     first.setdefault((name, "wrong"), row_number)
     if width_mismatches:
@@ -463,12 +469,13 @@ def inspect_external(
     refused.
     """
 
+    # The profile is checked before any reader is loaded: an unknown name is
+    # refused without importing the video and frame-table code.
+    profile = producer_profile(producer_profile_id)
     if probe_video is None:
         from fisheye.shared.import_video_metadata import probe_ffprobe_video_metadata
 
         probe_video = probe_ffprobe_video_metadata
-
-    profile = producer_profile(producer_profile_id)
     folder = Path(source_dir)
     if not folder.is_dir():
         raise IntakeRefused(
@@ -543,7 +550,7 @@ def inspect_external(
             "meaning": MEANING,
             "sealed_route_check": "names_in_the_folder_itself_only",
             "symbolic_links": "not_followed",
-            "writes": "none",
+            "writes": WRITES,
         }
     )
 
@@ -559,5 +566,6 @@ __all__ = [
     "ORIGIN_SOURCE_FILE",
     "SEALED_ROUTE_NAMES",
     "UNRECOGNISED_FILES_LISTED",
+    "WRITES",
     "inspect_external",
 ]

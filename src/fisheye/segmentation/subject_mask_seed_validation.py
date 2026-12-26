@@ -142,8 +142,18 @@ def rows_without_named_crop_pixels(root: Any, refined_run: str) -> list[int]:
     record = refined.attrs.get("seed_validity")
     if not isinstance(record, Mapping) or record.get("source_stage") != "subject_mask_runs":
         return []
+    return seed_rows_without_named_crop_pixels(root, str(record.get("source_run")))
+
+
+def seed_rows_without_named_crop_pixels(root: Any, subject_run: str) -> list[int]:
+    """Rows a run under ``subject_mask_runs`` wrote as ``crop_pixels_not_named``. Reads only.
+
+    Empty for a run that is absent or stores no seed reasons (a run that is
+    not a mask seed).
+    """
+
     try:
-        seed = root["subject_mask_runs"][str(record.get("source_run"))]
+        seed = root["subject_mask_runs"][str(subject_run)]
     except KeyError:
         return []
     if SEED_REASON_ARRAY not in seed:
@@ -611,5 +621,6 @@ __all__ = [
     "require_published_run_view",
     "seed_payload_sha256",
     "rows_without_named_crop_pixels",
+    "seed_rows_without_named_crop_pixels",
     "validate_subject_mask_seed_run",
 ]
