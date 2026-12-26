@@ -44,19 +44,35 @@ required=True)``) and passes two values from it:
   ``frame_table.row_count``. Callers pass the resolved clock's ``row_count``.
 - ``clock_frame_table_sha256`` (optional): the SHA-256 of the file the clock
   was built from. When given, the reader refuses unless it equals
-  ``frame_table.sha256``. The clock records published today (v1, v2) describe
-  their source file by kind, locator, size and mtime and carry no SHA-256, so a
-  caller has nothing to pass until a clock record does.
+  ``frame_table.sha256``. A clock built by the sealed-route loaders describes
+  its source file by kind, locator, size and mtime and carries no SHA-256, so
+  for such a clock a caller has nothing to pass. A clock built from an external
+  producer's frame table (source kind ``external_producer_frame_table_csv``)
+  records the table's SHA-256 in its ``clock_semantic_evidence``; for that
+  kind a caller must pass it and refuse the recording when the clock has none.
+  That rule is the caller's: this module does not know clock kinds.
 
 This module never resolves the clock and does not import the clock module, and
 the proof is not bound to a clock digest: a clock republished with the same
 rows leaves the proof valid.
 
-What the clock stands for: its publisher parsed its source table and refused
-unless ``parent_frame_index`` is exactly 0..row_count-1 and
-``recording_frame_id`` rises by one per row (from a first id of 0 or 1 when the
-source is a camera-metadata CSV); the resolver re-verifies the published
-record and array digests on every read.
+What the clock stands for depends on what built it:
+
+- any published clock: its publisher parsed its source table and refused
+  unless ``parent_frame_index`` is exactly 0..row_count-1 and
+  ``recording_frame_id`` rises by one per row; the resolver re-verifies the
+  published record and array digests on every read;
+- a clock built by the sealed-route loaders: the first frame id of its source
+  may be 0 or 1 (camera-metadata CSV) or any value (recording frame index), so
+  such a clock does not show that the table's ids start at 0;
+- a clock built from an external producer's frame table
+  (``load_external_acquisition_frame_clock_source``): the table's own
+  ``frame_id`` column is the parent frame index, and the loader and the
+  publisher both refuse unless it is exactly 0..n-1 and n is the frame count
+  the caller gave. For such a clock the cross-check below makes
+  ``first_frame_id`` 0 and ``frame_ids_contiguous`` validator-checked, provided
+  the table checksum is passed too. It does not show that the count the caller
+  gave is the container's; that is the other half this record declares.
 
 What is checked:
 
@@ -76,8 +92,9 @@ What is not checked:
 - the frame table is not parsed here. Without ``clock_frame_table_sha256``,
   equal row counts show that the clock and the declared table have the same
   number of rows, not that they are the same table;
-- ``first_frame_id`` 0 stays the intake's declaration: the clock does not
-  require its source's first id to be 0;
+- ``first_frame_id`` 0 stays the intake's declaration unless the clock was
+  built from an external producer's frame table and its table checksum was
+  passed (see above);
 - the container's frame count is not read again;
 - the video is not hashed; its checksum must be recorded and well formed;
 - nothing is decoded.

@@ -377,11 +377,22 @@ names the first thing that does not:
 
 What the reader does not check: it does not parse the frame table, read the
 container count again, hash the video (the checksum must be recorded and well
-formed) or decode anything. The clock records published today name their source
-file by locator, size and mtime and carry no SHA-256, so today only the row
-count is held against the clock: that shows the clock and the declared table
-have the same number of rows, not that they are the same file. `first_frame_id`
-0 stays the intake's declaration.
+formed) or decode anything. How much the clock adds depends on what built it:
+
+- A clock built by the sealed-route loaders names its source file by locator,
+  size and mtime and carries no SHA-256, and its source's first frame id may be
+  0, 1 or another value. For such a clock only the row count is held against
+  it: that shows the clock and the declared table have the same number of
+  rows, not that they are the same file, and `first_frame_id` 0 stays the
+  intake's declaration.
+- A clock built from an external producer's frame table (source kind
+  `external_producer_frame_table_csv`) records the table's SHA-256 in its
+  `clock_semantic_evidence`, and its loader and publisher refuse unless the
+  table's `frame_id` column is exactly 0..n-1. For that kind the caller must
+  pass the checksum as `clock_frame_table_sha256` and refuse the recording when
+  the clock has none; then the clock was built from the declared file, and
+  `first_frame_id` 0 and `frame_ids_contiguous` are what a validator checked.
+  That rule is the caller's, since the reader does not know clock kinds.
 
 The intake that admits the recording is the one writer of this record
 (`acquisition_frame_count_proof_record`); nothing else builds it. The
