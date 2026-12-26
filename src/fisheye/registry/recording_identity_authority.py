@@ -15,6 +15,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
+import stat
 from typing import Any, Iterator, Mapping
 import unicodedata
 from uuid import uuid4
@@ -30,12 +31,23 @@ from fisheye.shared.clipped_video_collection import (
     SOURCE_VIDEO_COLLECTION_LAYOUT,
     SOURCE_VIDEO_COLLECTION_LOCATOR_KIND,
 )
+from fisheye.shared.external_intake_record import (
+    EXTERNAL_DELIVERY_ATTR,
+    EXTERNAL_INTAKE_RECORD_ATTR,
+    EXTERNAL_INTAKE_RECORD_SCHEMA,
+)
+from fisheye.shared.intake_class import (
+    INTAKE_CLASS_ATTR,
+    INTAKE_CLASS_EXTERNAL,
+    PRODUCER_PROFILE_ID_ATTR,
+)
 from fisheye.shared.pixel_frame_authority import (
     BoundAcquisitionCameraFrame,
     BoundAcquisitionImportOwnership,
     load_persisted_acquisition_camera_authority,
 )
 from fisheye.shared.recording_import_receipt import (
+    EXTERNAL_RECORDING_IMPORT_PRODUCER_ID,
     RecordingImportReceipt,
     recording_import_receipt_paths,
 )
@@ -45,6 +57,7 @@ from fisheye.shared.source_recording_identity import (
     SourceRecordingIdentityError,
     load_source_recording_identity_claim,
     load_source_recording_identity_profile,
+    load_strict_json_object,
     SOURCE_RECORDING_IDENTITY_CLAIM_SCHEMA_ID,
 )
 from fisheye.shared.type_conversions import normalize_attr
@@ -616,6 +629,149 @@ def _verify_import_receipt(
     return receipt.receipt_sha256
 
 
+def import_intake_class(
+    evidence: SourceRecordingIdentityClaim,
+    receipt: RecordingImportReceipt,
+) -> str | None:
+    """The intake class of one import, read from its identity claim and its receipt.
+
+    An external import states its route twice: its identity claim carries the
+    ``session_id_minting`` block, and its receipt was issued under the external
+    importer's producer id. With both, the import is ``external_unsealed_v1``.
+    With neither, it is a sealed import, which gets no class: it is written
+    the way it was before the label existed, and existing rows are not
+    relabelled. One without the other is neither route's import and is
+    refused. A root attribute is never read here.
+    """
+
+    minted = evidence.identity.session_id_minting is not None
+    external_receipt = receipt.producer_id == EXTERNAL_RECORDING_IMPORT_PRODUCER_ID
+    if minted and external_receipt:
+        return INTAKE_CLASS_EXTERNAL
+    if minted:
+        raise RecordingIdentityProjectionConflict(
+            "the identity claim carries a minted session id (session_id_minting) "
+            "but the import receipt was issued by the sealed route's importer: "
+            "this is neither an external import nor a sealed one"
+        )
+    if external_receipt:
+        raise RecordingIdentityProjectionConflict(
+            "the import receipt was issued by the external importer but the "
+            "identity claim carries no session_id_minting block: this is "
+            "neither an external import nor a sealed one"
+        )
+    return None
+
+
+def _external_intake_record(
+    *,
+    resolved: Path,
+    evidence: SourceRecordingIdentityClaim,
+    receipt: RecordingImportReceipt,
+) -> tuple[Path, dict[str, Any], dict[str, Any]]:
+    """Return the ``external_intake`` record of an external import, checked.
+
+    The record is a root attribute, and a root attribute alone proves
+    nothing. It is trusted only when ``receipt`` is the published import
+    receipt (callers verify the sidecar with ``_verify_import_receipt``), that
+    receipt was issued under the external importer's producer id for a claim
+    with the minting block, and ``canonical_json_sha256(record)`` equals the
+    receipt's ``producer.config_sha256``. The record must also state the
+    external class and agree with the root, the manifest, the identity claim
+    and the claim's minting block, and the store's consolidated metadata must
+    carry the same record. Returns the recording directory, the manifest and
+    the record.
+    """
+
+    import zarr
+
+    def refuse(message: str) -> RecordingIdentityProjectionConflict:
+        return RecordingIdentityProjectionConflict(f"external import of {resolved}: {message}")
+
+    minting = evidence.identity.session_id_minting
+    if minting is None:
+        raise refuse("the identity claim carries no session_id_minting block")
+    if import_intake_class(evidence, receipt) != INTAKE_CLASS_EXTERNAL:
+        raise refuse("the import receipt was not issued by the external route")
+    recording_dir = recording_directory_for_source_target(resolved)
+    try:
+        manifest = load_strict_json_object(recording_dir / "recording_manifest.json")
+        root = zarr.open_group(
+            str(resolved), mode="r", zarr_format=3, use_consolidated=False
+        )
+        record = root.attrs.get(EXTERNAL_INTAKE_RECORD_ATTR)
+        if type(record) is not dict or record.get("schema_id") != EXTERNAL_INTAKE_RECORD_SCHEMA:
+            raise refuse(f"the root carries no {EXTERNAL_INTAKE_RECORD_SCHEMA} record")
+        if canonical_json_sha256(record) != receipt.config_sha256:
+            raise refuse("the external_intake record is not the one the receipt binds")
+        for name in (INTAKE_CLASS_ATTR, PRODUCER_PROFILE_ID_ATTR):
+            if not (record.get(name) == root.attrs.get(name) == manifest.get(name)):
+                raise refuse(f"{name} differs between the record, the root and the manifest")
+        if record[INTAKE_CLASS_ATTR] != INTAKE_CLASS_EXTERNAL:
+            raise refuse("the recording is not of the external intake class")
+        if record["identity"] != evidence.identity.manifest_fields():
+            raise refuse("the record's identity is not the claimed identity")
+        if record["delivery"] != manifest.get(EXTERNAL_DELIVERY_ATTR):
+            raise refuse("the record's delivery is not the manifest's")
+        if record["files"]["frame_table"]["sha256"] != minting.frame_table_sha256:
+            raise refuse("the session id was not minted from the stored frame table")
+        try:
+            published = zarr.open_group(
+                str(resolved), mode="r", zarr_format=3, use_consolidated=True
+            )
+        except ValueError as exc:
+            raise refuse(f"the store has no consolidated metadata: {exc}") from exc
+        if published.attrs.get(EXTERNAL_INTAKE_RECORD_ATTR) != record:
+            raise refuse("the consolidated metadata does not carry the external_intake record")
+    except RecordingIdentityAuthorityError:
+        raise
+    except (KeyError, TypeError) as exc:
+        raise refuse(f"the external_intake record is malformed: {exc!r}") from exc
+    except SourceRecordingIdentityError as exc:
+        raise RecordingIdentityAuthorityError(str(exc)) from exc
+    return recording_dir, manifest, record
+
+
+def _verify_external_import_files(
+    recording_dir: Path,
+    record: Mapping[str, Any],
+    *,
+    hash_files: bool,
+) -> None:
+    """Check every file the ``external_intake`` record lists, in the store.
+
+    Each must be a read-only regular file of the recorded size. With
+    ``hash_files`` its sha256 must be the recorded one (a full read of the
+    video); without, its modification time must be the recorded one.
+    """
+
+    from fisheye.shared.recording_transfer_snapshot import file_ref
+
+    write_bits = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+    for item in record["files"].values():
+        if "relative_path" not in item:
+            continue  # stored as missing (no keyframe file in the delivered folder)
+        relative = item["relative_path"]
+        info = (recording_dir / relative).lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & write_bits:
+            raise RecordingIdentityProjectionConflict(
+                f"{relative} is not a read-only regular file"
+            )
+        if info.st_size != item["size_bytes"]:
+            raise RecordingIdentityProjectionConflict(
+                f"{relative} has another size than recorded"
+            )
+        if hash_files:
+            if file_ref(recording_dir, relative)["sha256"] != item["sha256"]:
+                raise RecordingIdentityProjectionConflict(
+                    f"{relative} has another sha256 than recorded"
+                )
+        elif info.st_mtime_ns != item["mtime_ns"]:
+            raise RecordingIdentityProjectionConflict(
+                f"{relative} was modified after it was recorded"
+            )
+
+
 def _authority_path_from_record_ref(record_ref: str, *, field: str) -> str:
     if not record_ref.startswith("/") or "@" not in record_ref:
         raise RecordingIdentityProjectionConflict(
@@ -636,19 +792,29 @@ def _verify_live_import_receipt(
     receipt: object,
     require_current_producer_code: bool = False,
     verify_current_surfaces: bool = False,
+    hash_external_files: bool = False,
 ) -> tuple[
     str,
     BoundAcquisitionImportOwnership,
     BoundAcquisitionCameraFrame,
     str,
 ]:
-    """Bind a receipt to stable live acquisition evidence at one read boundary."""
+    """Bind a receipt to stable live acquisition evidence at one read boundary.
+
+    The route is read from the claim and the receipt (``import_intake_class``).
+    For an external import the ``external_intake`` record the receipt binds is
+    checked on every call; its files and its clock are checked with the other
+    current surfaces, when ``verify_current_surfaces`` asks for them.
+    ``hash_external_files`` then reads every file of an external import in
+    full; it has no effect on a sealed import.
+    """
 
     receipt_sha256 = _verify_import_receipt(
         resolved_path=resolved_path,
         evidence=evidence,
         receipt=receipt,
     )
+    external = import_intake_class(evidence, receipt) == INTAKE_CLASS_EXTERNAL
     if require_current_producer_code:
         from fisheye.shared.run_provenance import git_identity
 
@@ -740,6 +906,20 @@ def _verify_live_import_receipt(
         )
     ownership.assert_verified()
     frame.assert_verified()
+    if external:
+        # Checked on every verification of an external import, and before the
+        # other surfaces: a record that is not the receipt's is reported as
+        # that, not as whatever else the change to the root also broke.
+        try:
+            _external_intake_record(
+                resolved=resolved_path, evidence=evidence, receipt=receipt
+            )
+        except RecordingIdentityAuthorityError:
+            raise
+        except Exception as exc:
+            raise RecordingIdentityAuthorityError(
+                f"external import record could not be verified: {exc}"
+            ) from exc
     if verify_current_surfaces or layout == SOURCE_VIDEO_COLLECTION_LAYOUT:
         try:
             _verify_current_import_surfaces(
@@ -747,6 +927,8 @@ def _verify_live_import_receipt(
                 evidence=evidence,
                 frame=frame,
                 authority_path=frame_path,
+                receipt=receipt,
+                hash_external_files=hash_external_files,
             )
         except RecordingIdentityAuthorityError:
             raise
@@ -778,6 +960,10 @@ def load_verified_recording_import_receipt(zarr_path: Path) -> RecordingImportRe
     This is the read-only ingestion replay boundary. It uses the same live
     identity/acquisition/sidecar verifier as registry finalization; an existence
     check or the duplicated publication marker alone is not receipt evidence.
+
+    An external import is verified here as well. Which checks run is decided
+    by the identity claim and the receipt (``import_intake_class``), never by a
+    root attribute: see ``_verify_current_import_surfaces``.
     """
 
     resolved = Path(zarr_path).expanduser().resolve()
@@ -803,8 +989,16 @@ def _verify_current_import_surfaces(
     evidence: SourceRecordingIdentityClaim,
     frame: BoundAcquisitionCameraFrame,
     authority_path: str,
+    receipt: RecordingImportReceipt,
+    hash_external_files: bool = False,
 ) -> None:
-    """Verify replay surfaces; all clipped registry paths use this same boundary."""
+    """Verify replay surfaces; all clipped registry paths use this same boundary.
+
+    The route is read from the claim and the receipt. A sealed import is
+    checked exactly as before. For an external import the frame table is not
+    found and read by the sealed route's rules; see the comment at the
+    external branch below for what is checked in their place.
+    """
 
     from fisheye.shared.zarr.metadata_equivalence import (
         validate_direct_consolidated_subtree,
@@ -827,6 +1021,9 @@ def _verify_current_import_surfaces(
     )
     import zarr
 
+    external = import_intake_class(evidence, receipt) == INTAKE_CLASS_EXTERNAL
+    external_record: dict[str, Any] | None = None
+
     for subtree in ("raw_video", authority_path):
         validate_direct_consolidated_subtree(resolved, subtree_path=subtree)
 
@@ -842,6 +1039,11 @@ def _verify_current_import_surfaces(
     metadata = frame.record.source_video_metadata
     locator = metadata["locator"]
     clipped = metadata["layout"] == SOURCE_VIDEO_COLLECTION_LAYOUT
+    if external and clipped:
+        raise RecordingIdentityAuthorityError(
+            "an external import holds one video per recording; a clipped "
+            "collection is not an external import"
+        )
     if clipped:
         if manifest.get("video_streams") is not None:
             raise RecordingIdentityAuthorityError(
@@ -904,12 +1106,62 @@ def _verify_current_import_surfaces(
                 raise RecordingIdentityAuthorityError(
                     "source video differs from the declared full-frame stream"
                 )
-        source = clock_contract.load_acquisition_frame_clock_source(
-            recording_dir,
-            camera_id=evidence.identity.camera_id,
-            video_path=recording_dir / locator["relative_path"],
-            expected_frame_count=frame.record.source_total_frames,
-        )
+        if external:
+            # The sealed route binds the manifest's full-frame video to the
+            # acquisition record (above) and then lets the sealed clock loader
+            # find the frame table beside the video and read it with the lab
+            # Orange's column meanings. An external import is checked against
+            # the ``external_intake`` record its receipt binds instead:
+            #   1. the record is the one the receipt binds, states the
+            #      external class, and agrees with the root, the manifest,
+            #      the identity claim and the claim's minting block
+            #      (``_external_intake_record``);
+            #   2. the manifest declares the full stream, and its video and
+            #      frame table are the record's files (the video is also the
+            #      acquisition record's, checked above);
+            #   3. every file the record lists is a read-only regular file of
+            #      the recorded size, with the recorded modification time, or
+            #      with the recorded sha256 when ``hash_external_files`` asks
+            #      for a full read;
+            #   4. the frame table's recorded sha256 is the one the session id
+            #      was minted from (part of 1);
+            #   5. the clock source is rebuilt from the record's frame table
+            #      by the external loader, under the producer profile the
+            #      record names, and must give the published clock's digest
+            #      (compared below, as for a sealed import), and the published
+            #      clock must be the one the record names.
+            _recording_dir, _manifest, external_record = _external_intake_record(
+                resolved=resolved, evidence=evidence, receipt=receipt
+            )
+            declared_full = (manifest.get("video_streams") or {}).get("streams", {}).get("full")
+            recorded_files = external_record["files"]
+            if (
+                not isinstance(declared_full, Mapping)
+                or declared_full.get("video") != recorded_files["video"]["relative_path"]
+                or declared_full.get("frame_clock_metadata")
+                != recorded_files["frame_table"]["relative_path"]
+            ):
+                raise RecordingIdentityAuthorityError(
+                    "the manifest's full stream is not the video and frame table "
+                    "the external_intake record names"
+                )
+            _verify_external_import_files(
+                recording_dir, external_record, hash_files=hash_external_files
+            )
+            source = clock_contract.load_external_acquisition_frame_clock_source(
+                recording_dir,
+                camera_id=evidence.identity.camera_id,
+                frame_table_path=recorded_files["frame_table"]["relative_path"],
+                producer_profile_id=external_record[PRODUCER_PROFILE_ID_ATTR],
+                expected_frame_count=frame.record.source_total_frames,
+            )
+        else:
+            source = clock_contract.load_acquisition_frame_clock_source(
+                recording_dir,
+                camera_id=evidence.identity.camera_id,
+                video_path=recording_dir / locator["relative_path"],
+                expected_frame_count=frame.record.source_total_frames,
+            )
     root = zarr.open_group(str(resolved), mode="r", use_consolidated=False)
     context_attrs = manifest_context_attrs(manifest)
     for field in ("recording_type", "recording_subtype", "behavior_mode"):
@@ -925,6 +1177,15 @@ def _verify_current_import_surfaces(
     if source is None and clock is not None:
         raise RecordingIdentityAuthorityError(
             "published clock has no live source evidence"
+        )
+    if external_record is not None and (
+        clock is None
+        or clock.record_sha256 != external_record["frame_clock"]["record_sha256"]
+        or clock.record["source"]["kind"]
+        != clock_contract.EXTERNAL_FRAME_TABLE_SOURCE_KIND
+    ):
+        raise RecordingIdentityAuthorityError(
+            "the published frame clock is not the external clock the record names"
         )
     if source is not None:
         # Reuse the clock owner's existing persisted grammar, including source
@@ -2290,6 +2551,7 @@ __all__ = [
     "RegistryRecordingIdentityMixin",
     "canonical_dataset_path_hash",
     "collect_regular_source_recording_identity",
+    "import_intake_class",
     "load_verified_recording_import_receipt",
     "load_verified_registry_recording_import",
     "recording_directory_for_source_target",
