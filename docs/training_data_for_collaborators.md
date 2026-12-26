@@ -363,8 +363,18 @@ its `method` and `source_run`. Before using them, know:
   `continuous_pixel_edge`: nothing to do. For a `raster_index` run, add 0.5 to
   x and y of every point (centroids, ellipse centres, midline, spline, tail
   samples, snout, body-frame origin) to compare it with keypoints or boxes;
-  never shift lengths, angles, directions or boxes. The reader shifts nothing
-  itself. Older methods are left blank: not established.
+  never shift lengths, angles, directions or boxes. Bring both sides onto the
+  pixel-edge convention before comparing: a mask-derived keypoint version can
+  be `raster_index` too, and its marked points need the same 0.5 (see "Half a
+  pixel" under "Versions computed from masks" above). The reader shifts
+  nothing itself.
+  Older methods are left blank: not established. A cell that starts with
+  `error:` means the run's own record and its method disagree; do not use that
+  run's points until someone at the lab has looked.
+  `read_shapes(...)["attrs"]["stored_point_convention"]` is what the run itself
+  records: `continuous_pixel_edge` on `..._v13` runs, and `None` on every older
+  run, which records nothing. `None` there does not mean pixel-edge; use the
+  `runs.csv` column for those.
 - **Not reviewed.** The source masks are model output; component review state
   is recorded as `unknown`. Use the `*_valid` flags per row: about 85% of
   GoodBatBadBat rows and 76% of sleepyfish rows have a valid spline.

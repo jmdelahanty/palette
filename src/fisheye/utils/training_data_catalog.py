@@ -60,8 +60,12 @@ from fisheye.shared.orange_crop_compression import crop_run_source_compression
 
 # v2 (2026-12-23) adds the MASK_DERIVATION_COLUMNS to runs.csv; v3 (same day)
 # adds the MASK_SEED_COLUMNS; v4 (2026-12-24) adds the CROP_COMPRESSION_COLUMNS.
-# Nothing else changed.
-CATALOG_SCHEMA = "palette.training_data_catalog.v4"
+# v5 (2026-12-25) adds no column: stored_point_convention, until then filled
+# only for mask-derived keypoint versions, is also filled for
+# analysis/subject_shape_runs rows (see subject_shape_point_convention), so a
+# blank cell on such a row means something different from v4. Nothing else
+# changed.
+CATALOG_SCHEMA = "palette.training_data_catalog.v5"
 MASK_RUN_FAMILIES = ("subject_mask_runs", "refined_subject_masks_runs")
 DEFAULT_REGISTRY = Path("/groups/johnson/johnsonlab/jeremy/registries/palette_registry.sqlite")
 DEFAULT_RECORDINGS_ROOT = Path("/groups/johnson/johnsonlab/jeremy/recordings")
@@ -278,13 +282,48 @@ SUBJECT_SHAPE_METHOD_POINT_CONVENTION = {
 }
 
 
+# The run attr a bundle v13 run records (``SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR``
+# in the publication module; the same test keeps the name in step).
+SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR = "stored_point_convention"
+
+
 def subject_shape_point_convention(attrs: Mapping[str, Any]) -> str | None:
     """``raster_index`` or ``continuous_pixel_edge`` for a known method, else None.
 
-    Nothing is inferred from stored values or from an older method name.
+    Nothing is inferred from stored point values or from an older method name.
+    A bundle v13 run also records the ruler in its own attrs. The catalogue
+    scans every run in a store, including ones no validator admitted, so the
+    method's ruler is stated only when the run's own record does not contradict
+    it. Otherwise the cell is ``error: ...`` and names both; the run is never
+    repaired:
+
+    - the run records a ruler that differs from its method's;
+    - the method's ruler is ``continuous_pixel_edge`` and the run records none
+      (every maintained edge-ruler run records it);
+    - the run records a ruler and its method is not in the table.
     """
 
-    return SUBJECT_SHAPE_METHOD_POINT_CONVENTION.get(str(attrs.get("method")))
+    method = attrs.get("method")
+    by_method = SUBJECT_SHAPE_METHOD_POINT_CONVENTION.get(str(method))
+    recorded = attrs.get(SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR)
+    if recorded is None:
+        if by_method == "continuous_pixel_edge":
+            return (
+                f"error: method {method!r} stores {by_method} points, but the run records no "
+                f"{SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR}"
+            )[:300]
+        return by_method
+    if by_method is None:
+        return (
+            f"error: the run records {SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR}={recorded!r}, "
+            f"but method {method!r} is not one this catalogue knows the ruler of"
+        )[:300]
+    if recorded != by_method:
+        return (
+            f"error: the run records {SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR}={recorded!r}, "
+            f"but method {method!r} stores {by_method} points"
+        )[:300]
+    return by_method
 
 
 class _AttrsOnly:
