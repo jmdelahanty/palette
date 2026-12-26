@@ -2,9 +2,9 @@
 
 ``recording_overview`` has one row per ``recordings`` row. Migrations 001 and
 003/004 created the original definition (:data:`RECORDING_OVERVIEW_V1_SQL`);
-the unified-acquisition migration replaces it with
-:func:`recording_overview_sql`, which keeps every original column, value and
-row and appends:
+the unified-acquisition migration (080) replaces it with
+:data:`RECORDING_OVERVIEW_V2_SQL`, which keeps every original column, value
+and row and appends:
 
 - ``acquisition_dataset_id``: the dataset whose provenance and encoder rows
   supply the acquisition columns. It is the recording's current analysis
@@ -33,11 +33,40 @@ row and appends:
 The MP4-tag fields and the recorder-summary fields are kept apart: they come
 from different Orange artifacts and their vocabularies (for example ``rc``
 against ``rate_control_strategy``) have not been shown to agree.
+
+The intake-class migration (088) replaces that definition with
+:func:`recording_overview_sql`. It keeps every column, value and row of
+:data:`RECORDING_OVERVIEW_V2_SQL` for a recording whose
+``recordings.intake_class`` is not ``'external_unsealed_v1'``, and:
+
+- appends ``intake_class`` (the ``recordings`` column, NULL for a recording
+  admitted before the label existed) and the never-null
+  ``intake_class_label`` (``'not_recorded'`` for NULL);
+- for an ``'external_unsealed_v1'`` recording, shows ``rig_id``,
+  ``arena_id``, ``camera_id``, ``protocol_name``, ``canvas_name`` and
+  ``dish_design`` from the ``recordings`` row alone. A fact the producer did
+  not record stays NULL there: a value some stage wrote into ``provenance``
+  must not read as known (docs/design/2026-12-24-external-orange-intake,
+  section 8).
+
+Each definition is frozen text for the migration that created it. A registry
+built from scratch runs every migration in order, and ``recordings`` has no
+``intake_class`` column before 088, so an older migration must not execute a
+newer definition: 080 executes :data:`RECORDING_OVERVIEW_V2_SQL`, and only
+088 executes :func:`recording_overview_sql`.
 """
 
 from __future__ import annotations
 
 from typing import Tuple
+
+from .recording_intake_class import (
+    INTAKE_CLASS_COLUMN,
+    INTAKE_CLASS_LABEL_COLUMN,
+    intake_class_label_sql,
+    is_external_sql,
+    is_not_external_sql,
+)
 
 _V1_COLUMNS_SQL = """
                 r.recording_id AS recording_id,
@@ -172,30 +201,52 @@ def _stream_select(alias: str, prefix: str, columns: Tuple[str, ...]) -> list[st
     return lines
 
 
-def recording_overview_sql() -> str:
-    """CREATE VIEW statement of the unified ``recording_overview``."""
-
+def _overview_sql(*, intake_class: bool) -> str:
+    # ``intake_class=False`` must keep returning the migration-080 text byte
+    # for byte: it is what every registry at schema 80..87 stores.
+    not_external = f"{is_not_external_sql('r.' + INTAKE_CLASS_COLUMN)} AND " if intake_class else ""
     columns = []
     for name in _BASE_COLUMNS:
         if name in _CONTEXT_FALLBACK_COLUMNS:
             # The recording's own value wins byte for byte whenever it is non-blank.
+            # An external recording shows its own value only.
             columns.append(
-                f"CASE WHEN NULLIF(TRIM(base.{name}), '') IS NULL AND NULLIF(TRIM(p.{name}), '') IS NOT NULL"
+                f"CASE WHEN {not_external}"
+                f"NULLIF(TRIM(base.{name}), '') IS NULL AND NULLIF(TRIM(p.{name}), '') IS NOT NULL"
                 f" THEN TRIM(p.{name}) ELSE base.{name} END AS {name}"
+            )
+        elif intake_class and name == "dish_design":
+            # ``base.dish_design`` falls back to the datasets' context
+            # (``dataset_context_current``, which reads ``provenance``).
+            columns.append(
+                f"CASE WHEN {is_external_sql('r.' + INTAKE_CLASS_COLUMN)}"
+                f" THEN NULLIF(TRIM(r.{name}), '') ELSE base.{name} END AS {name}"
             )
         else:
             columns.append(f"base.{name} AS {name}")
+    canvas_fallback = "NULLIF(TRIM(p.canvas_name), '')"
+    if intake_class:
+        canvas_fallback = (
+            f"CASE WHEN {is_not_external_sql('r.' + INTAKE_CLASS_COLUMN)} THEN {canvas_fallback} END"
+        )
     columns += [
         "acq.dataset_id AS acquisition_dataset_id",
         "acq.zarr_use AS acquisition_dataset_zarr_use",
         "acq.candidates AS acquisition_dataset_candidates",
-        "COALESCE(NULLIF(TRIM(r.canvas_name), ''), NULLIF(TRIM(p.canvas_name), '')) AS canvas_name",
+        f"COALESCE(NULLIF(TRIM(r.canvas_name), ''), {canvas_fallback}) AS canvas_name",
     ]
     columns += [f"r.{name} AS {name}" for name in _RECORDING_COLUMNS]
     columns += [f"p.{name} AS {name}" for name in PROVENANCE_CAMERA_COLUMNS]
     columns += [f"p.{name} AS provenance_{name}" for name in PROVENANCE_ENCODER_COLUMNS]
     columns += _stream_select("fe", "full", STREAM_ENCODER_COLUMNS)
     columns += _stream_select("ce", "crop", STREAM_ENCODER_COLUMNS + CROP_COMPRESSION_COLUMNS)
+    if intake_class:
+        # Appended last, so every earlier column keeps its position. Read from
+        # the joined ``recordings`` row; not part of the ``base`` GROUP BY.
+        columns += [
+            f"r.{INTAKE_CLASS_COLUMN} AS {INTAKE_CLASS_COLUMN}",
+            f"{intake_class_label_sql('r.' + INTAKE_CLASS_COLUMN)} AS {INTAKE_CLASS_LABEL_COLUMN}",
+        ]
     return f"""
             CREATE VIEW recording_overview AS
             WITH base AS (
@@ -243,11 +294,22 @@ def recording_overview_sql() -> str:
             """
 
 
+# The migration-080 definition, frozen: no ``intake_class`` reference.
+RECORDING_OVERVIEW_V2_SQL = _overview_sql(intake_class=False)
+
+
+def recording_overview_sql() -> str:
+    """CREATE VIEW statement of the current ``recording_overview`` (migration 088)."""
+
+    return _overview_sql(intake_class=True)
+
+
 __all__ = [
     "CROP_COMPRESSION_COLUMNS",
     "PROVENANCE_CAMERA_COLUMNS",
     "PROVENANCE_ENCODER_COLUMNS",
     "RECORDING_OVERVIEW_V1_SQL",
+    "RECORDING_OVERVIEW_V2_SQL",
     "STREAM_ENCODER_COLUMNS",
     "recording_overview_sql",
 ]
