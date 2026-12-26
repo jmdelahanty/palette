@@ -25,6 +25,7 @@ from fisheye.shared.coordinate_record import (
     coordinate_record_sha256,
 )
 from fisheye.shared.subject_shape_coordinate_publication import (
+    CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_PROFILE_ID,
     CANONICAL_SUBJECT_SHAPE_BUNDLE_PROFILE_ID,
     CANONICAL_SUBJECT_SHAPE_PROFILE_ID,
     SUBJECT_SHAPE_BUNDLE_SOURCE_KIND,
@@ -32,6 +33,7 @@ from fisheye.shared.subject_shape_coordinate_publication import (
     SUBJECT_SHAPE_DEFERRED_STORAGE_RECEIPT_ATTR,
     SUBJECT_SHAPE_HISTORICAL_SOURCE_KIND,
     SUBJECT_SHAPE_SOURCE_KIND_ATTR,
+    subject_shape_run_is_bundle_edge_profile,
     SUBJECT_SHAPE_STORAGE_CANDIDATE_ATTR,
     SUBJECT_SHAPE_STORAGE_METADATA_POLICY_ATTR,
     SUBJECT_SHAPE_STORAGE_PLAN_ATTR,
@@ -344,6 +346,8 @@ def _logical_profile_id(run_group: Any) -> str:
 
     source_kind = run_group.attrs.get(SUBJECT_SHAPE_SOURCE_KIND_ATTR)
     if source_kind == SUBJECT_SHAPE_BUNDLE_SOURCE_KIND:
+        if subject_shape_run_is_bundle_edge_profile(run_group):
+            return CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_PROFILE_ID
         return CANONICAL_SUBJECT_SHAPE_BUNDLE_PROFILE_ID
     if source_kind in {None, SUBJECT_SHAPE_HISTORICAL_SOURCE_KIND}:
         return CANONICAL_SUBJECT_SHAPE_PROFILE_ID
@@ -446,16 +450,15 @@ def _declaration(
     row_aligned = _is_row_aligned(path, shape, row_count)
     authority = _authority_role(role)
     fill_value = subject_shape_fill_value(path, dtype)
-    contract_schema_prefix = (
-        "analysis.subject_shape_runs.v4"
+    profile_label = (
+        "v4"
         if logical_profile_id == CANONICAL_SUBJECT_SHAPE_PROFILE_ID
-        else "analysis.subject_shape_runs.v5"
+        else "v6"
+        if logical_profile_id == CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_PROFILE_ID
+        else "v5"
     )
-    description = (
-        f"Exact maintained subject-shape v4 array {path}."
-        if logical_profile_id == CANONICAL_SUBJECT_SHAPE_PROFILE_ID
-        else f"Exact maintained subject-shape v5 array {path}."
-    )
+    contract_schema_prefix = f"analysis.subject_shape_runs.{profile_label}"
+    description = f"Exact maintained subject-shape {profile_label} array {path}."
     if path in _NEGATIVE_ONE_FILL_INT_PATHS:
         fill_semantics = "minus_one_means_invalid"
     elif isinstance(fill_value, float) and math.isnan(float(fill_value)):
@@ -874,7 +877,10 @@ def validate_subject_shape_storage_source_manifest_link(
         else None
     )
     bundle_source_binding = source_manifest.get("source_binding")
-    if logical_profile_id == CANONICAL_SUBJECT_SHAPE_BUNDLE_PROFILE_ID:
+    if logical_profile_id in {
+        CANONICAL_SUBJECT_SHAPE_BUNDLE_PROFILE_ID,
+        CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_PROFILE_ID,
+    }:
         expected_manifest_fields.add("source_binding")
         bundle_binding_valid = (
             isinstance(bundle_source_binding, Mapping)
@@ -919,6 +925,7 @@ def validate_subject_shape_storage_source_manifest_link(
         not in {
             CANONICAL_SUBJECT_SHAPE_PROFILE_ID,
             CANONICAL_SUBJECT_SHAPE_BUNDLE_PROFILE_ID,
+            CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_PROFILE_ID,
         }
         or not bundle_binding_valid
         or source_manifest.get("closed_array_inventory") is not True
