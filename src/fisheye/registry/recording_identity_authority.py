@@ -67,6 +67,7 @@ from fisheye.shared.zarr.manifest_digest import (
 )
 
 from . import identity as registry_identity
+from .recording_intake_class import FRAME_TABLE_SHA256_JSON_PATH, INTAKE_CLASS_COLUMN
 from .temp_store_guard import assert_temp_store_registration_allowed
 from .zarr_open import open_zarr_group_non_consolidated
 
@@ -1229,6 +1230,89 @@ def _verify_current_import_surfaces(
         )
 
 
+def _refuse_frame_table_registered_elsewhere(
+    conn: sqlite3.Connection,
+    evidence: SourceRecordingIdentityClaim,
+) -> None:
+    """Refuse a frame table that another recording id is registered with.
+
+    An external recording's session id is minted from its camera serial and
+    its frame table's sha256, so the same table under another serial gives
+    another recording id. The trigger
+    ``recording_identity_revisions_reject_duplicate_frame_table`` aborts that
+    insert; this lookup runs first and says which recording holds the table.
+    A claim without the minting block (every sealed import) is not looked up.
+    """
+
+    minting = evidence.identity.session_id_minting
+    if minting is None:
+        return
+    rows = conn.execute(
+        f"""
+        SELECT DISTINCT revision.recording_id AS recording_id,
+               json_extract(stored.evidence_json, '$.session_id_minting.camera_serial')
+                   AS camera_serial
+        FROM recording_identity_revisions revision
+        INNER JOIN recording_identity_evidence stored
+            ON stored.evidence_digest = revision.evidence_digest
+        WHERE json_extract(stored.evidence_json, '{FRAME_TABLE_SHA256_JSON_PATH}') = ?
+          AND revision.recording_id != ?
+        ORDER BY revision.recording_id;
+        """,
+        (minting.frame_table_sha256, evidence.identity.recording_id),
+    ).fetchall()
+    if rows:
+        holders = ", ".join(
+            f"{row['recording_id']} (camera serial {row['camera_serial']})" for row in rows
+        )
+        raise RecordingIdentityProjectionConflict(
+            f"the frame table with sha256 {minting.frame_table_sha256} is already "
+            f"registered as {holders}; it cannot also be registered as "
+            f"{evidence.identity.recording_id} (camera serial {minting.camera_serial}): "
+            "one frame table belongs to one recording"
+        )
+
+
+def _preflight_intake_class(
+    conn: sqlite3.Connection,
+    recording: sqlite3.Row | None,
+    *,
+    recording_id: str,
+    intake_class: str | None,
+) -> bool:
+    """Compare an existing row's class with the import's; say whether to write it.
+
+    The class is written once. Returns ``True`` only for a row that has no
+    class and no identity yet while the import has one: that row was created
+    by another store that named this recording before it was registered, and
+    it gains the class in the same savepoint that creates its identity. Every
+    other difference is refused here, before the immutability trigger
+    ``recordings_reject_intake_class_change`` would abort the statement.
+    """
+
+    if recording is None:
+        return False
+    stored = recording[INTAKE_CLASS_COLUMN]
+    if stored == intake_class:
+        return False
+    if stored is not None:
+        raise RecordingIdentityProjectionConflict(
+            f"recording {recording_id} is registered with intake class {stored!r}; "
+            f"this import is of class {intake_class!r} (None means a sealed import, "
+            "which carries no class). The class is written once and never changes"
+        )
+    has_identity = conn.execute(
+        "SELECT 1 FROM recording_identity_current WHERE recording_id = ? LIMIT 1;",
+        (recording_id,),
+    ).fetchone()
+    if has_identity is not None:
+        raise RecordingIdentityProjectionConflict(
+            f"recording {recording_id} was registered without an intake class and "
+            f"has an identity; it cannot gain the class {intake_class!r} now"
+        )
+    return True
+
+
 def _preflight_receipt_binding(
     conn: sqlite3.Connection,
     *,
@@ -1955,6 +2039,10 @@ class RegistryRecordingIdentityMixin:
             evidence=evidence,
             receipt=import_receipt,
         )
+        # The class this registration writes. It is read from the claim and
+        # the receipt, never from a root attribute: 'external_unsealed_v1'
+        # for an external import, NULL for a sealed one.
+        intake_class = import_intake_class(evidence, import_receipt)
 
         registry_schema_version = _schema_ready(self.conn)
         assert_temp_store_registration_allowed(
@@ -1983,6 +2071,10 @@ class RegistryRecordingIdentityMixin:
                     evidence=locked_evidence,
                     receipt=import_receipt,
                     require_current_producer_code=True,
+                    # An external recording gets a registry row only after its
+                    # files and its clock were checked here, with the external
+                    # loader. A sealed import is verified as before.
+                    verify_current_surfaces=intake_class == INTAKE_CLASS_EXTERNAL,
                 )
                 path_rows = self.conn.execute(
                     """
@@ -2079,6 +2171,13 @@ class RegistryRecordingIdentityMixin:
                     revision=current_revision,
                 )
                 _preflight_evidence(self.conn, evidence, evidence_json)
+                _refuse_frame_table_registered_elsewhere(self.conn, evidence)
+                write_intake_class = _preflight_intake_class(
+                    self.conn,
+                    recording,
+                    recording_id=recording_id,
+                    intake_class=intake_class,
+                )
 
                 scope_id = current_scope or str(uuid4())
                 snapshot_id = current_snapshot or str(uuid4())
@@ -2110,12 +2209,15 @@ class RegistryRecordingIdentityMixin:
                     ),
                 )
                 if recording is None:
+                    # The one place a class is written: once the identity
+                    # pointer below exists, the immutability trigger refuses
+                    # to add one. NULL for a sealed import.
                     self.conn.execute(
                         """
                         INSERT INTO recordings(
                             recording_id, session_uuid, recording_path, camera_id,
-                            created_utc, updated_utc
-                        ) VALUES (?, ?, ?, ?, ?, ?);
+                            created_utc, updated_utc, intake_class
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?);
                         """,
                         (
                             recording_id,
@@ -2124,9 +2226,17 @@ class RegistryRecordingIdentityMixin:
                             source_identity.camera_id,
                             decided_at,
                             decided_at,
+                            intake_class,
                         ),
                     )
                 else:
+                    if write_intake_class:
+                        # A row another store created for this recording id
+                        # before it was registered: no class, no identity yet.
+                        self.conn.execute(
+                            "UPDATE recordings SET intake_class = ? WHERE recording_id = ?;",
+                            (intake_class, recording_id),
+                        )
                     self.conn.execute(
                         """
                         UPDATE recordings
