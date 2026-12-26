@@ -67,9 +67,10 @@ What the clock stands for depends on what built it:
   such a clock does not show that the table's ids start at 0;
 - a clock built from an external producer's frame table
   (``load_external_acquisition_frame_clock_source``): the table's own
-  ``frame_id`` column is the parent frame index, and the loader and the
-  publisher both refuse unless it is exactly 0..n-1 and n is the frame count
-  the caller gave. For such a clock the cross-check below makes
+  ``frame_id`` column is the parent frame index. The loader refuses unless it
+  is exactly 0..n-1 and n is the frame count the caller gave; the publisher
+  refuses again unless it is exactly 0..n-1 (it is given no count). For such
+  a clock the cross-check below makes
   ``first_frame_id`` 0 and ``frame_ids_contiguous`` validator-checked, provided
   the table checksum is passed too. It does not show that the count the caller
   gave is the container's; that is the other half this record declares.
