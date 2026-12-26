@@ -12,7 +12,11 @@ from typing import Any, Optional
 from fisheye.shared.batch_logging import utc_now
 
 from .identity import REGISTRY_IDENTITY_SCHEMA_MANAGED, ensure_registry_identity
-from .recording_overview_view import RECORDING_OVERVIEW_V1_SQL, recording_overview_sql
+from .recording_overview_view import (
+    RECORDING_OVERVIEW_V1_SQL,
+    RECORDING_OVERVIEW_V2_SQL,
+    recording_overview_sql,
+)
 from .stage_catalog import recording_tuning_stage_ids
 
 
@@ -9440,13 +9444,15 @@ class RegistryMigrationMixin:
         per recording, and the acquisition dataset's provenance camera fields
         and its full-frame and crop encoder settings, read from
         ``acquisition_video_stream_encoders``, are appended. Additive: no
-        table changes.
+        table changes. Executes this migration's own definition
+        (``RECORDING_OVERVIEW_V2_SQL``): the current one reads
+        ``recordings.intake_class``, which exists only from migration 088.
         """
 
         if not self._table_exists("recordings") or not self._table_exists("datasets"):
             return
         self.conn.execute("DROP VIEW IF EXISTS recording_overview;")
-        self.conn.execute(recording_overview_sql())
+        self.conn.execute(RECORDING_OVERVIEW_V2_SQL)
 
     def _migration_081_training_set_subject_counts(self) -> None:
         """Subject and dish counts of each training set, recorded at upsert.
@@ -9540,14 +9546,17 @@ class RegistryMigrationMixin:
         paths (:mod:`fisheye.registry.recording_discovery` owns the SQL). The
         view reads ``recording_overview`` and ``dataset_context_current``; a
         later migration that redefines either must recreate this view after
-        it. Additive: a new empty table, its index and a new view.
+        it. Additive: a new empty table, its index and a new view. Executes
+        this migration's own view definition (``RECORDING_DISCOVERY_V1_SQL``):
+        the current one reads ``recording_overview.intake_class``, which
+        exists only from migration 088.
         """
 
         from .recording_discovery import (
             ASSAY_ASSIGNMENTS_INDEX_SQL,
             ASSAY_ASSIGNMENTS_TABLE_SQL,
+            RECORDING_DISCOVERY_V1_SQL,
             VIEW_DEPENDENCIES,
-            recording_discovery_sql,
         )
 
         self.conn.execute(ASSAY_ASSIGNMENTS_TABLE_SQL)
@@ -9555,7 +9564,7 @@ class RegistryMigrationMixin:
             self.conn.execute(statement)
         self.conn.execute("DROP VIEW IF EXISTS recording_discovery;")
         if all(self._sqlite_object_exists(name) for name in VIEW_DEPENDENCIES):
-            self.conn.execute(recording_discovery_sql())
+            self.conn.execute(RECORDING_DISCOVERY_V1_SQL)
 
     def _migration_086_run_inventory(self) -> None:
         """Run inventory: one row per Zarr run, run family and dataset scan.
@@ -9615,3 +9624,82 @@ class RegistryMigrationMixin:
         self.conn.execute(f"DROP VIEW IF EXISTS {BY_SKELETON_VIEW};")
         if all(self._sqlite_object_exists(name) for name in VIEW_DEPENDENCIES):
             self.conn.execute(BY_SKELETON_VIEW_SQL)
+
+    def _migration_088_recording_intake_class(self) -> None:
+        """Which intake route admitted a recording: ``recordings.intake_class``.
+
+        Adds the nullable column, with no column CHECK, and four triggers
+        (:mod:`fisheye.registry.recording_intake_class` owns their SQL), then
+        replaces ``recording_overview`` and ``recording_discovery``
+        (docs/design/2026-12-24-external-orange-intake, sections 4, 7 and 8).
+
+        - Two value triggers on ``recordings`` (BEFORE INSERT, BEFORE UPDATE OF
+          ``intake_class``) abort unless the new value is NULL,
+          ``'sealed_transfer_v2'`` or ``'external_unsealed_v1'``.
+          ``'not_recorded'`` is a view label and is refused as a stored value.
+        - ``recordings_reject_intake_class_change``, the sibling of
+          ``recordings_reject_bound_identity_context_update``, aborts an
+          UPDATE that changes a class that is set (to another class or to
+          NULL) and one that gives a class to a row that already has a
+          ``recording_identity_current`` row. Consequence: the class has to be
+          written by the INSERT that creates the ``recordings`` row, or at
+          the latest before that row's identity pointer is inserted. A
+          recording admitted without a class never gains one. Labelling
+          existing rows later would need a migration that replaces this
+          trigger.
+        - ``recording_identity_revisions_reject_duplicate_frame_table`` aborts
+          a revision whose evidence claim carries a
+          ``session_id_minting.frame_table_sha256`` already carried by the
+          evidence of a revision of a different ``recording_id``. Claims
+          without that block (every sealed claim) are not affected.
+        - Both views gain ``intake_class`` and the never-null
+          ``intake_class_label`` (``'not_recorded'`` for NULL) as their last
+          two columns. For an ``'external_unsealed_v1'`` row only, the
+          overview shows rig, arena, camera, protocol, canvas and dish from
+          the ``recordings`` row with no fallback, and discovery shows the
+          subject columns of ``dataset_context_current`` only when its
+          ``subject_identity_status`` is ``'explicit'`` or ``'partial'``.
+          Every other row shows what it showed before.
+
+        The column is added first, then the views are dropped and created.
+        ``recording_stage_runs`` and ``recording_processing`` read
+        ``recording_overview`` by column name (``recording_id``,
+        ``recording_name``, ``protocol_name``, ``acquisition_dataset_id``) and
+        SQLite resolves a view when it is queried, so they are left as stored
+        and keep their text byte for byte. ``recording_discovery`` is
+        recreated because its own definition changes.
+
+        Nothing writes the column yet, so every existing row stays NULL.
+        Additive: one nullable column, two redefined views whose earlier
+        columns keep their positions and, for every row that code older than
+        this migration can write, their values, and four triggers that write
+        nothing and can abort only a statement that sets ``intake_class`` or
+        inserts a claim carrying ``session_id_minting``, neither of which
+        older code does.
+        """
+
+        from .recording_discovery import (
+            VIEW_DEPENDENCIES,
+            recording_discovery_sql,
+        )
+        from .recording_intake_class import (
+            DUPLICATE_FRAME_TABLE_TRIGGER_SQL,
+            INTAKE_CLASS_COLUMNS,
+            RECORDINGS_TRIGGER_SQL,
+        )
+
+        if not self._table_exists("recordings"):
+            return
+        self._ensure_columns("recordings", INTAKE_CLASS_COLUMNS)
+        for _, statement in RECORDINGS_TRIGGER_SQL:
+            self.conn.execute(statement)
+        if self._table_exists("recording_identity_revisions") and self._table_exists(
+            "recording_identity_evidence"
+        ):
+            self.conn.execute(DUPLICATE_FRAME_TABLE_TRIGGER_SQL)
+        self.conn.execute("DROP VIEW IF EXISTS recording_discovery;")
+        if self._table_exists("datasets"):
+            self.conn.execute("DROP VIEW IF EXISTS recording_overview;")
+            self.conn.execute(recording_overview_sql())
+        if all(self._sqlite_object_exists(name) for name in VIEW_DEPENDENCIES):
+            self.conn.execute(recording_discovery_sql())

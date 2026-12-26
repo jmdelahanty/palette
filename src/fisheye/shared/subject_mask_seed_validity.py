@@ -41,15 +41,26 @@ may hold ``marked_absent`` ``(N, C)``, created on the first true mark:
   it through assembly and through a rewrite of unchanged pixels.
 
 A run without the array behaves exactly as before the mark existed.
+
+``training_row_validity``, ``marked_absent_matrix`` and
+``refuse_marked_nonempty_masks`` take ``reads`` (a
+``fisheye.shared.training_export_source_digest.SourceReadLog.view`` of the
+run): the merged export's record of what it read. It is told, as each is
+read, the arrays read (``seed_valid``, ``edit_applied``, ``marked_absent``),
+the paths looked for and not found, and the attributes that decided the
+result. Nothing is read twice for it and no result changes.
 """
 
 from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Sequence
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from fisheye.shared.training_export_source_digest import SourceReadView
 
 SEED_VALID_ARRAY = "seed_valid"
 # On the seed run (subject_mask_runs/<run>).
@@ -87,7 +98,20 @@ class MarkedAbsentError(SeedValidityError):
     """An absent mark is refused, or a stored mark contradicts its mask or its contract."""
 
 
-def _bool_matrix(group: Any, name: str, *, rows: int | None, columns: int, label: str) -> np.ndarray:
+def _note_attrs(reads: Optional["SourceReadView"], path: str, attrs: Any, names: Sequence[str]) -> None:
+    """Tell ``reads`` whether each of ``names`` is in ``attrs`` (already in memory), and its value."""
+
+    if reads is None:
+        return
+    for name in names:
+        present = name in attrs
+        reads.note_attribute(path, name, present, attrs.get(name) if present else None)
+
+
+def _bool_matrix(
+    group: Any, name: str, *, rows: int | None, columns: int, label: str,
+    reads: Optional["SourceReadView"] = None,
+) -> np.ndarray:
     if name not in group:
         raise SeedValidityError(f"{label}/{name} is missing")
     array = group[name]
@@ -97,7 +121,10 @@ def _bool_matrix(group: Any, name: str, *, rows: int | None, columns: int, label
         )
     if rows is not None and int(array.shape[0]) != int(rows):
         raise SeedValidityError(f"{label}/{name} has {array.shape[0]} rows, not {rows}")
-    return np.asarray(array[:], dtype=bool)
+    stored = np.asarray(array[:])
+    if reads is not None:
+        reads.note_array(name, stored)
+    return np.asarray(stored, dtype=bool)
 
 
 def _array_sha256(array: np.ndarray) -> str:
@@ -118,14 +145,23 @@ def is_seed_run(group: Any) -> bool:
     )
 
 
-def seed_run_validity(group: Any, mask_labels: Sequence[str], *, label: str) -> np.ndarray | None:
+def seed_run_validity(
+    group: Any, mask_labels: Sequence[str], *, label: str, reads: Optional["SourceReadView"] = None
+) -> np.ndarray | None:
     """A seed run's ``seed_valid`` ``(N, C)``, or ``None`` for a run that is not a seed."""
 
+    if reads is not None:
+        # What is_seed_run decides on: three attributes, and whether seed_valid is there.
+        _note_attrs(reads, "", group.attrs, ("run_semantics", "method", SEED_VALIDITY_CONTRACT_ATTR))
+        if SEED_VALID_ARRAY not in group:
+            reads.note_absent(SEED_VALID_ARRAY)
     if not is_seed_run(group):
         return None
     if not isinstance(group.attrs.get(SEED_VALIDITY_CONTRACT_ATTR), Mapping):
         raise SeedValidityError(f"{label} is a seed run without {SEED_VALIDITY_CONTRACT_ATTR}")
-    return _bool_matrix(group, SEED_VALID_ARRAY, rows=None, columns=len(mask_labels), label=label)
+    return _bool_matrix(
+        group, SEED_VALID_ARRAY, rows=None, columns=len(mask_labels), label=label, reads=reads
+    )
 
 
 def editable_run_seed_validity(
@@ -220,7 +256,10 @@ def _provenance_names_a_seed(payload: Any, *, depth: int = 0) -> bool:
     return _provenance_names_a_seed(payload.get("upstream_component_provenance"), depth=depth + 1)
 
 
-def _seed_derived_components(group: Any, mask_labels: Sequence[str]) -> list[str]:
+def _seed_derived_components(
+    group: Any, mask_labels: Sequence[str], reads: Optional["SourceReadView"] = None
+) -> list[str]:
+    _note_attrs(reads, "", group.attrs, ("source_subject_mask_method",))
     if str(group.attrs.get("source_subject_mask_method") or "").startswith(SEED_METHOD_PREFIX):
         return [str(name) for name in mask_labels]
     components = group.get("components")
@@ -230,7 +269,15 @@ def _seed_derived_components(group: Any, mask_labels: Sequence[str]) -> list[str
             provenance = components[str(name)]["provenance"] if components is not None else None
         except KeyError:
             provenance = None
-        if provenance is not None and _provenance_names_a_seed(dict(provenance.attrs)):
+        attrs = dict(provenance.attrs) if provenance is not None else None
+        if reads is not None:
+            if attrs is None:
+                reads.note_absent(f"components/{name}/provenance")
+            else:
+                # What _provenance_names_a_seed reads of a component's provenance.
+                _note_attrs(reads, f"components/{name}/provenance", attrs,
+                            ("source_method", "upstream_component_provenance"))
+        if attrs is not None and _provenance_names_a_seed(attrs):
             derived.append(str(name))
     return derived
 
@@ -360,16 +407,20 @@ class RowValidityTerms:
 
 
 def _editable_run_validity_terms(
-    group: Any, *, mask_labels: Sequence[str], rows: int, label: str
+    group: Any, *, mask_labels: Sequence[str], rows: int, label: str,
+    reads: Optional["SourceReadView"] = None,
 ) -> RowValidityTerms:
-    """The terms of a run that carries a checked ``seed_validity`` record (the caller checked it)."""
+    """The terms of a run that carries a checked ``seed_validity`` record (the caller checked it).
+
+    ``reads``, when given, is told the three arrays as read, or that ``marked_absent`` is absent.
+    """
 
     attr = group.attrs.get(EDITABLE_SEED_VALIDITY_ATTR)
-    valid = _bool_matrix(group, SEED_VALID_ARRAY, rows=rows, columns=len(mask_labels), label=label)
+    valid = _bool_matrix(group, SEED_VALID_ARRAY, rows=rows, columns=len(mask_labels), label=label, reads=reads)
     if attr.get("seed_valid_sha256") != _array_sha256(valid):
         raise SeedValidityError(f"{label}/{SEED_VALID_ARRAY} changed after the editable run was made")
-    edited = _bool_matrix(group, "edit_applied", rows=rows, columns=len(mask_labels), label=label)
-    marked = _marked_absent_matrix(group, mask_labels=mask_labels, rows=rows, label=label)
+    edited = _bool_matrix(group, "edit_applied", rows=rows, columns=len(mask_labels), label=label, reads=reads)
+    marked = _marked_absent_matrix(group, mask_labels=mask_labels, rows=rows, label=label, reads=reads)
     if marked is None:
         # No array: exactly the rule and the result before the mark existed.
         return RowValidityTerms(valid, edited, np.zeros_like(valid), valid | edited)
@@ -389,14 +440,18 @@ def _validity_without_marks(
 
 
 def training_row_validity(
-    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str
+    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str,
+    reads: Optional["SourceReadView"] = None,
 ) -> Optional[np.ndarray]:
-    """Per row and component, whether the export may supervise it; ``None`` when unrestricted."""
+    """Per row and component, whether the export may supervise it; ``None`` when unrestricted.
+
+    ``reads``, when given, is told what was read to decide it (see the module).
+    """
 
     if stage_group == "subject_mask_runs":
-        valid = seed_run_validity(group, mask_labels, label=label)
+        valid = seed_run_validity(group, mask_labels, label=label, reads=reads)
         if valid is None:
-            derived = _seed_derived_components(group, mask_labels)
+            derived = _seed_derived_components(group, mask_labels, reads)
             if derived:
                 raise SeedValidityError(
                     f"{label} was made from a mask seed ({derived}) but carries no seed validity, "
@@ -409,8 +464,12 @@ def training_row_validity(
     if stage_group != "refined_subject_masks_runs":
         return None
     attr = group.attrs.get(EDITABLE_SEED_VALIDITY_ATTR)
-    if attr is None and SEED_VALID_ARRAY not in group:
-        derived = _seed_derived_components(group, mask_labels)
+    _note_attrs(reads, "", group.attrs, (EDITABLE_SEED_VALIDITY_ATTR,))
+    no_seed_array = (attr is None or reads is not None) and SEED_VALID_ARRAY not in group
+    if reads is not None and no_seed_array:
+        reads.note_absent(SEED_VALID_ARRAY)
+    if attr is None and no_seed_array:
+        derived = _seed_derived_components(group, mask_labels, reads)
         if derived:
             raise SeedValidityError(
                 f"{label} was made from a mask seed ({derived}) but carries no seed validity, "
@@ -421,7 +480,7 @@ def training_row_validity(
         raise SeedValidityError(f"{label} has {SEED_VALID_ARRAY} without a valid {EDITABLE_SEED_VALIDITY_ATTR} record")
     if list(attr.get("components") or []) != [str(name) for name in mask_labels]:
         raise SeedValidityError(f"{label} seed validity components differ from its mask_labels")
-    terms = _editable_run_validity_terms(group, mask_labels=mask_labels, rows=rows, label=label)
+    terms = _editable_run_validity_terms(group, mask_labels=mask_labels, rows=rows, label=label, reads=reads)
     return terms.valid
 
 
@@ -528,18 +587,30 @@ def _refined_run_group(store_or_root: Any, refined_run: str | None) -> tuple[Any
 
 
 def _marked_absent_matrix(
-    group: Any, *, mask_labels: Sequence[str], rows: int | None, label: str
+    group: Any, *, mask_labels: Sequence[str], rows: int | None, label: str,
+    reads: Optional["SourceReadView"] = None,
 ) -> np.ndarray | None:
     """The run's ``marked_absent`` ``(N, C)``, or ``None`` when the run has no such array.
 
     A mark on a component that cannot be marked is refused: nothing in
     Palette writes one, and it would supervise an empty body.
+
+    ``reads``, when given, is told the array as read, or that it is absent,
+    and the run's ``marked_absent_contract`` as it stands. No reader decides
+    anything on that attribute (which components can be marked is this
+    module's ``MARKED_ABSENT_COMPONENTS``); it is noted because it is the
+    run's own statement of how the array is to be read.
     """
 
+    _note_attrs(reads, "", group.attrs, (MARKED_ABSENT_CONTRACT_ATTR,))
     if MARKED_ABSENT_ARRAY not in group:
+        if reads is not None:
+            reads.note_absent(MARKED_ABSENT_ARRAY)
         return None
     try:
-        marked = _bool_matrix(group, MARKED_ABSENT_ARRAY, rows=rows, columns=len(mask_labels), label=label)
+        marked = _bool_matrix(
+            group, MARKED_ABSENT_ARRAY, rows=rows, columns=len(mask_labels), label=label, reads=reads
+        )
     except SeedValidityError as exc:
         raise MarkedAbsentError(str(exc)) from exc
     forbidden = [
@@ -750,13 +821,17 @@ def carried_marked_absent_flags(group: Any, component_name: str, rows: Sequence[
 
 
 def marked_absent_matrix(
-    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int | None, label: str
+    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int | None, label: str,
+    reads: Optional["SourceReadView"] = None,
 ) -> np.ndarray | None:
-    """A run's marks ``(N, C)``, or ``None`` when it holds no true mark (only editable runs can)."""
+    """A run's marks ``(N, C)``, or ``None`` when it holds no true mark (only editable runs can).
+
+    ``reads``, when given, is told what was read (see :func:`_marked_absent_matrix`).
+    """
 
     if stage_group != "refined_subject_masks_runs":
         return None
-    marked = _marked_absent_matrix(group, mask_labels=mask_labels, rows=rows, label=label)
+    marked = _marked_absent_matrix(group, mask_labels=mask_labels, rows=rows, label=label, reads=reads)
     return marked if marked is not None and bool(marked.any()) else None
 
 
@@ -768,6 +843,7 @@ def refuse_marked_nonempty_masks(
     rows: int,
     label: str,
     read_masks: Callable[[list[int], int], Any],
+    reads: Optional["SourceReadView"] = None,
 ) -> np.ndarray | None:
     """Refuse a run with a marked cell whose mask has pixels; return its marks, ``None`` without any.
 
@@ -775,9 +851,15 @@ def refuse_marked_nonempty_masks(
     channel)`` returns the masks of those rows of that channel. Such a cell
     says two things at once, so the reader must not train it either way. It
     applies whether or not the run carries seed validity.
+
+    ``reads``, when given, is told the marks as read, or that the run has
+    none (see :func:`_marked_absent_matrix`). The masks ``read_masks`` reads
+    are the caller's to note.
     """
 
-    marked = marked_absent_matrix(group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label)
+    marked = marked_absent_matrix(
+        group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label, reads=reads
+    )
     if marked is None:
         return None
     for channel, name in enumerate(mask_labels):

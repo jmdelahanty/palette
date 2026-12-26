@@ -36,13 +36,29 @@ else. Design: `docs/design/2026-10-07-workflow-runner/addendum_2026-12-20_generi
   run id in the registry opened read-only (models are registered by
   `fisheye.utils.register_promptable_mask_model`), re-hashes the weights, base
   weights and environment identity file, and refuses a crop run whose size or
-  pixel contract the model was not trained on. It reads the crop run's pixel
-  contract together with the compression of its crops and seals both
-  (`crop_pixel_contract`, `crop_source_compression`); `seed` is given them,
-  refuses a crop run that no longer has them, and records them on the seed
-  run; the `seed` validator checks the run against them (design
+  pixel contract the model was not trained on. Before it trusts anything a
+  crop run of the acquisition-hybrid provider records about its rows, it runs
+  the training crop publication validator on it
+  (`bind_training_crop_materialization`) and refuses a run that does not
+  pass; crop runs of other providers are not validated. It then reads the
+  crop run's pixel contract together with the compression of its crops and
+  seals both (`crop_pixel_contract`, `crop_source_compression`). The sealed
+  compression is the rule only, as canonical JSON of `status`, `kind`, `rule`
+  and `qp` (the constant QP; null for lossless), so it is the same whichever
+  attribute of the crop run recorded it. The contract is read by row: a crop
+  run in which some rows have no named pixel format (full-frame fallback rows
+  of an acquisition crop run) is sealed when at least one row is named, and a
+  third key, `crop_row_naming` (row counts, unnamed rows by reason, and a
+  digest of which rows are named), binds the rows. The task has 23 keys.
+  `infer` still runs on every row. `seed` is given the three keys, runs the
+  publication validator again, refuses a crop run whose contract, compression
+  or row naming is no longer the sealed one, writes the unnamed rows empty
+  and not valid on every component (`crop_pixels_not_named`), and records
+  what it read on the seed run; the `seed` validator checks the run against
+  the crop run and the three keys (design
   `docs/design/2026-12-24-seed-crop-compression/README.md`). A task sealed
-  before these two keys existed does not load under this definition: its
-  finished steps stay done (sentinels), `plan` lists it as skipped, and a new
-  store is sealed into a new campaign. An unfinished step of such a task
+  before these three keys existed (20 keys, the November 2026 campaign) does
+  not load under this definition: its finished steps stay done (sentinels),
+  `plan` lists it as skipped, and a new store is sealed into a new campaign.
+  An unfinished step of such a task
   cannot be finished by the chain under this definition.

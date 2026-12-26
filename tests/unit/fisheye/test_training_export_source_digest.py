@@ -731,6 +731,139 @@ def test_recompute_reads_mask_store_dense_arrays_through_the_mask_store(tmp_path
     assert now["differences"] == ["subject_mask_runs/gone/masks_roi: run 'subject_mask_runs/gone' is absent"]
 
 
+# --- a source that can no longer be read ------------------------------------------
+
+
+def _garbage_chunks(store: Path, array_path: str) -> None:
+    files = [item for item in sorted((store / array_path).rglob("*")) if item.is_file() and item.name != "zarr.json"]
+    assert files
+    for item in files:
+        item.write_bytes(b"\0garbage")
+
+
+def test_error_text_names_the_class_and_raises_only_for_memory() -> None:
+    assert sd.error_text(KeyError("counts")) == "KeyError: 'counts'"
+    assert sd.error_text(RuntimeError("two\n  lines")) == "RuntimeError: two lines"
+    assert sd.error_text(IndexError()) == "IndexError"
+    with pytest.raises(MemoryError):
+        sd.error_text(MemoryError("no memory"))
+
+
+def test_probe_node_tells_absent_from_unreadable(tmp_path: Path) -> None:
+    path = tmp_path / "source.zarr"
+    root = zarr.open_group(str(path), mode="w", use_consolidated=False)
+    root.create_group("runs").create_array("values", data=np.arange(4))
+    node, why = sd.probe_node(_open(path), "runs/values")
+    assert node is not None and why is None
+    assert sd.probe_node(_open(path), "runs/other") == (None, None)
+    (path / "runs" / "values" / "zarr.json").write_text("{not json", encoding="utf-8")
+    node, why = sd.probe_node(_open(path), "runs/values")
+    assert node is None and why.startswith("JSONDecodeError: ")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ValueError("RLE counts sum to 257, expected 256"), RuntimeError("Zstd decompression error"),
+     KeyError("counts"), IndexError("index out of bounds"), TypeError("not a number"), OSError(5, "Input/output error")],
+)
+def test_recompute_reports_masks_that_cannot_be_decoded_whatever_is_raised(tmp_path: Path, error: Exception) -> None:
+    masks = np.zeros((3, 2, 4, 4), dtype=np.uint8)
+    path = tmp_path / "source.zarr"
+    run = zarr.open_group(str(path), mode="w", use_consolidated=False).create_group("subject_mask_runs").create_group(
+        "run_a")
+    run.attrs["mask_labels"] = ["subject_body", "swim_bladder"]
+    run.create_array("masks_roi", data=masks)
+    run.create_array("later", data=np.arange(3))
+    hasher = sd.SourceRowsHasher("labels")
+    hasher.add("subject_mask_runs/run_a/masks_roi", masks, rows="all", read="mask_store_dense")
+    hasher.add("subject_mask_runs/run_a/later", np.arange(3), rows="all")
+    part = _part(hasher)
+
+    class Undecodable:
+        shape = (3, 2, 4, 4)
+        storage_surface = "masks_roi"
+
+        def read_dense(self, rows=None, channels=None):
+            raise error
+
+    now = sd.recompute_source_part(_open(path), part, part="labels", mask_store_opener=lambda run, where: Undecodable())
+    assert now["unchanged"] is False and now["sha256"] is None
+    # The array after it is not read any more: no digest can be given.
+    assert now["array_differences"] == [
+        f"subject_mask_runs/run_a/masks_roi: the run's masks can no longer be decoded ({sd.error_text(error)})"
+    ]
+
+    # An opener that fails with something other than a ValueError is a change too.
+    def opener(run, where):
+        raise error
+
+    now = sd.recompute_source_part(_open(path), part, part="labels", mask_store_opener=opener)
+    assert now["unchanged"] is False and "the run's masks cannot be read (" in now["array_differences"][0]
+
+
+def test_recompute_reports_a_block_that_is_not_what_the_store_declares(tmp_path: Path) -> None:
+    """A store whose blocks do not have its declared shape is a change of the source, not a malformed record."""
+
+    masks = np.zeros((3, 2, 4, 4), dtype=np.uint8)
+    path = tmp_path / "source.zarr"
+    zarr.open_group(str(path), mode="w", use_consolidated=False).create_group("subject_mask_runs").create_group("run_a")
+    hasher = sd.SourceRowsHasher("labels")
+    hasher.add("subject_mask_runs/run_a/masks_roi", masks, rows="all", read="mask_store_dense")
+
+    class Inconsistent:
+        shape = (3, 2, 4, 4)
+        storage_surface = "masks_roi"
+
+        def read_dense(self, rows=None, channels=None):
+            return np.zeros((3, 2, 4, 5), dtype=np.uint8)
+
+    now = sd.recompute_source_part(_open(path), _part(hasher), part="labels",
+                                   mask_store_opener=lambda run, where: Inconsistent())
+    (difference,) = now["array_differences"]
+    assert difference.startswith("subject_mask_runs/run_a/masks_roi: the run's masks can no longer be decoded "
+                                 "(SourceDigestError: ")
+
+
+def test_recompute_reports_stored_arrays_that_cannot_be_read(tmp_path: Path) -> None:
+    path = tmp_path / "source.zarr"
+    run = zarr.open_group(str(path), mode="w", use_consolidated=False).create_group("keypoint_runs").create_group(
+        "run_a")
+    values = _values((5, 3), np.float32)
+    run.create_array("keypoints", data=values)
+    names = run.create_array("names", shape=(2,), dtype=VariableLengthUTF8())
+    names[:] = np.asarray(["a", "b"], dtype=object)
+    selected = sd.SourceRowsHasher("labels")
+    selected.add("keypoint_runs/run_a/keypoints", values[[4, 0]], rows="selected")
+    selected_part = _part(selected, SELECTED)
+    strings = sd.SourceRowsHasher("labels")
+    strings.add("keypoint_runs/run_a/names", sd.strings_as_bytes(np.asarray(["a", "b"], dtype=object)), rows="all",
+                read=sd.READ_STRINGS)
+    strings_part = _part(strings, absent=["keypoint_runs/run_a/extra/values"],
+                         attributes=[_attribute("keypoint_runs/run_a/keypoints", "units", present=False)])
+    assert sd.recompute_source_part(_open(path), selected_part, part="labels", selected_rows=[4, 0])["unchanged"]
+    assert sd.recompute_source_part(_open(path), strings_part, part="labels")["unchanged"]
+
+    _garbage_chunks(path, "keypoint_runs/run_a/keypoints")
+    _garbage_chunks(path, "keypoint_runs/run_a/names")
+    now = sd.recompute_source_part(_open(path), selected_part, part="labels", selected_rows=[4, 0])
+    assert now["array_differences"][0].startswith("keypoint_runs/run_a/keypoints: the array can no longer be read (")
+    now = sd.recompute_source_part(_open(path), strings_part, part="labels")
+    assert now["array_differences"][0].startswith("keypoint_runs/run_a/names: the array can no longer be read (")
+
+    # Metadata that does not parse: the array, an attribute of it, and a group above an absent path.
+    (path / "keypoint_runs" / "run_a" / "keypoints" / "zarr.json").write_text("{not json", encoding="utf-8")
+    (path / "keypoint_runs" / "run_a" / "extra").mkdir()
+    (path / "keypoint_runs" / "run_a" / "extra" / "zarr.json").write_text("{not json", encoding="utf-8")
+    now = sd.recompute_source_part(_open(path), selected_part, part="labels", selected_rows=[4, 0])
+    assert now["array_differences"][0].startswith("keypoint_runs/run_a/keypoints: the array can no longer be read (")
+    now = sd.recompute_source_part(_open(path), strings_part, part="labels")
+    assert now["absent_now_present"][0].startswith(
+        "keypoint_runs/run_a/extra/values was absent at export; keypoint_runs/run_a/extra above it can no longer "
+        "be read (")
+    assert now["attribute_differences"][0].startswith(
+        "keypoint_runs/run_a/keypoints units was absent, can no longer be read (")
+
+
 # --- absent paths and attributes ------------------------------------------------
 
 
