@@ -474,6 +474,39 @@ def test_a_sealed_task_with_unnamed_rows_drives_the_chain_and_the_editable_run_h
     _the_task_builder_leaves_the_unnamed_rows_out(store, tmp_path / "tasks")
 
 
+def test_unnamed_rows_in_later_write_blocks_are_the_ones_written_empty(tmp_path) -> None:
+    """Review of PR #695 (S4): every other test store has one write block (at most 16 rows)."""
+
+    rows, unnamed = 50, [0, 15, 16, 31, 32, 49]
+    body, bladder = fx.disk(fx.BODY_XY, 18), fx.disk(fx.BLADDER_XY, 4)
+    upper, lower = fx.disk(fx.EYE_UPPER_XY, 3), fx.disk(fx.EYE_LOWER_XY, 3)
+    plan = {row: {"fish": [(body, 0.9)], "eye": [(upper, 0.8), (lower, 0.8)], "swim bladder": [(bladder, 0.9)]}
+            for row in range(rows)}
+    store = fx.make_store(tmp_path / "rec_training.zarr", rows=rows)
+    fx.stamp_acquisition_crop_attrs(store, qp=29)
+    fx.mark_fallback_rows(store, unnamed)
+    intermediate = tmp_path / "seed50.npz"
+    fx.write_intermediate(store, intermediate, plan=plan)
+    sealed = {"crop_pixel_contract": fx.PIXEL_CONTRACT, "crop_source_compression": _json(fx.cqp_compression(29)),
+              "crop_row_naming": fx.row_naming_json(rows, unnamed_rows=unnamed, named_by="authoritative")}
+    seed_mod.seed_subject_masks_promptable(store, **fx.seed_kwargs(store, intermediate, **sealed))
+    run = _run(store)
+    assert int(run["masks_roi"].chunks[0]) < rows  # more than one write block
+    valid = np.asarray(run["seed_valid"][:])
+    reasons = np.asarray(run["seed_reason_code"][:])
+    named = [row for row in range(rows) if row not in unnamed]
+    assert valid[named].all() and not valid[unnamed].any()
+    assert (reasons[unnamed] == NOT_NAMED).all() and not (reasons[named] == NOT_NAMED).any()
+    masks = np.asarray(run["masks_roi"][:])
+    assert masks[named].reshape(len(named), 4, -1).any(axis=2).all()
+    assert not masks[unnamed].any()
+    from fisheye.segmentation.subject_mask_seed_validation import seed_rows_without_named_crop_pixels
+
+    root = zarr.open_group(str(store), mode="r", use_consolidated=False)
+    assert seed_rows_without_named_crop_pixels(root, "seed_001") == unnamed
+    assert seed_rows_without_named_crop_pixels(root, "no_such_run") == []
+
+
 def _the_task_builder_leaves_the_unnamed_rows_out(store, tmp_path) -> None:
     """The user's decision (2026-12-25): rows without named crop pixels go into no labeling task."""
 
@@ -502,6 +535,30 @@ def _the_task_builder_leaves_the_unnamed_rows_out(store, tmp_path) -> None:
         assert in_tasks == [row for row in range(ROWS) if row not in unnamed]
         for task in manifest["tasks"]:
             assert "no named format" in task["notes"] and str(unnamed) in task["notes"]
+            assert "result for them was discarded" in task["notes"] and "was not run" not in task["notes"]
+
+    def plan(name, *extra):
+        record, tasks = out / f"{name}.selection.json", out / f"{name}.tasks.json"
+        with contextlib.redirect_stdout(io.StringIO()) as buffer:
+            assert cli.main([
+                "plan-masks", "--source", str(store), "--subject-run", "seed_001", "--component", "subject_body",
+                "--count", str(ROWS), "--no-swim-bouts", "--output", str(record), "--tasks-output", str(tasks),
+                *extra,
+            ]) == 0
+        return json.loads(buffer.getvalue()), json.loads(tasks.read_text())["tasks"]
+
+    kept = [row for row in range(ROWS) if row not in unnamed]
+    # Review of PR #695 (S2): a split into several tasks or labelers splits the rows that are kept.
+    for name, extra in (("two_tasks", ("--refined-run", "refined_seed_001", "--tasks", "2")),
+                        ("two_labelers", ("--refined-run", "refined_seed_001", "--assignees", "ann,bob"))):
+        summary, tasks = plan(name, *extra)
+        assert summary["rows_without_named_crop_pixels"] == unnamed and len(tasks) == 2
+        assert sorted(row for task in tasks for row in task["scope"]["target_roi_indices"]) == kept
+        assert all(task["scope"]["target_roi_indices"] and "no named format" in task["notes"] for task in tasks)
+    # Review of PR #695 (S3): without an editable run the reasons are read from the seed itself.
+    summary, tasks = plan("no_refined_run")
+    assert summary["rows_without_named_crop_pixels"] == unnamed
+    assert sorted(row for task in tasks for row in task["scope"]["target_roi_indices"]) == kept
 
 
 def test_the_seed_step_refuses_a_crop_run_whose_fallback_rows_changed_after_sealing(world, capsys) -> None:
