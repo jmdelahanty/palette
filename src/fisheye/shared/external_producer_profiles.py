@@ -102,6 +102,65 @@ class ProducerClockSurface:
 
 
 @dataclass(frozen=True)
+class ProducerPixelStatement:
+    """What the producer's code does to a camera frame before it is a video.
+
+    Each field is read from the producer's source at the profile's commit, or
+    says that the producer does not establish it. Nothing here is a
+    measurement of a recording: what an import measures (the container's range
+    tag, whether the chroma planes are neutral) is recorded per recording.
+
+    ``pixel_contract_name`` is the name a store made from this producer
+    records for its pixels. The contract itself is defined in
+    ``fisheye.shared.roi_pixel_contract``; this profile only names it. It is
+    never the lab Orange's contract.
+    """
+
+    pixel_contract_name: str
+    # The buffer format the producer hands to the hardware encoder.
+    encoder_input_format: str
+    # How a monochrome camera frame, and a colour one, become that buffer.
+    mono_frame_path: str
+    colour_frame_path: str
+    # What chooses between the two, and whether the recording keeps it.
+    frame_path_selected_by: str
+    frame_path_kept_in_the_recording: bool
+    # The path the named contract describes. A recording made on the other
+    # path has different luma and is not this contract's.
+    contract_frame_path: str
+    # What an import measures to tell that the contract's path was the one
+    # used, since the recording does not say.
+    contract_frame_path_evidence: str
+    # Who converts the buffer to the video's luma and chroma.
+    luma_conversion: str
+    # Whether the producer's code sets the video's colour range, and what is
+    # known about the mapping from camera intensity to luma.
+    colour_range_set_by_producer: bool
+    luma_range_mapping: str
+    # What a store holds: the decoded luma, with no change of range.
+    stored_values: str
+    # Where the producer's code does each of these.
+    source: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "pixel_contract_name": self.pixel_contract_name,
+            "encoder_input_format": self.encoder_input_format,
+            "mono_frame_path": self.mono_frame_path,
+            "colour_frame_path": self.colour_frame_path,
+            "frame_path_selected_by": self.frame_path_selected_by,
+            "frame_path_kept_in_the_recording": self.frame_path_kept_in_the_recording,
+            "contract_frame_path": self.contract_frame_path,
+            "contract_frame_path_evidence": self.contract_frame_path_evidence,
+            "luma_conversion": self.luma_conversion,
+            "colour_range_set_by_producer": self.colour_range_set_by_producer,
+            "luma_range_mapping": self.luma_range_mapping,
+            "stored_values": self.stored_values,
+            "source": self.source,
+        }
+
+
+@dataclass(frozen=True)
 class ExternalProducerProfile:
     """What one Orange version writes for each camera of a recording."""
 
@@ -132,6 +191,9 @@ class ExternalProducerProfile:
     # ``timestamp_sys`` for a recording of this producer.
     camera_timestamp_clock: ProducerClockSurface
     system_timestamp_clock: ProducerClockSurface
+    # What the producer does to a frame's pixels, and the name of the pixel
+    # contract a store made from it records.
+    pixels: ProducerPixelStatement
 
     @property
     def video_name_pattern(self) -> re.Pattern[str]:
@@ -173,6 +235,7 @@ class ExternalProducerProfile:
                 "camera_timestamp_ns": self.camera_timestamp_clock.to_json(),
                 "system_timestamp_ns": self.system_timestamp_clock.to_json(),
             },
+            "pixels": self.pixels.to_json(),
         }
 
 
@@ -258,6 +321,31 @@ ORANGE_ROB_MINIMAL_V1 = ExternalProducerProfile(
         values_published=False,
         source="src/video_capture.cpp:245-247",
     ),
+    # The producer hands the encoder a four-channel buffer and the encoder
+    # makes the video's luma and chroma itself. The code sets no colour range,
+    # and the recording keeps neither the camera's colour setting nor the
+    # encoder options. So the mapping from camera intensity to luma is not
+    # established, and a store holds the decoded luma as it is. (Measured on
+    # one recording, 2026-12-24: luma 18 to 227, chroma 128 throughout; that
+    # is a measurement of that recording, not a statement of this profile.)
+    pixels=ProducerPixelStatement(
+        pixel_contract_name="orange_rob_minimal_abgr_encoder_luma_uint8_v1",
+        encoder_input_format="NV_ENC_BUFFER_FORMAT_ABGR",
+        mono_frame_path="single_channel_frame_copied_to_four_channels",
+        colour_frame_path="bayer_frame_debayered_to_rgba",
+        frame_path_selected_by="camera_config.color",
+        frame_path_kept_in_the_recording=False,
+        contract_frame_path="mono_frame_path",
+        contract_frame_path_evidence="chroma_planes_neutral_measured_at_import",
+        luma_conversion="by_the_hardware_encoder_from_the_four_channel_buffer",
+        colour_range_set_by_producer=False,
+        luma_range_mapping="not_established",
+        stored_values="decoded_luma_plane_as_recorded_no_range_change",
+        source=(
+            "src/gpu_video_encoder.cpp:31 (encoder input), :188-193 (the two frame "
+            "paths); src/video_capture.cpp:31 (camera_config.color)"
+        ),
+    ),
 )
 
 PRODUCER_PROFILES: Mapping[str, ExternalProducerProfile] = {
@@ -287,6 +375,7 @@ __all__ = [
     "PROFILE_SELECTION",
     "ProducerClockSurface",
     "ProducerColumn",
+    "ProducerPixelStatement",
     "UnknownProducerProfile",
     "producer_profile",
 ]

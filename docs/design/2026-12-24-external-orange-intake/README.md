@@ -1,6 +1,6 @@
 # Intake of recordings made with other Orange versions
 
-- **Status:** the design for rollout steps 0 to 2. Steps 0 and 1 are merged (this document, and PR #684, read-only). Step 2 is built in the change that carries this revision. Steps 3 to 7 are not approved and not built; each needs Jeremy's go. Open questions 4, 6, 7 and 9 are open. Nothing has been imported or registered.
+- **Status:** the design for rollout steps 0 to 2. Steps 0 and 1 are merged (this document, and PR #684, read-only). Step 2 is built in the change that carries this revision. Steps 3 to 7 are not approved and not built; each needs Jeremy's go. Open questions 4 and 6 are open. Nothing has been imported or registered.
 - **Owner:** Jeremy Delahanty. Drafted by the intake-workflow agent.
 - **Last reviewed:** 2026-12-25.
 - **Builds on / amends:** [intake: one source of truth and one writer per fact](../2026-10-07-intake-single-writer/README.md) (its Goal sentence, see "Standing decisions this amends"), [workflow runner](../2026-10-07-workflow-runner/README.md), [recording identity](../2026-09-23-recording-identity/README.md), [frame clock, declared TAI](../2026-10-12-frame-clock-declared-tai/README.md).
@@ -117,6 +117,23 @@ A producer profile is a small, versioned table inside Palette. The first one is 
 
 The recording does not name its Orange version, so the profile is chosen by the person who starts the import and is recorded as chosen at intake, not as proven. Intake checks what it can: the file names and the header must match the profile exactly, and `timestamp_sys` must behave like the profile says (for `rob_minimal`: far too small to be a date). A folder that does not fit is refused, not guessed at.
 
+**Pixels** (decided 2026-12-25). The profile also states what the producer's code does to a camera frame, and names the pixel contract a store made from it records. For `orange_rob_minimal_v1`, read from the source at the profile's commit:
+
+| Statement | Value | Where |
+|---|---|---|
+| Buffer handed to the hardware encoder | `NV_ENC_BUFFER_FORMAT_ABGR` | `src/gpu_video_encoder.cpp:31` |
+| Monochrome camera frame | copied to four channels | `:192` |
+| Colour camera frame | debayered to RGBA | `:189` |
+| What chooses the path | the camera config's `color`; the recording does not keep it | `:188`, `src/video_capture.cpp:31` |
+| Luma and chroma | made by the encoder from that buffer | |
+| Colour range | not set by the producer's code; the mapping from camera intensity to luma is **not established** | |
+| What a store holds | the decoded luma as recorded, with no change of range | |
+| Pixel contract name | `orange_rob_minimal_abgr_encoder_luma_uint8_v1` | defined in `shared/roi_pixel_contract.py` by its owner (palette-training-data) |
+
+The name says neither "full" nor "limited". The sample's luma runs from 18 to 227 with nothing below 16 or above 235, which is consistent with limited range and proves nothing about the producer; public reports say the encoder's built-in conversion from a colour buffer gives limited range, and no official statement was found. Nothing made from an external recording carries the lab Orange's labels (`orange_mono_pynvvc_luma_uint8_v1`, `orange.camera.mono8.full_frame.v1`, range `0_255`). Whether values are rescaled before a model sees them is a separate, later choice.
+
+The contract describes the monochrome path. Since the recording does not say which path ran, the import measures it: neutral chroma planes mean the monochrome path, and a recording with colour in its chroma is refused for this contract (step 3). The container's range tag is recorded per recording as measured.
+
 A different Orange version gets its own profile, read from its own source. No profile means no intake.
 
 ### 3. Where each fact comes from
@@ -137,6 +154,7 @@ Every intake fact of an external recording is stored with one of three origins. 
 | Dish | missing | see section 6 |
 | Subject (species, genotype, age, count) | missing | No MetaZebrobot call is made at import and no usage link is sent (decided 2026-12-25). |
 | Experiment context | missing: `experiment_context_status=absent`, the status Palette already has | |
+| Free or embedded | the route's default: free | Decided 2026-12-25: nobody is asked to declare it. Recorded as the route's default, not as a declaration. |
 
 "Missing" is a stored value with a reason, never an empty field that a reader could mistake for a default. Nothing fills a missing fact in later by a side door: a later declaration goes through the intake module, adds a new record with its author and date, and does not rewrite the first one.
 
@@ -392,9 +410,9 @@ Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also chan
 4. **Which recordings.** Is there a list of the other-Orange recordings people want run, or does each one get asked for as it comes?
 5. **Settled 2026-12-24, for now:** the registry marks, and set builders refuse a mixed set unless a named option admits it (section 7).
 6. **Other versions.** `rob_minimal_line_time` and `minimal` exist in the same repository. They get profiles only if someone records with them.
-7. **Pixel contract.** What does a store made from this producer say about its pixels? Proposal: the producer profile names its own pixel contract (luma made by the encoder from a colour frame, range as measured, not converted), and nothing made from an external recording carries the lab Orange's full-range label. Whether values are rescaled before a model sees them is a separate, later choice. Raised by palette-training-data; not decided. Put to Jeremy on 2026-12-25 with the measurement and the encoder's reported behaviour (public reports say its built-in conversion from a colour input gives limited-range output; no official statement was found). Not decided.
+7. **Settled 2026-12-25:** a store made from this producer carries the producer's own pixel contract, named by the profile; values are stored as recorded and the range mapping is stated as not established (section 2). Raised by palette-training-data.
 8. **Training stores without a crop stream.** The chain cannot seal one today (section 10). Answered in the training chain owner's session (2026-12-24, relayed by palette-training-data): Jeremy, "yes, we should make it possible to make crops just from the full frame video". That change is palette-training-data's to build in its chain and is not started; it is not part of this design's rollout. Until it exists, boxes on the sample cannot be drawn through the canonical workflow.
-9. **Free or embedded.** The manifest check every later tool runs (`shared/recording_manifest_context.py`) requires a recording to say `behavior`, and `free` or `embedded`. The other Orange records neither. Proposal for step 3: the route fixes `behavior`, and the person starting the import states free or embedded, recorded as stated by that person. Not decided.
+9. **Settled 2026-12-25:** nobody declares free or embedded for an external recording; the route writes `behavior` and `free` as its default, recorded as a default (section 3). The manifest check every later tool runs (`shared/recording_manifest_context.py`) requires both.
 
 ## Decision log
 
@@ -409,3 +427,5 @@ Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also chan
 - 2026-12-25, Jeremy, in the merge queue's session (relayed by pr-monitor): this document and PR #684 merge together once this document's final version has a full green run.
 - 2026-12-25: this document and PR #684 merged (`e2fe70c7f`).
 - 2026-12-25, Jeremy: "For versions of orange that aren't mine, they won't be linked anywhere for the time being". An external recording gets no MetaZebrobot usage link and no MetaZebrobot call at import; its subject stays stored as missing (section 3).
+- 2026-12-25, Jeremy: "you have go for this", on the pixel statement: the producer profile states what the producer does to pixels and names its own pixel contract, `orange_rob_minimal_abgr_encoder_luma_uint8_v1`, which claims neither full nor limited range.
+- 2026-12-25, Jeremy, on free or embedded: "we won't expect them to declare. but by default we should say freely swimming".
