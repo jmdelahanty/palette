@@ -267,8 +267,14 @@ def _validated_store_root(store_root: Path | str | None) -> Path:
             f"store root {root} is not beneath a folder named 'recordings'",
             code="external_store_root_not_under_recordings",
         )
-    live = Path(os.path.abspath(delivery.DEFAULT_DESTINATION_ROOT))
-    if root == live or live in root.parents:
+    # The lab's store is where the sealed route writes: the built-in root and
+    # the root PALETTE_RECORDINGS_ROOT names, when it names one.
+    lab_roots = {Path(os.path.abspath(delivery.DEFAULT_DESTINATION_ROOT))}
+    try:
+        lab_roots.add(Path(os.path.abspath(delivery.default_destination_root())))
+    except IntakeRefused:
+        pass  # the variable names the retired store, which is refused above
+    if any(root == live or live in root.parents for live in lab_roots):
         # Rollout step 3 imports into a scratch store root and registers
         # nothing. The first import into the lab's store is step 5 and needs
         # the registry changes of step 4; that step removes this refusal.
@@ -454,6 +460,45 @@ def _refuse_source_files_of_another_owner(folder: Path, cameras: list[_CameraPla
             "after they are linked into the store; have the files handed over first",
             code="external_source_owned_by_another_user",
             details={"files": sorted(foreign)},
+        )
+
+
+def _refuse_source_files_with_another_name(folder: Path, cameras: list[_CameraPlan]) -> None:
+    """A file with a second hard link stays reachable, and changeable, under it.
+
+    Design section 9: the file in the store must not be changeable afterwards
+    through a name outside the store. A source file whose only other name is
+    its own store file (what an interrupted import leaves) is this import's.
+    """
+
+    linked = []
+    try:
+        for camera in cameras:
+            for item in camera.files:
+                info = (folder / item.name).lstat()
+                if info.st_nlink <= 1:
+                    continue
+                try:
+                    there = (camera.recording_dir / item.relative_path).lstat()
+                except FileNotFoundError:
+                    there = None
+                own_store_file = (
+                    there is not None
+                    and (there.st_dev, there.st_ino) == (info.st_dev, info.st_ino)
+                    and info.st_nlink == 2
+                )
+                if not own_store_file:
+                    linked.append(item.name)
+    except OSError as exc:
+        raise IntakeRefused(
+            f"external source could not be read: {exc}", code="external_source_unreadable"
+        ) from exc
+    if linked:
+        raise IntakeRefused(
+            f"{', '.join(sorted(linked))} have another hard link outside the store, under "
+            "which the stored file could still be changed; remove the other name first",
+            code="external_source_has_another_hard_link",
+            details={"files": sorted(linked)},
         )
 
 
@@ -849,6 +894,9 @@ def _import_camera(
     for name, value in (
         (INTAKE_CLASS_ATTR, INTAKE_CLASS_EXTERNAL),
         (PRODUCER_PROFILE_ID_ATTR, profile.profile_id),
+        # behavior / free / free on this root is the route's default, not a
+        # fact the producer declared; a reader of root attributes must see so.
+        (RECORDING_CONTEXT_ORIGIN_ATTR, ROUTE_DEFAULT_ORIGIN),
     ):
         # Written once; a root that states another value is not this route's.
         if root.attrs.get(name) is None:
@@ -897,6 +945,18 @@ def _import_camera(
 
     if _clean_checkout() != dict(code):
         raise RuntimeError("the Palette checkout changed during the import")
+    # The receipt states that the store holds these files. Check that first:
+    # a linked file could have been changed through its source name since its
+    # checksum was taken. The digest memo answers for a file whose identity on
+    # disk has not moved, so an unchanged video is not read again.
+    for item in files.values():
+        stored = camera.recording_dir / item["relative_path"]
+        if stored.lstat().st_mode & _WRITE_BITS:
+            raise _source_changed(f"{item['relative_path']} became writable in the store")
+        if file_ref(camera.recording_dir, item["relative_path"])["sha256"] != item["sha256"]:
+            raise _source_changed(
+                f"{item['relative_path']} in the store no longer has the checksum that was taken"
+            )
     receipt = RecordingImportReceipt.create(
         producer_id=EXTERNAL_RECORDING_IMPORT_PRODUCER_ID,
         producer_git_sha=code["git_sha"],
@@ -1247,6 +1307,7 @@ def import_external(
     except ValueError as exc:
         raise IntakeRefused(f"no identity could be minted: {exc}") from exc
     _refuse_source_files_of_another_owner(folder, cameras)
+    _refuse_source_files_with_another_name(folder, cameras)
     selected_run, selected_status = _validated_outputs(folder, store, run_dir, status_path)
     delivery_record = _delivery(document, folder)
 
