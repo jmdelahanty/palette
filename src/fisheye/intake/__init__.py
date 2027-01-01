@@ -24,7 +24,10 @@ And one takes in a recording of that kind, started by a person for one folder:
 - :func:`import_external` - each camera's video and frame table become one
   recording in a store root the caller names, with the intake class
   ``external_unsealed_v1``; nothing is registered (same design, rollout
-  step 3).
+  step 3);
+- :func:`register_external` - writer host only: one registry publication for
+  the recordings ``import_external`` wrote, each with that intake class
+  (rollout step 4b).
 
 The organizer, the recording import owner, the identity authority and the
 shadow-publication gateway stay the owners of what they write; this package
@@ -57,7 +60,7 @@ from fisheye.intake.outcomes import (
     IntakeRefused,
 )
 from fisheye.intake.probes import ProbeResult, probe_import, probe_register
-from fisheye.intake.registration import RegistryWriter, register_delivery
+from fisheye.intake.registration import RegistryWriter, register_delivery, register_external
 
 
 def __getattr__(name: str):
@@ -96,4 +99,5 @@ __all__ = [
     "probe_import",
     "probe_register",
     "register_delivery",
+    "register_external",
 ]
