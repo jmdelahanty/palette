@@ -435,32 +435,63 @@ scripts/py -m fisheye.utils.publish_sampled_training_base \
   offsets (B-frames, so presentation order differs from decode order), an
   edit list that shifts the track, frame durations that are not constant from
   time zero (variable frame rate or a gap), fewer frames than the selection
-  reaches, no keyframe at or before a chosen frame, or a chosen frame more
-  than 256 packets after its keyframe. The index is read by
+  reaches, no keyframe at or before a chosen frame, a chosen frame at or after
+  the end of an edit list that trims the track's tail, or a chosen frame more
+  than 252 frames after its keyframe. The index is read by
   `fisheye.diagnostics.video.container.video_track_sync_samples`.
+- The 252 is the 256 packets one seek may submit less 4 set aside for the
+  decoder returning each picture late. The 4 is what PyNvVideoCodec 2.1.0
+  documents for its default decoder mode ("a latency of 4 frames"); 2 was
+  measured on an NVIDIA L4. It is the library's statement, not a proof: a
+  decoder that holds pictures longer is refused during decode, when the seek
+  passes 256 packets.
 - It refuses, during decode, a seek whose keyframe packet, target packet or
-  packet count is not what the index names for that frame number, packet times
-  that go backwards, and a seek that passes 256 packets. Nothing is published.
+  packet count is not what the index names for that frame number, a seek that
+  does not land on a keyframe or whose packets skip the frame's time, packet
+  times that go backwards, and a seek that passes 256 packets. Nothing is
+  published.
+- Every picture the decoder returns must itself report (`getPTS()`) the
+  presentation time of the packet it is matched to, and the picture stored
+  for a frame must report that frame's time. A decoder that withholds a
+  picture shifts which picture comes back for which packet; without this a
+  row could hold its neighbour's pixels with no error. A picture with another
+  time, or a decoder that gives no integer time, is refused. The record names
+  the check as `exact_seek_decode.returned_frame_pts_check`.
+- `sequential` numbers frames by the order the decoder returns them and does
+  not read their times. That is its long-standing contract and is unchanged.
+- A video whose index has no keyframe table is planned as every frame a
+  keyframe, which is the MP4 rule. Whether such a stream really is all
+  intra-coded is not checked: the picture-time check catches a decoder that
+  returns nothing for a frame it cannot decode alone, but not one that returns
+  a damaged picture under the right time. The two lab full-frame videos
+  measured carry a keyframe table.
 - The decoder is `fisheye.shared.pynvvc_exact_seek`, the one the acquisition
   crop materialization and the arena geometry audit already use. Each frame
-  gets a new decoder.
+  gets a new decoder. Those other callers do not ask for the picture-time
+  check and behave as before.
 - A `sequential` base is written exactly as before the option existed: no new
   attribute anywhere. An `exact_seek` base adds, on `raw_video`,
   `decode_mode_requested`, `decode_mode_effective` and `exact_seek_decode`
-  (the decoder function and version, the proof, the packet limit, the number
-  of seeks, the total and the per-frame maximum of packets decoded, the
-  largest distance from a keyframe, the decoder latency seen, how many frames
-  needed the end-of-stream flush, and the container's timescale, frame
-  duration, frame count, keyframe count and largest keyframe interval), and
-  `decode_mode` in the publication record's `run_provenance.params`.
+  (the decoder function and version, the proof, the frame-number check, the
+  returned-picture check, the packet limit and the packets reserved for
+  latency, the number of seeks, the total and the per-frame maximum of packets
+  decoded, the largest distance from a keyframe, the decoder latency seen, how
+  many frames needed the end-of-stream flush, and the container's timescale,
+  frame duration, frame count, keyframe count and largest keyframe interval),
+  and `decode_mode` in the publication record's `run_provenance.params`.
   `decode_backend`, `import_method` and the pixel-contract attributes are the
   same in both modes.
 - The `training_store` chain's `publish_base` step does not pass
   `--decode-mode`, so chain-built bases are `sequential`.
-- That the two modes store byte-equal pixels on real NVDEC is asserted by the
-  GPU-marked test
-  `tests/unit/fisheye/test_sampled_training_exact_seek_decode.py::test_real_exact_seek_pixels_equal_real_sequential_pixels`.
-  Run it on the GPU node type you will use before the first production base.
+- Two GPU-marked tests in
+  `tests/unit/fisheye/test_sampled_training_exact_seek_decode.py` cover real
+  NVDEC: `test_real_exact_seek_pixels_equal_real_sequential_pixels` (the two
+  modes store byte-equal pixels) and
+  `test_real_decoder_surfaces_report_the_time_of_their_own_frame` (every
+  returned picture reports its own frame's time). They use one synthetic
+  video: 256 x 192, 43 frames, a keyframe every 8 frames, no B-frames. They
+  prove nothing about other sizes, codec settings or GPUs; run them on the
+  GPU node type you will use before the first production base.
 
 #### Frames that favour a moving fish
 
