@@ -320,6 +320,134 @@ complete. The publisher never deletes, renames or reuses such a folder, and
 nothing reads it as a run. Do not delete it by hand. To see which case applies,
 read `palette_run_completion_status` in the folder's `zarr.json`.
 
+### A declared frame count for a single video no detector has decoded
+
+A `single_video` recording numbers its frames from 0 up to
+`source_video_metadata.total_frames`. For a recording with a detection run, the
+run's full decode stands behind that count (the exact-count
+`detection_acquisition_frame_mapping` described under "Building a recording's
+training store on the cluster"). A recording with no detection run can carry a
+declared count instead: one digest-stamped record beside the frame domain
+record, read by `fisheye.shared.acquisition_frame_count_proof`:
+
+    analysis/acquisition_camera_frames/<camera>
+        @acquisition_frame_count_proof
+        @acquisition_frame_count_proof_sha256
+
+It declares that the video container's frame count equals the row count of the
+recording's frame table, whose frame ids are contiguous from 0. It is not a
+decoded count: it says two descriptions of the video agree, and does not show
+that a decoder returns that many frames. A consumer that needs a decoded count
+keeps requiring the detection run's proof.
+
+The record (`palette.acquisition_frame_count_proof`, version 1):
+
+| Field | Holds |
+|---|---|
+| `schema_id`, `schema_version` | The schema id and the integer 1. |
+| `proof` | The method. One is known: `container_frame_count_equals_contiguous_frame_table_rows_v1`. |
+| `decoded_count` | Exactly `false`. |
+| `source_total_frames` | The frame count; equals `source_video_metadata.total_frames`. |
+| `acquisition_camera_frame` | Exactly `record_ref` and `record_sha256` of the frame domain record on the same node. |
+| `source_video_locator`, `source_video_fingerprint` | The video's `locator` and `file_fingerprint` as `source_video_metadata` holds them. Both are non-empty objects. |
+| `source_video_sha256` | The video file's own SHA-256, as the intake computed it. Carried, not checked by the reader (below). |
+| `container_frame_count` | Exactly `value` and the `method` that read it, from a closed set; today `ffprobe_stream_nb_frames`. |
+| `frame_table` | Exactly `locator`, the file's `sha256`, `row_count` (data rows; the header is not a row), `first_frame_id` (the integer 0) and `frame_ids_contiguous` (exactly `true`). |
+| `method_details` | Optional. Whatever else the intake records about how it counted. It carries no claim and nothing reads it; none of its own keys may be a field name of this record. |
+
+One fact has one form. The three counts (`source_total_frames`,
+`container_frame_count.value`, `frame_table.row_count`) are plain integers of at
+least 1, never floats or booleans, and are equal. The frame table's `locator`
+holds exactly `kind` (`recording_relative`) and `relative_path`, and the path
+is spelled one way: segments joined by `/`, none empty, `.` or `..`, no
+backslash. It may not be the video's own path. Checksums are 64 lowercase hex
+characters.
+
+The intake builds the record with `acquisition_frame_count_proof_record`. It
+takes the three counts as separate arguments (`source_total_frames`,
+`container_frame_count`, `frame_table_row_count`) and refuses unless they are
+equal; it converts nothing, so a count given as text or as a float is refused,
+not rounded. The built record is held to the same content rules as a record the
+reader reads, by the same function.
+
+`require_declared_frame_count_proof` refuses unless all of this holds, and
+names the first thing that does not:
+
+- the record matches its digest and is in the form above;
+- it names the frame domain record, video locator, fingerprint and
+  `total_frames` the caller read from the recording. The caller's
+  `total_frames` must itself be a plain integer of at least 1, and its
+  `source_video_metadata` must hold a non-empty `locator` and
+  `file_fingerprint`: a record cannot be held against metadata that has
+  neither;
+- the frame table is a file inside the recording and has the declared SHA-256
+  (the file is hashed again on every read);
+- the table's row count equals the row count of the recording's published
+  frame clock. The caller resolves the clock
+  (`resolve_acquisition_frame_clock(root, required=True)`) and passes its
+  `row_count` as `clock_row_count` and its record's `source.kind` as
+  `clock_source_kind`; both are required, and the reader does not open the
+  clock itself. The kind must be one the clock module writes
+  (`orange_camera_metadata_csv`, `recording_frame_index_parquet`,
+  `external_producer_frame_table_csv`); any other string, a near-miss spelling
+  included, is refused, so an unknown kind cannot quietly get the weaker
+  check. The clock's publisher parsed its source table and refused unless the
+  rows are the complete frame domain in order, so the row count is one a
+  validator counted;
+- the frame table does not resolve to the video file (a link from the table's
+  path to the video is refused);
+- when the caller passes `clock_frame_table_sha256`, the SHA-256 of the file
+  the clock was built from, it equals the table's `sha256`. For a clock whose
+  source kind is `external_producer_frame_table_csv` (since #696) the reader
+  refuses when it is not passed.
+
+The reader returns `proof`, `record_sha256`, `source_total_frames`,
+`source_video_sha256` and `clock_cross_check`, which says which check against
+the clock was applied: `row_count_only` or `row_count_and_frame_table_sha256`.
+
+How much the clock adds depends on what built it:
+
+- A clock built by the sealed-route loaders names its source file by locator,
+  size and mtime and carries no SHA-256, and its source's first frame id may be
+  0, 1 or another value. For such a clock only the row count is held against
+  it: that shows the clock and the declared table have the same number of
+  rows, not that they are the same file, and `first_frame_id` 0 stays the
+  intake's declaration.
+- A clock built by `load_external_acquisition_frame_clock_source` (#696) from
+  an external producer's frame table records the table's SHA-256 in its
+  `clock_semantic_evidence.frame_table.sha256`, and that loader and the
+  publisher refuse unless the table's `frame_id` column is exactly 0..n-1.
+  With the checksum held, the clock was built from the declared file, and
+  `first_frame_id` 0 and `frame_ids_contiguous` are what a validator checked.
+
+What the record does not show, and what the reader does not do:
+
+- The reader never reads the video. `source_video_sha256` must be recorded and
+  well formed, and is returned; it is not compared with the file. A video
+  replaced or deleted under an unchanged locator and fingerprint is not
+  noticed, and a recorded checksum that is not the file's is accepted. Hashing
+  the video is one full sequential read of a file that can be hundreds of GB.
+  It is the job of whoever is about to rely on the video's bytes; a consumer
+  that has not hashed the video (a sealing command included, unless it says it
+  does) has not verified it.
+- The reader does not read the container count again, and decodes nothing.
+- The reader does not parse the frame table. Against a sealed-route clock the
+  record is held to the row count only: a table that really holds 13 rows with
+  ids 7..19 but is declared as 40 rows from 0 is accepted when the clock has 40
+  rows and no checksum is passed.
+- On the existing import path `source_video_metadata.total_frames` is itself
+  ffprobe's `nb_frames`, so "the container count equals `total_frames`" can
+  compare one reading with itself. The independent evidence is the frame table
+  and the clock.
+- `nb_frames` is what the container's header says. It can be wrong for a
+  truncated MP4 whose header precedes the data, it ignores edit lists, and
+  Matroska and fragmented MP4 do not have it.
+
+The intake that admits the recording is the one writer of this record; nothing
+else builds it. The maintainer's decision (2026-12-25), on whether such a
+declared count is enough to seal a store without a full decode: "Yes". No
+command reads the record yet.
+
 ### 1) Sampled import for training frames (full + downsampled)
 Use the batch wrapper for new sampled training Zarrs. PyNvVC luma is the only
 supported import backend; it decodes with PyNvVideoCodec, stores raw
