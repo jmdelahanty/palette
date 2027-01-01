@@ -261,7 +261,7 @@ FROM recording_discovery d
 JOIN recording_processing p ON p.recording_id = d.recording_id
 WHERE d.line_strain LIKE 'AB%' AND d.dpf_at_acquisition = 7
   AND d.assay_family = 'chaser'
-  AND d.intake_class_label <> 'external_unsealed_v1';   -- schema 88+, see below
+  AND d.intake_class_label <> 'external_unsealed_v1';   -- schema 88+ only, see below
 ```
 
 ### Recordings from another intake route (schema 88+)
@@ -283,6 +283,10 @@ and its pixels are under their own contract.
   change in the `WHERE`. `recording_processing` and `recording_stage_runs`
   have no class column, so the join to `recording_discovery` (or
   `recording_overview`) is what carries it.
+- On schema 86 or 87 the column does not exist and the query fails with
+  `no such column: d.intake_class_label`. Delete that one line there: an
+  external recording cannot be registered before schema 88, so nothing is
+  missed.
 - Filter on `intake_class_label`, not `intake_class`. `intake_class` is NULL
   on most lab recordings, and `intake_class <> 'external_unsealed_v1'` drops
   every NULL row.
