@@ -325,3 +325,159 @@ def test_a_marked_save_re_saved_by_the_rebase_tool_and_applied_on_behalf_keeps_i
     applied = apply_on_behalf(store.path, tasks["missing"], actor="operator", skip_backup=True)["outcome"]
     assert applied["ok"] and applied["applied_checkpoint_count"] == 1, applied
     assert _cell(path, "marked_absent", "eye_left") is True
+
+
+# --- review findings on the first version (2027-01-01) ---------------------------
+
+
+def _remove_seed_validity(path):
+    run = zarr.open_group(str(path), mode="r+", use_consolidated=False)[f"refined_subject_masks_runs/{EDITABLE}"]
+    del run.attrs["seed_validity"]
+    del run["seed_valid"]
+
+
+def _change_seed_valid(path):
+    run = zarr.open_group(str(path), mode="r+", use_consolidated=False)[f"refined_subject_masks_runs/{EDITABLE}"]
+    cells = np.asarray(run["seed_valid"][:])
+    cells[0, 0] = not cells[0, 0]
+    run["seed_valid"][:] = cells
+
+
+@pytest.mark.parametrize("damage", [_remove_seed_validity, _change_seed_valid],
+                         ids=["seed validity removed", "seed_valid no longer matches its record"])
+def test_a_run_whose_row_validity_cannot_be_read_still_opens_and_only_completion_is_refused(seeded, damage):
+    """Before the fix the eye tasks answered 404 and dropped the connection on such a run."""
+    from fisheye.shared import subject_mask_seed_validity as sv
+
+    path, store, tasks, base, shape = seeded
+    damage(path)
+    with pytest.raises(sv.SeedValidityError) as refused:
+        sv.refined_run_row_validity_terms(_run(path), None, ["eye_left"])
+    reason = str(refused.value)
+
+    for kind in ("missing", "seeded"):
+        editor = Editor(base, store, tasks[kind])
+        shown = editor.current()  # /nav is not needed to open; /roi/current answers 200
+        status, out = request(base, editor.route + "/nav", {"roi_idx": int(shown["roi_idx"])})
+        assert status == 200, out
+        status, out = request(base, editor.route + "/state")
+        assert status == 200, out
+        guard = shown["state"]["component_review_completion_guard"]
+        assert guard["ready"] is False and guard["not_ready_reason"] == web_mask_absent.UNREADABLE_REASON
+        assert guard["required_action"] == web_mask_absent.UNREADABLE_ACTION
+        assert guard["row_validity_error"] == reason and "unlabelled_rows" not in guard
+        refusal = check_task_completion_ready(store, store.get_task(tasks[kind]))
+        assert refusal.ready is False and refusal.error == web_mask_absent.UNREADABLE_REASON
+        assert reason in refusal.details and "Ask an administrator" in refusal.details
+        status, out = request(base, f"/api/sessions/{editor.session.session_id}/complete", {})
+        assert status == 409 and out["error"] == web_mask_absent.UNREADABLE_REASON, out
+        assert store.get_task(tasks[kind])["state"] == "pending"
+    # The body cannot be marked and is not asked.
+    body = Editor(base, store, tasks["subject_body"])
+    assert body.current()["state"]["component_review_completion_guard"]["not_ready_reason"] == (
+        "component_review_pending")
+
+
+def test_a_stored_mark_that_cannot_be_read_is_said_on_the_row_and_the_row_opens(seeded, monkeypatch):
+    from fisheye.shared import subject_mask_seed_validity as sv
+
+    path, store, tasks, base, shape = seeded
+
+    def refuse(*_args, **_kwargs):
+        raise sv.MarkedAbsentError("marked_absent has 2 rows, not 3")
+
+    monkeypatch.setattr(sv, "marked_absent_cells", refuse)
+    shown = Editor(base, store, tasks["missing"]).current(EMPTY_ROW)
+    assert shown["absent_mark"] == {
+        "markable": True, "applied": False, "saved": None, "marked": False,
+        "unreadable": "marked_absent has 2 rows, not 3",
+    }
+
+
+def test_removing_a_mark_with_an_empty_save_is_refused_where_the_row_would_count_as_labelled(seeded):
+    """On a row whose seed had pixels the mark erased them; an empty save without the mark would
+    leave pixels 0, edit_applied true, no mark: an empty row that counts as labelled."""
+    path, store, tasks, base, shape = seeded
+    editor = Editor(base, store, tasks["seeded"])
+    row = int(editor.current()["roi_idx"])
+    assert row != EMPTY_ROW and _cell(path, "seed_valid", "eye_left", row) is True
+    empty = np.zeros(shape, np.uint8)
+    assert editor.save(row, empty, marked_absent=True)[0] == 200
+
+    # While the mark is only saved: the same refusal (the saved mark is what Apply would write).
+    status, out = editor.save(row, empty)
+    assert status == 400 and "To remove the mark, draw eye_left and save" in json.dumps(out)
+    assert editor.apply("mark-1")[0] == 200
+    assert _cell(path, "marked_absent", "eye_left", row) is True and _cell(path, "edit_applied", "eye_left", row) is True
+
+    status, out = editor.save(row, empty)
+    assert status == 400 and "would leave an empty row that counts as labelled" in json.dumps(out)
+    assert store.count_unapplied_session_checkpoints(task_id=tasks["seeded"]) == 0
+    # A plain save of the still-empty row that keeps the mark is accepted, and so is a drawing.
+    assert editor.save(row, empty, marked_absent=True)[0] == 200
+    assert editor.save(row, _drawn(shape))[0] == 200 and editor.apply("draw")[0] == 200
+    assert _cell(path, "marked_absent", "eye_left", row) is False
+    column = list(_run(path).attrs["mask_labels"]).index("eye_left")
+    assert np.asarray(_run(path)["masks_roi"][row, column]).any()
+    # An empty save on a row that is not marked is what it always was.
+    other = Editor(base, store, tasks["seeded"])
+    assert other.save(row, empty)[0] == 200
+
+
+def test_the_save_event_records_the_mark(seeded):
+    path, store, tasks, base, shape = seeded
+    editor = Editor(base, store, tasks["missing"])
+    empty = np.zeros(shape, np.uint8)
+    assert editor.save(EMPTY_ROW, empty, marked_absent=True)[0] == 200
+    assert editor.save(EMPTY_ROW, _drawn(shape))[0] == 200
+    events = store.list_events(task_id=tasks["missing"], event_type="checkpoint_subject_mask_roi")
+    flags = sorted(
+        (event["created_at_utc"], event["after"].get(web_mask_absent.PAYLOAD_KEY)) for event in events)
+    assert [flag for _, flag in flags] == [True, None]
+
+
+def test_a_discarded_marked_save_is_not_listed_as_waiting_to_be_applied(seeded):
+    path, store, tasks, base, shape = seeded
+    editor = Editor(base, store, tasks["missing"])
+    assert editor.save(EMPTY_ROW, np.zeros(shape, np.uint8), marked_absent=True)[0] == 200
+    (save,) = absent_mark_check.check_absent_marks(store.path)["unapplied_marked_saves"]
+    store.discard_session_checkpoints(
+        task_id=tasks["missing"], checkpoint_ids=[save["checkpoint_id"]], user=USER, reason="saved by mistake")
+    report = absent_mark_check.check_absent_marks(store.path)
+    assert report["unapplied_marked_saves"] == [] and report["summary"]["unapplied_marked_saves"] == 0
+
+
+def test_the_rebase_tool_reports_a_re_saved_row_that_lost_its_mark(seeded_store, monkeypatch):
+    path, store, tasks, shape = seeded_store
+    with _running_server(store, user=USER) as base:
+        eye = Editor(base, store, tasks["missing"])
+        assert eye.save(EMPTY_ROW, np.zeros(shape, np.uint8), marked_absent=True)[0] == 200
+        body = Editor(base, store, tasks["subject_body"])
+        column = list(_run(path).attrs["mask_labels"]).index("subject_body")
+        edited = np.asarray(_run(path)["masks_roi"][0, column]).copy()
+        edited[0, 0] = 1
+        assert body.save(0, edited)[0] == 200 and body.apply("body-1")[0] == 200
+        for editor in (eye, body):
+            store.close_session(session_id=editor.session.session_id, user=USER)
+
+    real = LabelingStore.upsert_session_checkpoint
+
+    def without_the_mark(self, **kwargs):
+        kwargs["payload"] = {k: v for k, v in kwargs["payload"].items() if k != web_mask_absent.PAYLOAD_KEY}
+        return real(self, **kwargs)
+
+    monkeypatch.setattr(LabelingStore, "upsert_session_checkpoint", without_the_mark)
+    report = rebase_stale_saves(store.path, tasks["missing"], None, actor="operator", skip_backup=True)
+    assert report["outcome"]["ok"] is False and report["outcome"]["rebased_rows"] == 0
+
+
+def test_a_part_that_cannot_be_marked_is_never_asked_for_its_rows(monkeypatch):
+    """The body is complete without marks even where a row of it is not seed-valid."""
+    from fisheye.shared import subject_mask_seed_validity as sv
+
+    def not_called(*_args, **_kwargs):
+        raise AssertionError("row validity was read for a part that cannot be marked")
+
+    monkeypatch.setattr(sv, "refined_run_row_validity_terms", not_called)
+    body = SimpleNamespace(component_name="subject_body")
+    assert web_mask_absent.unsupervised_rows(body) == [] and web_mask_absent.completion_block(body) is None

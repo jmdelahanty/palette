@@ -2504,7 +2504,8 @@ def _make_handler(state: ServerState):
                             "schema": "palette.web_labeling_subject_mask_checkpoint_payload.v1",
                             "payload_kind": "dense_roi_replacement_mask",
                             "mask": _raw_array_payload(edited_mask),
-                            **tail_border.checkpoint_fields(tail_border_action, edited_mask), **mask_absent.save_fields(runtime, edited_mask, body.get("marked_absent")),
+                            **tail_border.checkpoint_fields(tail_border_action, edited_mask),
+                            **mask_absent.save_fields(runtime, edited_mask, body.get("marked_absent"), store=state.store, roi_idx=roi_idx),
                         },
                         metadata={
                             "schema": "palette.web_labeling_subject_mask_checkpoint_metadata.v1",
@@ -2549,6 +2550,7 @@ def _make_handler(state: ServerState):
                             "checkpoint_area_px": int(edited_mask.sum()),
                             "mask_changed_vs_canonical": bool(not np.array_equal(canonical_mask, edited_mask)),
                             "canonical_zarr_mutated": False,
+                            **mask_absent.event_fields(checkpoint),
                         },
                     )
                     if bool(body.get("advance", runtime.auto_advance_on_save)):
@@ -2775,7 +2777,8 @@ def _make_handler(state: ServerState):
                                             update_mode="browser_session_apply",
                                             update_method="palette_web_labeling_session_apply_v1",
                                             update_reason="web_labeling_subject_mask_session_apply",
-                                            compute_workers=compute_workers, marked_absent=plan.marked_absent,
+                                            compute_workers=compute_workers,
+                                            marked_absent=plan.marked_absent,
                                         )
                                     if committed_checkpoint_ids:
                                         # Finalize this apply's already-committed write; pixels,

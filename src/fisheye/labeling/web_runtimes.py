@@ -1092,7 +1092,8 @@ def _subject_mask_component_completion_guard(
         else "component_review_pending" if not ready else ""
     )
     return {
-        **({key: absent_block[key] for key in ("unlabelled_row_count", "unlabelled_rows")} if absent_block else {}),
+        **({key: value for key, value in absent_block.items()
+            if key not in ("not_ready_reason", "required_action")} if absent_block else {}),
         "ready": ready,
         "component_name": runtime.component_name,
         "component_review_state": review_state,

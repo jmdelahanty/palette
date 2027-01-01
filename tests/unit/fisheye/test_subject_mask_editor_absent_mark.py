@@ -23,6 +23,7 @@ _EDITS = (
      'return {ok:true,component_name:input.component||"eye_left",absent_mark:r.absent||' + UNMARKED + ",roi_idx:r.roi,"),
     # A save records the flag and becomes the row's saved state.
     ("saves.push({position,mask:body.mask.pixels});",
+     "if(input.failSave)throw new Error('save failed');"
      "saves.push({position,mask:body.mask.pixels,marked:body.marked_absent===true,hasKey:'marked_absent' in body,"
      "advance:Boolean(body.advance)});"
      "input.rows[position].absent={markable:true,applied:false,saved:body.marked_absent===true,"
@@ -54,7 +55,8 @@ def _run(rows, steps, **extra):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     out = json.loads(result.stdout)
-    assert out["errors"] == []
+    if not extra.get("failSave"):
+        assert out["errors"] == []
     return out
 
 
@@ -63,11 +65,14 @@ DRAWN = _mask((12, 16), (2, 6, 3, 9))
 
 
 def test_a_marks_an_empty_row_absent_and_a_plain_save_keeps_the_mark_while_the_mask_is_empty():
-    out = _run([_row(7, EMPTY), _row(9, EMPTY)], [
+    out = _run([_row(7, EMPTY), _row(9, EMPTY), _row(11, EMPTY)], [
         {"name": "open"},
         {"name": "marked", "press": "a"},
         {"name": "resaved", "press": "s"},
+        {"name": "again", "press": "a"},
         {"name": "removed", "run": "toggleAbsentMark()"},
+        {"name": "remarked", "press": "a"},
+        {"name": "moved", "press": "A"},
         {"name": "marked_next", "press": "A"},
     ])
     assert out["open"]["absentHidden"] is False and "Not marked" in out["open"]["absentText"]
@@ -78,12 +83,18 @@ def test_a_marks_an_empty_row_absent_and_a_plain_save_keeps_the_mark_while_the_m
     assert "marked absent" in out["marked"]["status"]
     # Saving the still-empty marked row again does not drop the mark.
     assert out["resaved"]["saves"] == 2 and out["resaved"]["last"]["marked"] is True
-    # The button on a marked row removes the mark: an empty save without the field.
+    # A again on a marked row saves nothing.
+    assert out["again"]["saves"] == 2 and "already marked absent" in out["again"]["status"]
+    # The button on a marked row asks the server for an empty save without the field; the
+    # server decides whether that returns the row to "not labelled" or is refused.
+    assert out["removed"]["saves"] == 3
     assert out["removed"]["last"]["marked"] is False and out["removed"]["last"]["hasKey"] is False
     assert "Not marked" in out["removed"]["absentText"]
-    # Shift+A marks and moves to the next row.
+    # Shift+A on a marked row moves on without another save; on an unmarked row it marks and moves.
+    assert out["remarked"]["saves"] == 4 and out["remarked"]["last"]["marked"] is True
+    assert out["moved"]["saves"] == 4 and out["moved"]["roi"] == 9
     assert out["marked_next"]["last"]["marked"] is True and out["marked_next"]["last"]["advance"] is True
-    assert out["marked_next"]["roi"] == 9
+    assert out["marked_next"]["saves"] == 5 and out["marked_next"]["roi"] == 11
 
 
 def test_marking_a_drawn_row_asks_first_and_erases_only_on_yes():
@@ -91,9 +102,33 @@ def test_marking_a_drawn_row_asks_first_and_erases_only_on_yes():
     assert kept["declined"]["saves"] == 0 and kept["declined"]["mask"] == DRAWN.ravel().tolist()
     assert "nothing was marked" in kept["declined"]["status"]
 
-    erased = _run([_row(7, DRAWN)], [{"name": "accepted", "press": "a"}])
+    erased = _run([_row(7, DRAWN)], [
+        {"name": "accepted", "press": "a"},
+        {"name": "removed", "run": "toggleAbsentMark()"},
+    ])
     assert erased["accepted"]["last"]["marked"] is True
     assert erased["accepted"]["last"]["mask"] == _row(7, EMPTY)["mask"]
+    # Removing the mark while the row is still open puts the erased mask back and saves it.
+    assert erased["removed"]["last"] == {"position": 0, "mask": _row(7, DRAWN)["mask"], "marked": False,
+                                         "hasKey": False, "advance": False}
+    assert erased["removed"]["mask"] == DRAWN.ravel().tolist()
+
+
+def test_a_mark_whose_save_fails_leaves_the_erased_mask_in_undo():
+    out = _run([_row(7, DRAWN)], [
+        {"name": "failed", "press": "a"},
+        {"name": "undone", "run": "undoBulkEdit()"},
+    ], failSave=True)
+    assert out["errors"] and out["failed"]["saves"] == 0
+    assert not any(out["failed"]["mask"]) and out["failed"]["undoDisabled"] is False
+    assert out["undone"]["mask"] == DRAWN.ravel().tolist()
+
+
+def test_a_row_whose_stored_mark_cannot_be_read_says_so():
+    unreadable = {"markable": True, "applied": False, "saved": None, "marked": False,
+                  "unreadable": "marked_absent has 2 rows, not 3"}
+    out = _run([{**_row(7, EMPTY), "absent": unreadable}], [{"name": "open"}])
+    assert "cannot be read (marked_absent has 2 rows, not 3)" in out["open"]["absentText"]
 
 
 def test_drawing_on_a_marked_row_saves_without_the_mark_and_the_body_has_no_control():

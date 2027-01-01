@@ -11,8 +11,9 @@ saved payload, mark included, so the two can be compared:
 - ``zarr_marked_receipt_not``: the Zarr cell is True but the row's latest
   applied save in this store did not carry the mark: the mark came from
   another store or another tool.
-- ``unapplied_marked_saves``: saves that carry the mark and were never
-  applied. Apply them before rolling the servers back past the mark.
+- ``unapplied_marked_saves``: saves that carry the mark and still wait to be
+  applied (state ``active``, or ``applying`` after an interrupted Apply; a discarded save is not one). Apply them before
+  rolling the servers back past the mark.
 
 The store is opened with SQLite ``mode=ro`` and each Zarr read-only; nothing is
 written. Exit status 0 when the two agree, 1 when a row differs, 2 on error.
@@ -84,7 +85,7 @@ def _unapplied_marked_saves(conn: sqlite3.Connection, tasks: Mapping[str, Mappin
         f"""
         SELECT task_id, roi_idx, component_name, user, state, updated_at_utc, checkpoint_id, target_run_path
         FROM labeling_session_checkpoints
-        WHERE workflow_kind = ? AND state != 'applied' AND json_extract(payload_json, '$.{PAYLOAD_KEY}') = 1
+        WHERE workflow_kind = ? AND state IN ('active', 'applying') AND json_extract(payload_json, '$.{PAYLOAD_KEY}') = 1
         ORDER BY task_id, roi_idx;
         """,
         (MASK_KIND,),
