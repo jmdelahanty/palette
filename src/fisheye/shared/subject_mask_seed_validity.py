@@ -84,6 +84,10 @@ SEED_VALID_ARRAY = "seed_valid"
 SEED_VALIDITY_CONTRACT_ATTR = "seed_validity_contract"
 SEED_RUN_SEMANTICS = "promptable_subject_mask_seed"
 SEED_METHOD_PREFIX = "promptable_subject_mask_seed_"
+# On a seed run sealed although its crops are not ones the model was trained
+# on, and copied to the editable run made from it (with the seed run's name).
+SEED_TRAINED_ON_OVERRIDE_ATTR = "seed_trained_on_override"
+SEED_TRAINED_ON_OVERRIDE_SOURCE_ATTR = "seed_trained_on_override_source"
 # On the editable run (refined_subject_masks_runs/<run>).
 EDITABLE_SEED_VALIDITY_ATTR = "seed_validity"
 EDITABLE_SEED_VALIDITY_SCHEMA = "palette.refined_subject_mask_seed_validity.v1"
@@ -244,6 +248,52 @@ def editable_run_seed_validity(
         "export_rule": EXPORT_RULE,
     }
     return columns, attr
+
+
+def editable_run_trained_on_override_attrs(source_group: Any, *, source_run: str) -> dict[str, Any]:
+    """The attributes an editable run made from this seed carries for the seed's trained-on override.
+
+    Empty unless the source is a seed run sealed with the override (its
+    ``seed_trained_on_override`` record says ``used`` true): then the record
+    under the same name, and which seed run it was copied from. A person
+    reviewing the editable run sees that its seeds were made from crops the
+    model was not trained on without following ``source_subject_mask_run``.
+    """
+
+    record = source_group.attrs.get(SEED_TRAINED_ON_OVERRIDE_ATTR)
+    if not is_seed_run(source_group) or not isinstance(record, Mapping) or record.get("used") is not True:
+        return {}
+    return {
+        SEED_TRAINED_ON_OVERRIDE_ATTR: dict(record),
+        SEED_TRAINED_ON_OVERRIDE_SOURCE_ATTR: {"source_stage": "subject_mask_runs",
+                                               "source_run": str(source_run)},
+    }
+
+
+def check_editable_run_trained_on_override(
+    root: Any, *, editable_run: str, seed_run: str
+) -> dict[str, Any] | None:
+    """Refuse an editable run that does not carry exactly its seed's override; return the record or None.
+
+    Present, equal and naming the seed when the seed carries a used override;
+    both attributes absent when it does not.
+    """
+
+    label = f"refined_subject_masks_runs/{editable_run}"
+    try:
+        group = root["refined_subject_masks_runs"][str(editable_run)]
+        seed = root["subject_mask_runs"][str(seed_run)]
+    except KeyError as exc:
+        raise SeedValidityError(f"run is absent: {exc}") from exc
+    expected = editable_run_trained_on_override_attrs(seed, source_run=str(seed_run))
+    for name in (SEED_TRAINED_ON_OVERRIDE_ATTR, SEED_TRAINED_ON_OVERRIDE_SOURCE_ATTR):
+        carried = group.attrs.get(name)
+        if carried != expected.get(name):
+            raise SeedValidityError(
+                f"{label} {name} is {carried!r}; its seed subject_mask_runs/{seed_run} gives "
+                f"{expected.get(name)!r}"
+            )
+    return expected.get(SEED_TRAINED_ON_OVERRIDE_ATTR)
 
 
 def check_editable_run_seed_validity(
@@ -1729,6 +1779,8 @@ __all__ = [
     "training_row_validity_detail",
     "assembled_run_marked_absent",
     "carried_marked_absent_flags",
+    "check_editable_run_trained_on_override",
+    "editable_run_trained_on_override_attrs",
     "check_marked_absent_target",
     "check_marked_absent_flags",
     "marked_absent_cells",
@@ -1744,6 +1796,8 @@ __all__ = [
     "EDITABLE_SEED_VALIDITY_ATTR",
     "EDITABLE_SEED_VALIDITY_SCHEMA",
     "EXPORT_RULE",
+    "SEED_TRAINED_ON_OVERRIDE_ATTR",
+    "SEED_TRAINED_ON_OVERRIDE_SOURCE_ATTR",
     "SEED_VALID_ARRAY",
     "SeedValidityError",
     "check_editable_run_seed_validity",
