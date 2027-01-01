@@ -613,10 +613,75 @@ def crop_run_row_pixel_sources(
     }
 
 
+# Which rows a consumer of reviewed labels leaves out because of their pixels.
+CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE = (
+    "palette.crop_rows_unnamed_in_a_run_named_by_row.v1"
+)
+
+
+def crop_run_rows_excluded_for_unnamed_pixels(
+    crop_group: Any,
+    *,
+    run_id: str,
+) -> dict[str, Any]:
+    """The stored rows of a crop run that label consumers leave out for their pixels.
+
+    A row is excluded when the run names at least one of its rows
+    (:func:`crop_run_row_pixel_sources`) and this row is not named: a
+    full-frame fallback row, or a crop-video row whose own evidence
+    contradicts its code, in a run whose other rows carry the pixel format
+    name.  Labels on such a row (a mask, keypoints, a box centred on a mask)
+    are not taken as training rows, whatever was written to the row later.
+
+    A run with no named row excludes nothing.  Most crop runs made before
+    pixel formats were named have no named row; their labels are used as
+    before, and treating every unnamed row as excluded would empty their
+    exports.  That covers a run that is unnamed as a whole for any reason,
+    including one with fallback rows whose per-row evidence arrays cannot be
+    read (``row_evidence_missing`` / ``row_evidence_malformed``): this
+    function does not exclude its rows, and whoever needs a named run (the
+    mask-seed sealer) refuses it by the reader's own reason.
+
+    Returns ``rule`` (``CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE``),
+    ``excluded_rows`` (one bool per stored row, in stored row order),
+    ``row_count``, ``excluded_row_count`` and ``excluded_row_reasons``
+    (excluded rows counted by the reader's reason, summing to
+    ``excluded_row_count``; empty when no row is excluded).
+
+    Nothing is caught: whatever :func:`crop_run_row_pixel_sources` refuses
+    (a run whose rows cannot be counted, a stamped record that disagrees, a
+    whole-run declaration on a mixed run) is refused here with the same
+    error.
+    """
+
+    sources = crop_run_row_pixel_sources(crop_group, run_id=run_id)
+    named_rows = np.asarray(sources["named_rows"], dtype=bool)
+    if int(sources["named_row_count"]) == 0:
+        excluded_rows = np.zeros(int(sources["row_count"]), dtype=bool)
+        excluded_row_reasons: dict[str, int] = {}
+    else:
+        excluded_rows = ~named_rows
+        excluded_row_reasons = {
+            str(reason): int(count) for reason, count in sources["unnamed_row_reasons"].items()
+        }
+    excluded_row_count = int(np.count_nonzero(excluded_rows))
+    if sum(excluded_row_reasons.values()) != excluded_row_count:  # pragma: no cover
+        raise AssertionError("Excluded row reasons must account for every excluded row.")
+    return {
+        "rule": CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE,
+        "excluded_rows": excluded_rows,
+        "row_count": int(sources["row_count"]),
+        "excluded_row_count": excluded_row_count,
+        "excluded_row_reasons": excluded_row_reasons,
+    }
+
+
 __all__ = [
     "CROP_RUN_REFERENCE_LEGACY_PROFILE",
+    "CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE",
     "crop_run_pixel_source",
     "crop_run_row_pixel_sources",
+    "crop_run_rows_excluded_for_unnamed_pixels",
     "UNNAMED_REASON_NO_ROWS",
     "CROP_RUN_REFERENCE_SCHEMA_ID",
     "CROP_RUN_REFERENCE_SCHEMA_VERSION",

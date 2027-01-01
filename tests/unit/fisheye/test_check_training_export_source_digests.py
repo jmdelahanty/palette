@@ -519,6 +519,14 @@ def test_a_compact_mask_source_is_checked_through_the_mask_store(tmp_path: Path,
 
 
 def test_a_compact_source_later_materialised_to_dense_is_unchanged_with_a_note(tmp_path: Path) -> None:
+    """For a record that names no absent surface (this stand-in's): same masks, another surface, a note.
+
+    The real mask exporter records ``<run>/masks_roi`` absent when it reads a
+    compact surface, so for its exports the same situation is a label change
+    with the same note (``test_a_compact_rle_source_is_read_through_the_mask_store``
+    in ``test_export_subject_mask_source_run_digests.py``).
+    """
+
     store = _source_store(tmp_path / "rec_a_training.zarr", surface="mask_rle")
     export = _write_export(tmp_path / "merged.zarr", [_source_record(store, 0)])
     _write_masks(_open(store, "r+")[RUN_PATH], _masks(11), "masks_roi")

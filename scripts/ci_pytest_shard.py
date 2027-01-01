@@ -21,13 +21,13 @@ if __package__:
     from scripts.ci_pytest_timings import (
         DEFAULT_BASELINE_PATH,
         load_duration_baseline,
-        measured_duration_seconds,
+        recorded_duration_seconds,
     )
 else:
     from ci_pytest_timings import (
         DEFAULT_BASELINE_PATH,
         load_duration_baseline,
-        measured_duration_seconds,
+        recorded_duration_seconds,
     )
 
 
@@ -105,7 +105,9 @@ def estimated_test_file_cost(path: Path) -> int:
         relative_path = None
     if relative_path in HISTORICAL_TEST_FILE_COST_OVERRIDES:
         return HISTORICAL_TEST_FILE_COST_OVERRIDES[relative_path]
-    measured_seconds = measured_duration_seconds(
+    # A file edited since the baseline keeps its recorded runtime: that is a
+    # far better estimate than the source-size proxy below.
+    measured_seconds = recorded_duration_seconds(
         path,
         repository_root=REPOSITORY_ROOT,
         baseline=DURATION_BASELINE,
