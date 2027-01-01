@@ -796,7 +796,14 @@ def _seed_rows_without_named_crop_pixels(
                 f"{label}: {seed_label}/{SEED_REASON_ARRAY} has shape {tuple(reasons.shape)}, not one row "
                 f"per row of the run ({int(rows)}), so the rows its seed left unnamed cannot be matched"
             )
-        return (reasons == SEED_REASON_CROP_PIXELS_NOT_NAMED).any(axis=1)
+        # ANY component, on purpose. The seed writer puts the code on every
+        # component of such a row and the seed validator refuses a seed that
+        # does otherwise, so in a seed as written the two readings agree. In
+        # a stored seed where they do not, a row carrying the code on some
+        # components only is taken as unnamed: read as named (ALL), it would
+        # agree with a crop run that does not leave it out, and be exported.
+        on_any_component = (reasons == SEED_REASON_CROP_PIXELS_NOT_NAMED).any(axis=1)
+        return on_any_component
 
     unnamed = np.zeros((int(rows),), dtype=bool)
     if stage_group == "subject_mask_runs":

@@ -1882,3 +1882,38 @@ def test_the_seed_facts_the_comparison_is_decided_on_are_in_the_exports_source_r
     _drop_the_crop_source_record(store)
     assert _statuses(out) == ["labels_and_images_changed"]
 
+
+# --- a seed row is unnamed when ANY of its components carries the reason ------------------------
+
+
+def test_a_row_the_seed_marked_on_one_component_only_is_a_row_it_left_unnamed(tmp_path: Path) -> None:
+    """The seed writer puts the reason on every component of such a row, and its validator refuses less.
+
+    Where a stored seed carries it on some components only, the row is taken
+    as unnamed (ANY component), the reading that cannot export it as named:
+    a crop run that does not leave that row out is refused. Reading it as
+    named (ALL components) would agree with that crop run and export the row.
+    """
+
+    store = _reviewed_hybrid(tmp_path, unnamed=[])
+    reasons = _open(store, "r+")["subject_mask_runs/seed_001/seed_reason_code"]
+    reasons[2, 1] = 13
+    stored = np.asarray(reasons[:]) == 13
+    assert stored.any(axis=1).tolist() != stored.all(axis=1).tolist()
+    for refuse in (lambda: sv.refined_run_row_validity(store, RUN), lambda: _seed_validity(store),
+                   lambda: _mask_export(store, tmp_path / "out.zarr")):
+        with pytest.raises(ValueError, match=r"wrote rows \[2\] \(1 of 5\).*now leaves out rows \[\] \(0 of 5\)"):
+            refuse()
+
+
+def test_a_row_the_seed_marked_on_one_component_only_agrees_with_a_crop_run_that_leaves_it_out(
+    tmp_path: Path,
+) -> None:
+    store = _reviewed_hybrid(tmp_path)
+    reasons = _open(store, "r+")["subject_mask_runs/seed_001/seed_reason_code"]
+    kept = np.asarray(reasons[:])
+    kept[UNNAMED[0], 1:] = 1  # the reason stays on the first component of that row only
+    reasons[:] = kept
+    exclusion = sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, RUN)
+    assert np.flatnonzero(exclusion.excluded_rows).tolist() == UNNAMED
+    assert not sv.refined_run_row_validity(store, RUN)[UNNAMED].any()
