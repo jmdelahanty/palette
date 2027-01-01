@@ -269,9 +269,9 @@ def _read_failure(exc: BaseException) -> OSError | None:
 def _refuse_external_outside_the_lab_store(recording_dir: Path, registry: Path) -> None:
     """The canonical registry takes recordings of the lab's recording store only.
 
-    ``import-external`` still refuses the lab's store (rollout step 5 lifts
-    that), so until then every external recording lies in another store root
-    and is registered only into a registry other than the canonical one.
+    ``import-external`` writes into whichever store root the caller names. An
+    external recording imported into another store root (a scratch store, a
+    rehearsal) is registered only into a registry other than the canonical one.
     """
 
     if not same_file(Path(registry), CANONICAL_REGISTRY):

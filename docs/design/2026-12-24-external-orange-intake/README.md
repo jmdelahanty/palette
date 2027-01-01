@@ -1,6 +1,6 @@
 # Intake of recordings made with other Orange versions
 
-- **Status:** the design for rollout steps 0 to 3. Steps 0 and 1 are merged (this document, and PR #684, read-only). Step 2 is built (PR #696). Step 3 is built in the change that carries this revision (section 11); it has run on fixtures only. Steps 4 to 7 are not approved and not built; each needs Jeremy's go. Open questions 4 and 6 are open. No real recording has been imported and nothing has been registered.
+- **Status:** the design for rollout steps 0 to 3. Steps 0 and 1 are merged (this document, and PR #684, read-only). Step 2 is built (PR #696). Step 3 is built (section 11), step 4 is built (migration 088 and section 12) and the code half of step 5 is built in the change that carries this revision (section 13); all have run on fixtures only. Steps 6 and 7 are not approved and not built. Open questions 4 and 6 are open. No real recording has been imported and nothing has been registered.
 - **Owner:** Jeremy Delahanty. Drafted by the intake-workflow agent.
 - **Last reviewed:** 2026-12-25.
 - **Builds on / amends:** [intake: one source of truth and one writer per fact](../2026-10-07-intake-single-writer/README.md) (its Goal sentence, see "Standing decisions this amends"), [workflow runner](../2026-10-07-workflow-runner/README.md), [recording identity](../2026-09-23-recording-identity/README.md), [frame clock, declared TAI](../2026-10-12-frame-clock-declared-tai/README.md).
@@ -368,7 +368,7 @@ scripts/py -m fisheye.intake import-external SOURCE_DIR \
 - Nothing is registered. No registry file is opened and no MetaZebrobot call is made.
 - It has run on fixtures in temporary folders only. It has not been run on the sample.
 
-**Store root.** The caller names it; there is no default. It must exist (the import does not create it), contain no symbolic link, and sit below a folder named `recordings`, which the identity owner requires of every source recording. The lab's recording store is refused (`external_import_into_the_lab_store_not_approved`) until steps 4 and 5; step 5 removes that refusal.
+**Store root.** The caller names it; there is no default. It must exist (the import does not create it), contain no symbolic link, and sit below a folder named `recordings`, which the identity owner requires of every source recording. Step 3 refused the lab's recording store (`external_import_into_the_lab_store_not_approved`). The first-import change (section 13) removes that refusal for the store itself and keeps one for a folder inside it.
 
 **Order.** Everything before the claim only reads.
 
@@ -533,7 +533,31 @@ The names a reader of the record needs are in `fisheye/shared/external_intake_re
 - The fields the extractor still returns for an external root (recording name, recording type, experiment-context status) are read from root attributes. The receipt binds the `external_intake` record, not those attributes; the verifier checks only that the three recording-type attributes equal the manifest.
 - `scan_paths` in `registry/db.py` has no handling of a store that raises; the two maintained scan loops (`registry/reconcile_sweep.py` and `utils/registry_rescan.py`) record the error for that store and go on, and that is what the test covers.
 - The run-inventory views and `recording_processing` do not carry the class (section 8); nothing here changes them.
-- The frame-count proof record, the lab-store refusal in `import-external`, labelling of existing rows and any backfill are not part of this step.
+- The frame-count proof record and the lab-store refusal in `import-external` are not part of this step (section 13 is). Labelling of existing rows and any backfill are not part of any step here.
+
+### 13. What the first-import change built
+
+This is the code half of rollout step 5. It does two things and runs nothing: the sample was not imported by it, and it was run on fixtures under temporary folders only.
+
+**The frame-count proof.** No detector has decoded an external recording's video, so something else must stand behind its frame count before frames are chosen by index. `import-external` now declares it, once per camera, before the `external_intake` record and the receipt are written:
+
+- The record is `acquisition_frame_count_proof` on `analysis/acquisition_camera_frames/<camera>`, built and read by `fisheye.shared.acquisition_frame_count_proof` (owned by the training chain). Its method is `container_frame_count_equals_contiguous_frame_table_rows_v1`: the container's frame count (ffprobe's stream `nb_frames`, the reading the inspection judged), the data rows of the frame table and the frame domain record's count are one number, and the table's ids are 0 to n-1. It states `decoded_count: false`. It is not a decoded count.
+- The importer is the only writer of that record in `src`; a test names the one file.
+- After stamping it, the import reads it back through the same reader every consumer uses, against the published clock's row count and frame-table checksum. An import never leaves a proof its own readers would refuse.
+- The `external_intake` record gains one top-level entry, `frame_count_proof = {proof, record_sha256, attr, node}`. The receipt binds the record, so it binds the proof's digest. The schema id stays `palette.external_intake_record.v1`: no published record exists without the entry outside test folders.
+- The registry's verifier (and so `register-external` and `verify_external_recording_import`) now requires it: the entry must be present, the proof on the node must verify, and it must be the one the record names, for the video checksum the record lists. A store without it gets no registry row.
+- A video whose container has no frame count (fragmented MP4, Matroska) cannot be declared this way and is refused (`external_frame_count_not_provable`); in practice the inspection refuses it first.
+
+**The lab's store.** `import-external` now accepts the lab's recording store as the named store root. A folder inside the lab's store is refused (`external_store_root_inside_the_lab_store`). Every other rule of the store root stands: it is named by the caller, exists, holds no symbolic link, sits below `recordings`, and is not the retired store. `register-external` already required the lab's store for the canonical registry.
+
+**What the real import needs, in order.** None of these is done by merging this change:
+
+1. Steps 3, 4a and 4b, the proof module and this change are on main.
+2. Migration 088 is applied to the lab's registry by the registry owner, on Jeremy's word.
+3. A commit-pinned deployment of that main commit is made for this one job (`scripts/deploy_palette_cluster_worktree.sh`). The intake cron is not re-pinned for it: the external import is run by hand and the cron never calls it. This corrects step 4's sentence that live intake needs a re-pin.
+4. `import-external` is run on the sample with the lab's store as the store root, then `register-external` on the store it wrote. The import reads the 794 GB video in full once (about 25 minutes, from one measured 4 GiB slice) and moves the two files by hard link: they leave the delivered folder.
+
+**Moving a recording later.** With `hash_files=False` the verifier holds each file to "read-only regular file, recorded size, recorded modification time". A recording whose bytes are unchanged but whose times or modes were not kept (a plain copy, a restore) fails that check. No move between stores is defined for an external recording; one would need a full-hash verification and a new receipt, and its own design.
 
 ## What this does not promise
 
@@ -579,7 +603,7 @@ Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also chan
 2. Clock publication takes its column meanings from the profile for the external class. **Built** (approved 2026-12-25), see "What step 2 built" in section 5. It also carries the small follow-ups from the review of step 1. Nothing calls the new loader yet; step 3 is its first caller.
 3. `import-external` into a scratch store root, with the fixture tests above. Nothing registered. It carries the condition stated in section 5: the profile's rules are enforced in the import's own code path, not left to a separate inspection. **Built** (approved 2026-12-25), see section 11. Run on fixtures only.
 4. The registry changes of section 8 (a migration, reviewed by the registry API agent against the live schema) and registration through the existing gateway. Live intake needs a re-pin before this path can run. Split in two: 4a is migration 088 (the column, its triggers and the two views); 4b is the registration, **built on a branch**, see section 12. Step 4b applied nothing to the live registry and deployed nothing.
-5. The first real import: the sample, on Jeremy's word.
+5. The first real import: the sample, on Jeremy's word (given 2026-12-26 for the remaining steps). Its code half, the frame-count proof and the lab store as a store root, is **built on a branch**, see section 13. The import itself has not been run.
 6. Dish geometry for external recordings: its own design.
 7. A first behavior run on one external recording, as a canary, once 6 exists.
 

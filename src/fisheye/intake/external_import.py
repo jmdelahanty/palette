@@ -167,7 +167,6 @@ CHROMA_PIXEL_FORMATS = ("yuv420p", "yuvj420p")
 
 NOT_DONE_BY_THIS_IMPORT = (
     "registry_row_and_registration",
-    "frame_count_proof_record",
     "dish_geometry",
     "any_behavior_run",
     "metazebrobot_lookup_or_usage_link",
@@ -288,14 +287,15 @@ def _validated_store_root(store_root: Path | str | None) -> Path:
         lab_roots.add(Path(os.path.abspath(delivery.default_destination_root())))
     except IntakeRefused:
         pass  # the variable names the retired store, which is refused above
-    if any(root == live or live in root.parents for live in lab_roots):
-        # Rollout step 3 imports into a scratch store root and registers
-        # nothing. The first import into the lab's store is step 5 and needs
-        # the registry changes of step 4; that step removes this refusal.
+    if any(live in root.parents for live in lab_roots):
+        # The lab's store itself is a store root (since the first-import step:
+        # the registry marks the class, and the import declares its frame-count
+        # proof). A folder inside it is not: a recording there would sit one
+        # level too deep for everything that lists the store.
         raise IntakeRefused(
-            f"store root {root} is the lab's recording store; importing an external "
-            "recording into it is not approved yet (design rollout steps 4 and 5)",
-            code="external_import_into_the_lab_store_not_approved",
+            f"store root {root} is a folder inside the lab's recording store; name "
+            "the store itself, or a store outside it",
+            code="external_store_root_inside_the_lab_store",
         )
     return root
 
@@ -816,6 +816,7 @@ def _record(
     measured: Mapping[str, Any],
     clock: Any,
     authority: Mapping[str, Any],
+    frame_count_proof: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Every fact this import took in, with its origin (design section 3)."""
 
@@ -861,9 +862,102 @@ def _record(
             "ref": authority["frame_record_ref"],
             "sha256": authority["frame_record_sha256"],
         },
+        # Where the declared frame-count proof is, and its digest. The proof
+        # record itself is on the frame domain's node; through this entry the
+        # import receipt binds it.
+        "frame_count_proof": dict(frame_count_proof),
         "not_done_by_this_import": list(NOT_DONE_BY_THIS_IMPORT),
     }
     return json.loads(json.dumps(record))
+
+
+def _publish_frame_count_proof(
+    camera: _CameraPlan,
+    *,
+    frame: Any,
+    clock: Any,
+    container_frame_count: Any,
+    frame_table_rows: int,
+    video_sha256: str,
+) -> dict[str, Any]:
+    """Declare what stands behind the frame count, and read the declaration back.
+
+    No detector has decoded this video. What the import established is that
+    three descriptions of it give one number: the container's frame count
+    (ffprobe's stream ``nb_frames``, the reading the inspection judged), the
+    data rows of the frame table, whose ids the clock loader found to be
+    exactly 0..n-1, and the frame domain record's count. That is declared in
+    one digest-stamped record on the frame domain's node
+    (``fisheye.shared.acquisition_frame_count_proof``); it is not a decoded
+    count and the record says so. The record is then read back through the
+    reader every consumer uses, against the published clock, so an import
+    never leaves a proof its own readers would refuse.
+    """
+
+    import zarr
+
+    from fisheye.shared.acquisition_frame_count_proof import (
+        ACQUISITION_FRAME_COUNT_PROOF_ATTR,
+        CONTAINER_FRAME_COUNT_FFPROBE_STREAM_NB_FRAMES,
+        AcquisitionFrameCountProofError,
+        acquisition_frame_count_proof_record,
+        require_declared_frame_count_proof,
+    )
+    from fisheye.shared.coordinate_record import stamp_and_bind_persisted_coordinate_record
+
+    node_path = frame.record_ref[1:].partition("@")[0]
+    root = zarr.open_group(str(camera.zarr_path), mode="r+", zarr_format=3, use_consolidated=False)
+    video = dict(root.attrs)["source_video_metadata"]
+    table = camera.file("frame_table").relative_path
+    try:
+        record = acquisition_frame_count_proof_record(
+            source_total_frames=frame.record.source_total_frames,
+            container_frame_count=container_frame_count,
+            frame_table_row_count=frame_table_rows,
+            frame_record_ref=frame.record_ref,
+            frame_record_sha256=frame.record_sha256,
+            source_video_locator=video.get("locator"),
+            source_video_fingerprint=video.get("file_fingerprint"),
+            source_video_sha256=video_sha256,
+            container_frame_count_method=CONTAINER_FRAME_COUNT_FFPROBE_STREAM_NB_FRAMES,
+            frame_table_relative_path=table,
+            frame_table_sha256=camera.frame_table_sha256,
+        )
+    except AcquisitionFrameCountProofError as exc:
+        raise IntakeRefused(
+            f"nothing stands behind the frame count of {camera.identity.recording_id}: {exc}",
+            code="external_frame_count_not_provable",
+        ) from exc
+    stamp_and_bind_persisted_coordinate_record(
+        root[node_path], record, attr_name=ACQUISITION_FRAME_COUNT_PROOF_ATTR
+    )
+    reread = zarr.open_group(str(camera.zarr_path), mode="r", zarr_format=3, use_consolidated=False)
+    try:
+        declared = require_declared_frame_count_proof(
+            reread[node_path],
+            recording_dir=camera.recording_dir,
+            frame_record_ref=frame.record_ref,
+            frame_record_sha256=frame.record_sha256,
+            video=dict(reread.attrs)["source_video_metadata"],
+            total_frames=video.get("total_frames"),
+            clock_row_count=clock.row_count,
+            clock_source_kind=clock.record["source"]["kind"],
+            clock_frame_table_sha256=clock.record["clock_semantic_evidence"]["frame_table"][
+                "sha256"
+            ],
+        )
+    except AcquisitionFrameCountProofError as exc:
+        raise RuntimeError(
+            f"the frame-count proof this import wrote does not read back: {exc}"
+        ) from exc
+    if declared["source_video_sha256"] != video_sha256:
+        raise RuntimeError("the frame-count proof read back names another video checksum")
+    return {
+        "proof": declared["proof"],
+        "record_sha256": declared["record_sha256"],
+        "attr": ACQUISITION_FRAME_COUNT_PROOF_ATTR,
+        "node": node_path,
+    }
 
 
 def _import_camera(
@@ -945,13 +1039,16 @@ def _import_camera(
         raise _source_changed("the store's frame table is not the one that was inspected")
     clock = publish_acquisition_frame_clock(root, source)
 
-    # Seam for the frame-count proof record: the one call that publishes
-    # ``acquisition_frame_count_proof`` goes here, before the record and the
-    # receipt. It is not part of this step (design rollout).
+    # Before the record and the receipt, so that the receipt binds it.
+    frame_count_proof = _publish_frame_count_proof(
+        camera, frame=frame, clock=clock,
+        container_frame_count=measured["probed"].get("total_frames"),
+        frame_table_rows=rows, video_sha256=files["video"]["sha256"],
+    )
 
     record = _record(
         camera, profile, delivery_record=delivery_record, files=files, measured=measured,
-        clock=clock, authority=authority,
+        clock=clock, authority=authority, frame_count_proof=frame_count_proof,
     )
     root = zarr.open_group(str(camera.zarr_path), mode="r+", zarr_format=3, use_consolidated=False)
     root.attrs[RECORD_ATTR] = record

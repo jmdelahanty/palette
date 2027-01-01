@@ -476,7 +476,7 @@ def test_every_fact_the_producer_does_not_write_is_stored_as_missing(tmp_path) -
                  "orange_session_id", "zebrobot_subject_reference", "data_origin"):
         assert name not in attrs and name not in _manifest(recording), name
     assert record["not_done_by_this_import"] == [
-        "registry_row_and_registration", "frame_count_proof_record", "dish_geometry",
+        "registry_row_and_registration", "dish_geometry",
         "any_behavior_run", "metazebrobot_lookup_or_usage_link",
     ]
 
@@ -1129,16 +1129,36 @@ def test_the_store_root_is_named_and_must_be_a_scratch_recordings_folder(
     assert refused(link) == "external_store_root_is_a_link"
     assert refused(folder) == "external_store_root_not_under_recordings"
 
-    # The lab's store, and anything inside it, waits for rollout steps 4 and 5.
+    # A folder inside the lab's store is not a store root. (The constant is
+    # pointed at a folder under tmp_path: no test names the lab's real store.)
     lab = tmp_path / "lab" / "recordings"
     (lab / "inside").mkdir(parents=True)
     monkeypatch.setattr(delivery, "DEFAULT_DESTINATION_ROOT", lab)
-    assert refused(lab) == "external_import_into_the_lab_store_not_approved"
-    assert refused(lab / "inside") == "external_import_into_the_lab_store_not_approved"
+    assert refused(lab / "inside") == "external_store_root_inside_the_lab_store"
     assert sorted(path.name for path in folder.iterdir()) == [
         f"Cam{SERIAL}.mp4", f"Cam{SERIAL}_meta.csv",
     ]
     assert list(lab.rglob("*")) == [lab / "inside"] and not (tmp_path / "runs").exists()
+
+
+def test_the_lab_store_itself_takes_an_external_import(tmp_path, monkeypatch) -> None:
+    """The first-import step: the store the sealed route writes to is a store
+    root for this route too. The constant is pointed at a folder under
+    tmp_path; no test names the lab's real store."""
+
+    lab = tmp_path / "lab" / "recordings"
+    lab.mkdir(parents=True)
+    monkeypatch.setattr(delivery, "DEFAULT_DESTINATION_ROOT", lab)
+    folder = _folder(tmp_path)
+    result = import_external(
+        folder, PROFILE, store_root=lab, run_dir=tmp_path / "runs" / "lab",
+        probe_video=_probe(), measure_chroma=_neutral,
+    )
+    recording, document = _one(result), result.to_json()
+    assert document["status"] == "imported" and document["store_root"] == str(lab)
+    assert Path(recording["recording_dir"]).parent == lab
+    assert list(folder.iterdir()) == []
+    assert verify_external_import(recording["zarr_path"])["files_checked_by"] == "sha256"
 
 
 def test_the_source_and_the_run_directory_must_lie_outside_the_store(tmp_path) -> None:
@@ -1537,12 +1557,16 @@ def test_the_store_the_environment_names_for_the_sealed_route_is_the_lab_store_t
     named = tmp_path / "named_by_the_environment" / "recordings"
     (named / "inside").mkdir(parents=True)
     monkeypatch.setenv("PALETTE_RECORDINGS_ROOT", str(named))
-    for store_root in (named, named / "inside"):
-        with pytest.raises(IntakeRefused) as caught:
-            import_external(folder, PROFILE, store_root=store_root, run_dir=tmp_path / "runs" / "x",
-                            probe_video=_probe(), measure_chroma=_neutral)
-        assert caught.value.code == "external_import_into_the_lab_store_not_approved"
+    with pytest.raises(IntakeRefused) as caught:
+        import_external(folder, PROFILE, store_root=named / "inside",
+                        run_dir=tmp_path / "runs" / "x",
+                        probe_video=_probe(), measure_chroma=_neutral)
+    assert caught.value.code == "external_store_root_inside_the_lab_store"
     assert list(named.rglob("*")) == [named / "inside"] and not (tmp_path / "runs").exists()
+    # The named store itself is a store root.
+    result = import_external(folder, PROFILE, store_root=named, run_dir=tmp_path / "runs" / "y",
+                             probe_video=_probe(), measure_chroma=_neutral)
+    assert result.to_json()["status"] == "imported"
 
 
 def test_a_source_file_with_another_hard_link_is_refused(tmp_path) -> None:
@@ -1751,6 +1775,56 @@ def test_a_manifest_whose_minting_block_is_not_the_root_s_no_longer_verifies(tmp
         ExternalImportVerificationError, match="manifest/root session_id_minting conflict"
     ):
         verify_external_import(recording["zarr_path"])
+
+
+def test_the_import_declares_its_frame_count_proof_and_the_record_names_it(tmp_path) -> None:
+    from fisheye.shared.acquisition_frame_count_proof import (
+        ACQUISITION_FRAME_COUNT_PROOF_ATTR,
+        PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS,
+    )
+
+    recording = _imported(tmp_path)
+    root = _root(recording)
+    named = dict(root.attrs)[RECORD_ATTR]["frame_count_proof"]
+    assert named == {
+        "proof": PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS,
+        "record_sha256": dict(root[named["node"]].attrs)[
+            f"{ACQUISITION_FRAME_COUNT_PROOF_ATTR}_sha256"
+        ],
+        "attr": ACQUISITION_FRAME_COUNT_PROOF_ATTR,
+        "node": f"analysis/acquisition_camera_frames/{SERIAL}",
+    }
+    proof = dict(root[named["node"]].attrs)[ACQUISITION_FRAME_COUNT_PROOF_ATTR]
+    assert proof["decoded_count"] is False
+    assert proof["container_frame_count"] == {"value": ROWS, "method": "ffprobe_stream_nb_frames"}
+    assert proof["frame_table"]["row_count"] == ROWS == proof["source_total_frames"]
+    # The consolidated view, which published readers use, carries it too.
+    published = zarr.open_group(recording["zarr_path"], mode="r", use_consolidated=True)
+    assert dict(published[named["node"]].attrs)[ACQUISITION_FRAME_COUNT_PROOF_ATTR] == proof
+
+
+def test_a_frame_count_that_cannot_be_declared_is_refused_and_gets_no_receipt(
+    tmp_path, monkeypatch
+) -> None:
+    from fisheye.shared import acquisition_frame_count_proof as proof_module
+
+    def refuse(**_arguments):
+        raise proof_module.AcquisitionFrameCountProofError("the counts are not one number")
+
+    monkeypatch.setattr(proof_module, "acquisition_frame_count_proof_record", refuse)
+    folder = _folder(tmp_path)
+    before = _source_state(folder)
+    with pytest.raises(IntakeRefused, match="the counts are not one number") as caught:
+        _run(tmp_path, folder)
+    assert caught.value.code == "external_frame_count_not_provable"
+    (recording_dir,) = _recording_dirs(_store(tmp_path))
+    (zarr_path,) = (recording_dir / "zarr").glob("*_analysis.zarr")
+    assert list(recording_import_receipt_paths(zarr_path)) == []
+    assert RECORD_ATTR not in dict(
+        zarr.open_group(str(zarr_path), mode="r", use_consolidated=False).attrs
+    )
+    after = _source_state(folder)
+    assert sorted(after) == sorted(before)
 
 
 def test_no_module_outside_the_intake_package_names_the_external_importer() -> None:

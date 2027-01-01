@@ -948,12 +948,12 @@ def test_the_module_reads_neither_the_clock_nor_the_intake() -> None:
     assert not hasattr(proof_module, "resolve_acquisition_frame_clock")
 
 
-def test_nothing_in_src_builds_the_record_yet() -> None:
+def test_one_file_in_src_builds_the_record() -> None:
     """One writer: the intake that admits the recording.
 
-    Today nothing on main builds the record: the intake's writer is not merged.
-    When it lands, it is the one file this list names; any other file here is a
-    second writer and needs the grammar's owner to agree.
+    The external importer is that writer, and the one file this list names.
+    Any other file here is a second writer and needs the grammar's owner to
+    agree.
     """
 
     assert SRC.name == "src" and (SRC / "fisheye" / "shared").is_dir()
@@ -963,4 +963,4 @@ def test_nothing_in_src_builds_the_record_yet() -> None:
         if path != Path(proof_module.__file__).resolve()
         and "acquisition_frame_count_proof_record" in path.read_text(encoding="utf-8")
     )
-    assert builders == []
+    assert builders == ["fisheye/intake/external_import.py"]
