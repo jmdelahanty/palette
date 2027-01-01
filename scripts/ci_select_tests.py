@@ -414,10 +414,13 @@ def _stem_needles(path: str) -> list[str]:
 
 def _module_needles(path: str) -> list[str]:
     module = _module_name(path)
-    if not module or PurePosixPath(path).name == "__init__.py":
-        # A package is found through its importers; its directory name is
-        # too often an ordinary word.
+    if not module:
         return []
+    if PurePosixPath(path).name == "__init__.py":
+        # A package is found through its importers and by its dotted name
+        # (``python -m fisheye.intake`` in a subprocess); its directory name
+        # alone is too often an ordinary word.
+        return [module] if "." in module else []
     return [module.split(".")[-1]]
 
 

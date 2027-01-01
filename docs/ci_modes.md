@@ -42,7 +42,7 @@ A green `ci-fast` is also what admits a pull request into a batch branch.
 |---|---|---|
 | Measured, guards only (probe #727, docs-only change) | 9.5 min wall; `ci mode` 22 s; 3 parts of about 8 min each | |
 | Measured (#726's own run) | | 35.6 min wall |
-| Estimated from the duration baseline, 22 recent pull requests replayed | median 11.6 min, worst 19.1 min | |
+| Estimated from the duration baseline, 22 recent pull requests replayed | median 11.6 min, worst 19.7 min | |
 
 The estimates assume no waiting for runners, 142 s of setup per test job and
 part times from `scripts/ci_pytest_duration_baseline.json`. For the docs-only
@@ -108,7 +108,9 @@ Further rules, each for a case that was missed before it existed:
 
 - a changed test file also selects the test files that import from it;
 - a changed `__init__.py` selects the tests that import anything in its
-  package, and is not matched by its directory name as a word;
+  package or name the package by its dotted path (`fisheye.intake`); it is
+  not matched by its directory name alone, which is too often an ordinary
+  word;
 - Python under `apps/`, `workflows/`, `tools/`, `playgrounds/` and the like is
   indexed like source: tests that import it, or that name a script which
   imports it, are selected;

@@ -61,6 +61,7 @@ FILES = {
     "tests/unit/test_widget.py": "from apps.viewer.widget import W\n",
     "tests/unit/test_panel.py": "import apps.viewer.panel\n",
     "tests/unit/test_says_viewer.py": "WORD = 'viewer'\n",
+    "tests/unit/test_runs_viewer.py": "CMD = ['python', '-m', 'apps.viewer']\n",
     # A scratch folder that tests put on sys.path.
     "playgrounds/heart_scripts/_common.py": "X = 1\n",
     "playgrounds/heart_scripts/measure.py": "from _common import X\n",
@@ -298,6 +299,7 @@ def test_package_init_outside_src_selects_tests_of_the_package(repo: Path) -> No
     assert _selected(repo, "apps/viewer/__init__.py") == {
         "test_widget.py",
         "test_panel.py",
+        "test_runs_viewer.py",  # names the package by its dotted path
     }
     assert _selected(repo, "apps/viewer/widget.py") == {
         "test_widget.py",
