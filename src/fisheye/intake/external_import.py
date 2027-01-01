@@ -84,6 +84,7 @@ from fisheye.shared.json_safety import write_json_atomic
 from fisheye.shared.recording_import_receipt import (
     EXTERNAL_RECORDING_IMPORT_PRODUCER_ID,
     RecordingImportReceipt,
+    RecordingImportReceiptError,
     publish_recording_import_receipt,
     recording_import_receipt_paths,
 )
@@ -1159,6 +1160,7 @@ def verify_external_import(zarr_path: Path | str, *, hash_files: bool = True) ->
         "producer_git_sha": receipt.producer_git_sha,
         "external_intake_record_sha256": receipt.config_sha256,
         "video_sha256": record["files"]["video"]["sha256"],
+        "delivery": record["delivery"],
         "files": record["files"],
         "files_checked_by": "sha256" if hash_files else "size_and_modification_time",
     }
@@ -1230,12 +1232,18 @@ def _require_one_name_per_store_file(verified: Mapping[str, Any]) -> None:
     )
     if named_twice:
         raise IntakeRefused(
-            f"{verified['recording_id']} is imported and its store files "
-            f"{', '.join(named_twice)} still have another name outside the store: a hard "
-            "link was made during the import; remove it. register-external refuses the "
-            "recording until each store file has one name",
+            f"{verified['recording_id']} IS imported (its receipt is written and its source "
+            f"names are retired), and its store files {', '.join(named_twice)} still have "
+            "another name outside the store: a hard link was made during the import. Do "
+            "not run import-external for it again (its folder is empty now and no longer "
+            "fits the profile): remove the other name, then run register-external, which "
+            "refuses the recording until each store file has one name",
             code="external_source_has_another_hard_link",
-            details={"files": named_twice},
+            details={
+                "files": named_twice,
+                "recording_imported": True,
+                "recording_id": verified["recording_id"],
+            },
         )
 
 
@@ -1279,21 +1287,27 @@ def _finish_interrupted_retirement(
     Called when the folder does not fit the profile. A name is retired only
     when it is the store's own file (the same inode) of a recording that has
     its receipt, carries the name the import recorded for it, and the
-    recording verifies with every file read in full. Anything else in the
-    folder is left as it is.
+    recording verifies with every file read in full; and only when the folder
+    is the one folder the import recorded for all the recordings named in it
+    (one delivery, and its recorded folder name). A folder that holds such
+    names and is not that folder is refused and nothing is removed. Anything
+    else in the folder is left as it is.
     """
 
     from fisheye.intake.importing import _Status
     from fisheye.utils.organize_transfer_recordings import _retire_source_file
 
     leftovers = _leftover_source_names(folder, store)
+    # A store folder without a readable receipt is not an import of this
+    # route; a name of one of its files is left as it is, like any other name.
     zarrs = {
-        recording_dir: recording_dir / "zarr" / f"{recording_dir.name}_analysis.zarr"
+        recording_dir: zarr_path
         for recording_dir in leftovers
+        if _has_readable_receipt(
+            zarr_path := recording_dir / "zarr" / f"{recording_dir.name}_analysis.zarr"
+        )
     }
-    if not zarrs or not all(
-        path.is_dir() and recording_import_receipt_paths(path) for path in zarrs.values()
-    ):
+    if not zarrs:
         return None
     selected_run, selected_status = _validated_outputs(folder, store, run_dir, status_path)
     code = _clean_checkout()
@@ -1313,10 +1327,14 @@ def _finish_interrupted_retirement(
         memo = job.enter_context(digest_memo())
         try:
             verifiers, recordings = [], []
-            for recording_dir, zarr_path in sorted(zarrs.items()):
-                # The recording id names the lock; it is read before the lock
-                # and the recording is verified in full under it.
-                named = _verified_in_store(zarr_path, hash_files=False)
+            # The recording id names the lock; it is read before the lock
+            # and the recording is verified in full under it.
+            cheaply = {
+                recording_dir: _verified_in_store(zarr_path, hash_files=False)
+                for recording_dir, zarr_path in sorted(zarrs.items())
+            }
+            _require_the_delivered_folder(folder, leftovers, cheaply)
+            for recording_dir, named in cheaply.items():
                 try:
                     verify, _descriptor = job.enter_context(
                         claim(
@@ -1338,9 +1356,9 @@ def _finish_interrupted_retirement(
                 verifiers.append(verify)
             selected_run.mkdir(parents=True, exist_ok=False)
             status = _Status(selected_status, payload)
-            plans = []
+            plans, fully = [], {}
             for recording_dir, zarr_path in sorted(zarrs.items()):
-                proof = _verified_in_store(zarr_path, hash_files=True)
+                proof = fully[recording_dir] = _verified_in_store(zarr_path, hash_files=True)
                 by_path = {
                     stored["relative_path"]: stored
                     for stored in proof["files"].values()
@@ -1367,6 +1385,7 @@ def _finish_interrupted_retirement(
                         )
                     )
                 plans.append((proof, retire))
+            _require_the_delivered_folder(folder, leftovers, fully)
             for verify in verifiers:
                 verify()
             for _proof, retire in plans:
@@ -1425,6 +1444,51 @@ def _finish_interrupted_retirement(
                 except Exception as status_exc:
                     print(f"Status not written: {status_exc}", file=sys.stderr)
             raise
+
+
+def _has_readable_receipt(zarr_path: Path) -> bool:
+    try:
+        return zarr_path.is_dir() and bool(recording_import_receipt_paths(zarr_path))
+    except RecordingImportReceiptError:
+        return False
+
+
+def _require_the_delivered_folder(
+    folder: Path,
+    leftovers: Mapping[Path, list[tuple[Path, Path]]],
+    verified: Mapping[Path, Mapping[str, Any]],
+) -> None:
+    """Refuse unless ``folder`` is the one folder these recordings came in.
+
+    The finishing step removes names, so it acts only on the folder an
+    import recorded: every recording named there must be of one delivery,
+    and that delivery's recorded folder name must be this folder's. A second
+    name someone made elsewhere on purpose is never removed.
+    """
+
+    deliveries = {proof["delivery"]["delivery_id"] for proof in verified.values()}
+    recorded = sorted({proof["delivery"]["source_folder_name"] for proof in verified.values()})
+    if len(deliveries) == 1 and recorded == [folder.name]:
+        return
+    names = sorted(
+        source.name for recording_dir in verified for source, _file in leftovers[recording_dir]
+    )
+    recording_ids = sorted(proof["recording_id"] for proof in verified.values())
+    raise IntakeRefused(
+        f"{folder} holds other names ({', '.join(names)}) of store files of "
+        f"{', '.join(recording_ids)}, and it is not the one folder they were delivered in "
+        f"(recorded folder name: {', '.join(recorded)}; deliveries: {len(deliveries)}). "
+        "Nothing was removed. If this is the delivered folder under a new name, give it "
+        "its recorded name back and run again. Otherwise remove these names by hand if "
+        "they are not wanted: register-external refuses a recording whose store file "
+        "has a second name",
+        code="external_folder_is_not_the_delivered_folder",
+        details={
+            "names": names,
+            "recording_ids": recording_ids,
+            "recorded_source_folder_names": recorded,
+        },
+    )
 
 
 def _verified_in_store(zarr_path: Path, *, hash_files: bool) -> dict[str, Any]:

@@ -2178,7 +2178,15 @@ def test_a_name_made_after_the_receipt_is_found_after_the_retirement(
     monkeypatch.setattr(external, "publish_recording_import_receipt", publish_then_link)
     refusal = _refusal(tmp_path, folder)
     assert refusal.code == "external_source_has_another_hard_link"
-    assert refusal.details == {"files": [f"cams/{name}"]}
+    (recording_dir,) = _recording_dirs(_store(tmp_path))
+    (zarr_path,) = (recording_dir / "zarr").glob("*_analysis.zarr")
+    # The refusal says so itself: this exit 65 is of an imported recording.
+    assert refusal.details == {
+        "files": [f"cams/{name}"],
+        "recording_imported": True,
+        "recording_id": verify_external_import(zarr_path, hash_files=False)["recording_id"],
+    }
+    assert "IS imported" in str(refusal) and "then run register-external" in str(refusal)
     # The recording is imported and its source names are retired.
     assert list(folder.iterdir()) == []
     (recording_dir,) = _recording_dirs(_store(tmp_path))
@@ -2215,3 +2223,198 @@ def test_a_replay_reads_in_full_when_any_source_name_is_still_a_store_file(
     assert recording["files_checked_by"] == "sha256"
     assert recording["source_names_left"] == [video.name]
     assert f"Cam{SERIAL}_meta.csv" in recording["source_names_retired"]
+
+
+# ------------------------------------------------------------ the finishing step removes names
+
+
+def _link_into(folder: Path, store_file: Path, name: str | None = None) -> Path:
+    folder.mkdir(exist_ok=True)
+    os.link(store_file, folder / (name or store_file.name))
+    return folder / (name or store_file.name)
+
+
+def test_a_folder_that_was_not_the_delivery_keeps_its_name_of_a_store_file(tmp_path) -> None:
+    """Found in review: a second name kept on purpose in another folder was
+    removed, because the finishing step never asked whether the folder was
+    the delivered one."""
+
+    recording = _one(_run(tmp_path, _folder(tmp_path)))
+    stored = Path(recording["recording_dir"]) / "cams" / f"Cam{SERIAL}.mp4"
+    other = tmp_path / "kept_on_purpose"
+    _link_into(other, stored)
+    (other / "notes.txt").write_text("why this name exists\n")
+    before = _source_state(other)
+
+    refusal = _refusal(tmp_path, other, attempt="a2")
+    assert refusal.code == "external_folder_is_not_the_delivered_folder"
+    assert refusal.details == {
+        "names": [f"Cam{SERIAL}.mp4"],
+        "recording_ids": [recording["recording_id"]],
+        "recorded_source_folder_names": ["2026_11_11_18_05_57"],
+    }
+    assert "Nothing was removed" in str(refusal)
+    assert _source_state(other) == before and stored.stat().st_nlink == 2
+    assert not (tmp_path / "runs" / "a2").exists()
+
+
+def test_names_of_two_deliveries_in_one_folder_are_not_retired(tmp_path) -> None:
+    """Both deliveries came in a folder of this name; the folder is still not
+    the one folder of one delivery."""
+
+    folders, stored = [], []
+    for parent, serial in (("p1", SERIAL), ("p2", OTHER_SERIAL)):
+        (tmp_path / parent).mkdir()
+        folder = _folder(tmp_path / parent, serials=(serial,))
+        recording = _one(_run(tmp_path, folder, attempt=parent))
+        folders.append(folder)
+        stored.append(Path(recording["recording_dir"]) / "cams" / f"Cam{serial}.mp4")
+    assert folders[0].name == folders[1].name and list(folders[0].iterdir()) == []
+    for store_file in stored:
+        _link_into(folders[0], store_file)
+    before = _source_state(folders[0])
+
+    refusal = _refusal(tmp_path, folders[0], attempt="a3")
+    assert refusal.code == "external_folder_is_not_the_delivered_folder"
+    assert refusal.details["names"] == [f"Cam{SERIAL}.mp4", f"Cam{OTHER_SERIAL}.mp4"]
+    assert refusal.details["recorded_source_folder_names"] == [folders[0].name]
+    assert _source_state(folders[0]) == before
+    assert [path.stat().st_nlink for path in stored] == [2, 2]
+
+
+def test_a_delivered_folder_under_a_new_name_is_finished_once_it_has_its_name_back(
+    tmp_path, monkeypatch
+) -> None:
+    folder = _stopped_between_two_retirements(tmp_path, monkeypatch)
+    left = sorted(path.name for path in folder.iterdir())
+    renamed = folder.rename(tmp_path / "renamed_by_hand")
+    refusal = _refusal(tmp_path, renamed, attempt="a2")
+    assert refusal.code == "external_folder_is_not_the_delivered_folder"
+    assert sorted(path.name for path in renamed.iterdir()) == left
+    recording = _one(_run(tmp_path, renamed.rename(folder), attempt="a3"))
+    assert recording["source_names_retired"] == left and list(folder.iterdir()) == []
+
+
+def _store_folder_without_a_receipt(store: Path) -> Path:
+    name = f"external_session_{'0' * 64}_Cam{SERIAL}"
+    (store / name / "cams").mkdir(parents=True)
+    (store / name / "zarr" / f"{name}_analysis.zarr").mkdir(parents=True)
+    stored = store / name / "cams" / f"Cam{SERIAL}.mp4"
+    stored.write_bytes(b"a file of a folder that is no import")
+    return stored
+
+
+@pytest.mark.parametrize(
+    "under_imports", [None, "junk.txt", f"{'0' * 64}.json"], ids=["none", "junk", "empty_receipt"]
+)
+def test_a_name_of_a_store_folder_without_a_receipt_is_not_a_leftover(
+    tmp_path, under_imports
+) -> None:
+    """Found in review: anything under ``.imports`` of such a folder turned
+    the refusal into a fault."""
+
+    stored = _store_folder_without_a_receipt(_store(tmp_path))
+    if under_imports is not None:
+        imports = stored.parent.parent / "zarr" / f"{stored.parent.parent.name}_analysis.zarr" / ".imports"
+        imports.mkdir()
+        (imports / under_imports).write_text("{}")
+    other = tmp_path / "other"
+    _link_into(other, stored)
+    refusal = _refusal(tmp_path, other, attempt="a2")
+    assert refusal.code == "external_folder_does_not_fit_profile"
+    assert (other / stored.name).stat().st_nlink == 2
+    assert not (tmp_path / "runs" / "a2").exists()
+
+
+def test_a_name_of_a_folder_without_a_receipt_does_not_stop_a_true_leftover(
+    tmp_path, monkeypatch
+) -> None:
+    folder = _stopped_between_two_retirements(tmp_path, monkeypatch)
+    left = sorted(path.name for path in folder.iterdir())
+    stored = _store_folder_without_a_receipt(_store(tmp_path))
+    imports = stored.parent.parent / "zarr" / f"{stored.parent.parent.name}_analysis.zarr" / ".imports"
+    imports.mkdir()
+    (imports / "junk.txt").write_text("{}")
+    _link_into(folder, stored, "a_name_of_something_else.bin")
+
+    result = _run(tmp_path, folder, attempt="a2")
+    assert _one(result)["source_names_retired"] == left
+    assert result.to_json()["names_left_in_source"] == ["a_name_of_something_else.bin"]
+    assert stored.stat().st_nlink == 2
+
+
+def test_only_external_recordings_are_searched_for_leftover_names(tmp_path) -> None:
+    """The search is by folder name: a sealed recording's files are never
+    candidates, whatever else is true of them."""
+
+    store = _store(tmp_path)
+    folder = tmp_path / "delivered"
+    external_dir, sealed_dir = store / "external_session_x_Cam1", store / "20261111_lab_Cam1"
+    for recording_dir in (external_dir, sealed_dir):
+        (recording_dir / "cams").mkdir(parents=True)
+        (recording_dir / "cams" / "video.mp4").write_bytes(recording_dir.name.encode())
+        _link_into(folder, recording_dir / "cams" / "video.mp4", f"{recording_dir.name}.mp4")
+    assert external._leftover_source_names(folder, store) == {
+        external_dir: [(folder / f"{external_dir.name}.mp4", external_dir / "cams" / "video.mp4")]
+    }
+
+
+def _lock_plan_of(recording_dir: Path) -> dict[str, str]:
+    (zarr_path,) = (recording_dir / "zarr").glob("*_analysis.zarr")
+    recording_id = verify_external_import(zarr_path, hash_files=False)["recording_id"]
+    return {
+        "destination_root": str(recording_dir.parent),
+        "snapshot_id": "sha256:" + recording_id.rsplit("_", 1)[-1],
+    }
+
+
+def test_a_half_retired_folder_is_not_finished_while_its_recording_is_held(
+    tmp_path, monkeypatch
+) -> None:
+    folder = _stopped_between_two_retirements(tmp_path, monkeypatch)
+    (recording_dir,) = _recording_dirs(_store(tmp_path))
+    left = sorted(path.name for path in folder.iterdir())
+    with claim(_lock_plan_of(recording_dir), kind=EXTERNAL_IMPORT_LOCK_KIND):
+        with pytest.raises(IntakeHeld):
+            _run(tmp_path, folder, attempt="a2")
+        assert sorted(path.name for path in folder.iterdir()) == left
+        assert not (tmp_path / "runs" / "a2").exists()
+    assert _one(_run(tmp_path, folder, attempt="a3"))["source_names_retired"] == left
+
+
+def test_a_lock_lost_before_the_finishing_step_retires_no_name(tmp_path, monkeypatch) -> None:
+    from contextlib import contextmanager
+
+    folder = _stopped_between_two_retirements(tmp_path, monkeypatch)
+    left = sorted(path.name for path in folder.iterdir())
+
+    @contextmanager
+    def claim_already_lost(plan, *, kind):
+        with claim(plan, kind=kind) as (_verify, descriptor):
+
+            def lost() -> None:
+                raise RuntimeError("the intake lock is no longer this job's")
+
+            yield lost, descriptor
+
+    monkeypatch.setattr(external, "claim", claim_already_lost)
+    with pytest.raises(RuntimeError, match="no longer this job's"):
+        _run(tmp_path, folder, attempt="a2")
+    assert sorted(path.name for path in folder.iterdir()) == left
+
+
+def test_the_finishing_step_reports_a_store_file_that_still_has_another_name(
+    tmp_path, monkeypatch
+) -> None:
+    folder = _stopped_between_two_retirements(tmp_path, monkeypatch)
+    (recording_dir,) = _recording_dirs(_store(tmp_path))
+    left = {path.name for path in folder.iterdir()}
+    (retired,) = {f"Cam{SERIAL}.mp4", f"Cam{SERIAL}_meta.csv"} - left
+    os.link(recording_dir / "cams" / retired, tmp_path / "a_name_elsewhere")
+
+    refusal = _refusal(tmp_path, folder, attempt="a2")
+    assert refusal.code == "external_source_has_another_hard_link"
+    assert refusal.details["files"] == [f"cams/{retired}"]
+    assert refusal.details["recording_imported"] is True
+    # Its own leftover names are retired; the name elsewhere is not its to remove.
+    assert list(folder.iterdir()) == [] and (tmp_path / "a_name_elsewhere").exists()
