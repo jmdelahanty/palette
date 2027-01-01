@@ -41,6 +41,7 @@ from fisheye.utils.import_sampled_training_pynvvc import (
     DECODE_MODE_SEQUENTIAL,
     DECODE_MODES,
     EXACT_SEEK_DECODE_RECORD_SCHEMA_ID,
+    EXACT_SEEK_RETURNED_FRAME_PTS_CHECKS,
     SampledTrainingImportResult,
     import_sampled_training_pynvvc,
 )
@@ -289,6 +290,11 @@ def _validate_decode_mode_record(raw_attrs: Any, *, row_count: int) -> None:
         raise ValueError(
             "A base decoded by exact seek must carry raw_video/exact_seek_decode "
             "with one seek per stored frame."
+        )
+    if record.get("returned_frame_pts_check") not in EXACT_SEEK_RETURNED_FRAME_PTS_CHECKS:
+        raise ValueError(
+            "raw_video/exact_seek_decode must name the check that tied every "
+            "returned picture to its frame (returned_frame_pts_check)."
         )
 
 

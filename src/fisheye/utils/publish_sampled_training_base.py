@@ -51,8 +51,9 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "each selected frame from its preceding keyframe; much faster for "
             "a sparse sample of a long video, stores the same pixels, and "
             "refuses a video it cannot prove frame numbers for (B-frames, "
-            "variable frame rate, a keyframe interval over the seek limit) "
-            "instead of falling back."
+            "variable frame rate, a selected frame more than 252 frames after "
+            "its keyframe) and a decoder whose pictures do not report their "
+            "own frame's time, instead of falling back."
         ),
     )
     return parser.parse_args(argv)

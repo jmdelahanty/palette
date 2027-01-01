@@ -32,6 +32,8 @@ from fisheye.shared.pynvvc_exact_seek import (
     EXACT_SEEK_DEFAULT_MAX_PACKETS_PER_SEEK,
     EXACT_SEEK_FRAME_INDEX_CHECK,
     EXACT_SEEK_FRAME_PROOF,
+    EXACT_SEEK_NATIVE_DECODER_LATENCY_PACKETS,
+    EXACT_SEEK_RETURNED_FRAME_PTS_CHECK,
     ExactSeekError,
     ExactSeekFrameExpectation,
     PynvvcExactSeekSource,
@@ -85,6 +87,8 @@ DECODE_MODE_EXACT_SEEK = "exact_seek"
 DECODE_MODES = (DECODE_MODE_SEQUENTIAL, DECODE_MODE_EXACT_SEEK)
 EXACT_SEEK_DECODE_RECORD_SCHEMA_ID = "palette.sampled_training_exact_seek_decode"
 EXACT_SEEK_DECODE_RECORD_SCHEMA_VERSION = 1
+# The returned-picture checks a published exact-seek base may name.
+EXACT_SEEK_RETURNED_FRAME_PTS_CHECKS = (EXACT_SEEK_RETURNED_FRAME_PTS_CHECK,)
 
 
 class ExactSeekDecodeRefused(ValueError):
@@ -104,7 +108,14 @@ def _plan_exact_seek(
     """Check from the MP4 index that seeking reaches the frames sequential order names.
 
     Reads only the container index, so a video that cannot be read this way is
-    refused before a decoder opens or any store path exists.
+    refused before a decoder opens or any store path exists. That includes a
+    selected frame too far from its keyframe: the distance is held to the
+    packet limit less the packets reserved for the decoder's documented
+    latency (``EXACT_SEEK_NATIVE_DECODER_LATENCY_PACKETS``), so only a decoder
+    that holds frames longer than documented can still meet the limit during
+    the decode. A track with no sync-sample table is planned as every frame a
+    keyframe (the MP4 rule); whether such a stream really is all intra-coded
+    is not checked here.
     """
 
     try:
@@ -118,6 +129,9 @@ def _plan_exact_seek(
             sample_count=index.sample_count,
             uniform_sample_delta=index.uniform_sample_delta,
             max_packets_per_seek=int(max_packets_per_seek),
+            reserved_latency_packets=EXACT_SEEK_NATIVE_DECODER_LATENCY_PACKETS,
+            # An identity edit shorter than the track trims its tail.
+            presentation_end_pts=index.edit_end_pts,
         )
     except (ValueError, ExactSeekError) as exc:
         raise _refuse_exact_seek(video_path, exc) from exc
@@ -621,7 +635,13 @@ def import_sampled_training_pynvvc(
     decodes each selected frame from its preceding keyframe with
     ``fisheye.shared.pynvvc_exact_seek``; it stores the same Y plane, refuses a
     video it cannot prove frame numbers for rather than falling back, and
-    records the mode and the seek facts on ``raw_video``.
+    records the mode and the seek facts on ``raw_video``. Every picture the
+    decoder returns must itself report the presentation time of the frame it
+    is stored as; a decoder that gives another time, or none, is refused.
+
+    Sequential mode numbers frames by the order the decoder returns them and
+    does not read their times. That is its long-standing contract and is not
+    changed here.
     """
 
     if (frame_step is None) == (frame_list is None):
@@ -897,8 +917,13 @@ def import_sampled_training_pynvvc(
                             ),
                             max_packets_per_seek=max_packets_per_seek,
                             flush_at_end_of_stream=True,
+                            # The returned picture must say it is this
+                            # frame's: its own time, not its place in line.
+                            require_returned_frame_pts=True,
                         )
-                        check_exact_seek_proof(expectation, proof)
+                        check_exact_seek_proof(
+                            expectation, proof, require_returned_frame_pts=True
+                        )
                     except ExactSeekError as exc:
                         raise _refuse_exact_seek(video_path, exc) from exc
                     seek_proofs.append(proof)
@@ -947,8 +972,14 @@ def import_sampled_training_pynvvc(
                         "decoder_version": EXACT_SEEK_DECODER_VERSION,
                         "exact_frame_proof": EXACT_SEEK_FRAME_PROOF,
                         "frame_index_check": EXACT_SEEK_FRAME_INDEX_CHECK,
+                        "returned_frame_pts_check": (
+                            EXACT_SEEK_RETURNED_FRAME_PTS_CHECK
+                        ),
                         "decoder_per_frame": "new_decoder_for_every_frame",
                         "max_packets_per_seek": int(max_packets_per_seek),
+                        "decoder_latency_packets_reserved": (
+                            EXACT_SEEK_NATIVE_DECODER_LATENCY_PACKETS
+                        ),
                         "seek_count": len(seek_proofs),
                         "packets_decoded_total": int(sum(packets)),
                         "packets_decoded_max_for_one_frame": int(max(packets)),
