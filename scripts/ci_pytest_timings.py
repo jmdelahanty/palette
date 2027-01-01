@@ -6,7 +6,10 @@ baseline was recorded keeps that runtime (see ``recorded_duration_seconds``);
 only a file with no entry falls back to the source-size proxy, and no proxy
 predicts those well, so refresh the baseline when ``--report`` shows many.
 
-Refresh from the newest successful CI runs (needs an authenticated ``gh``)::
+Refresh from the newest successful CI runs (needs an authenticated ``gh``).
+Only full runs succeed and upload shard timings (docs/ci_modes.md): a fast
+per-pull-request run skips the shards and ends with ``ci-required`` failing,
+so it is never picked up here::
 
     scripts/py scripts/ci_pytest_timings.py --latest-successful-runs 6 \
         --skip-missing --source-ref "$(git rev-parse HEAD)" \

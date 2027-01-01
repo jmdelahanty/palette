@@ -1,0 +1,104 @@
+# CI modes: the fast per-pull-request run and the full run
+
+`.github/workflows/ci.yml` runs in one of two modes. The first job, `ci mode`,
+decides which, and prints the reason in its log.
+
+| | Fast | Full |
+|---|---|---|
+| When | An ordinary pull request | A merge-queue batch branch, a pull request labelled `ci-full`, a pull request that changes CI or test infrastructure, a manual run |
+| Static checks (generated artifacts, import boundaries, file-size ratchet, zarr open modes, observed metadata literals, contract freshness) | run | run |
+| Package build and collection of the whole test suite | run | run |
+| Tests | the guard tests plus the tests related to the changed files, in 1 to 8 `fast tests (part N)` jobs | all 16 `non-gpu tests (shard N)` jobs |
+| `ci-fast` | green when everything above passed | skipped |
+| `ci-required` | **fails on purpose** | green when every job passed |
+| Merge evidence | **no** | yes, on the exact commit it ran on |
+
+## What a fast run means
+
+A green `ci-fast` says the change is ready for review. It does not say the
+change can be merged: most of the suite did not run. `ci-required` fails in a
+fast run with this line, so that nothing reads a fast run as a full one:
+
+    ci-required: FAIL: fast run: this is not merge evidence; merge goes through a batch branch or the ci-full label
+
+A fast pull request therefore shows a red `ci-required` and 16 missing shard
+checks next to a green `ci-fast`. That is the expected picture. The `main`
+ruleset still requires `ci-required` and all 16 shards, so GitHub will not
+merge it.
+
+## How a change reaches main
+
+The merge queue builds a batch branch (`agent/palette/batch-*`) that contains
+the change, and the batch pull request gets the full run. Main takes only a
+commit whose exact tree passed that full run; `main-integration` checks this
+after the merge. When a batch fails, the failing member is removed and the
+batch is rebuilt.
+
+## Asking for a full run on one pull request
+
+Add the label `ci-full`, then push a commit or choose "Re-run all jobs" on the
+latest CI run. The mode job reads the labels when it runs, not when the pull
+request was opened. Remove the label to go back to fast runs.
+
+## When a pull request is full without being asked
+
+A pull request runs the full suite automatically when it changes:
+
+- anything under `.github/`;
+- `ci-constraints.txt`, `pyproject.toml`, `setup.py`, `setup.cfg`,
+  `pytest.ini`, `requirements-megabouts.txt`, `scripts/py`;
+- any `conftest.py`, any module a conftest loads through `pytest_plugins`,
+  any `tests/*.py` helper, any `tests/**/__init__.py`;
+- `scripts/ci_*` (the shard table, the gate, the selection script, the
+  duration baseline) or `tests/ci_guard_tests.txt`;
+- a file the selection script cannot relate to tests: an unknown top-level
+  path, a data or config file that no code or test names, a Python file it
+  cannot parse;
+- so much that the related tests are more than half of the suite.
+
+It is also full whenever the mode job cannot read the pull request's labels or
+changed files. Every doubt resolves to full.
+
+## What a fast run selects
+
+`scripts/ci_select_tests.py` owns the rule. For the files a pull request
+changes, it selects:
+
+- every changed test file;
+- for a changed module under `src/` or `scripts/`: the test files that import
+  it, that import a module which imports it (one level, which covers
+  re-exports and thin wrappers), or that contain its name;
+- for a changed test helper or fixture file: the tests that name it or its
+  fixture directory, else the tests in the same directory;
+- for a changed data or config file: the tests that name it, and the tests of
+  the modules that name it;
+- for a changed document: only the tests that name that document.
+
+It always adds the guard tests: the test files listed in
+`tests/ci_guard_tests.txt`, which walk or parse the repository and can
+therefore break on a change to any file. That file is the one owner of the
+list. `tests/unit/fisheye/test_ci_select_tests.py` fails when a test file that
+looks like a tree scan is not in it; add new ones by hand or with
+`scripts/py scripts/ci_select_tests.py guards --write`.
+
+The selection follows imports one level. A test that reaches a changed module
+through two or more intermediate modules, and does not name it, is not in the
+fast run. The full run on the batch is what catches that.
+
+To see what a change would select, without GitHub:
+
+    git diff --name-only origin/main...HEAD > /tmp/changed.txt
+    scripts/py scripts/ci_select_tests.py plan --event pull_request \
+        --head-ref "$(git branch --show-current)" \
+        --changed-files-from /tmp/changed.txt --json
+
+## Consequences to know about
+
+- A fast run ends with the workflow run marked failed, because `ci-required`
+  fails. Read `ci-fast`, not the run's overall colour, for a pull request.
+- `scripts/ci_pytest_timings.py --latest-successful-runs` only sees full runs,
+  because only they succeed. The shard duration baseline is therefore
+  refreshed from batch runs.
+- `ci mode` is not one of the ruleset's required checks. `ci-required`
+  requires its success itself, so the ruleset's 24 required checks are
+  unchanged.

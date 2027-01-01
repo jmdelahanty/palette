@@ -63,12 +63,29 @@
 
 ## Required CI and Integration Rule
 
-<!-- required-ci-integration-contract:v2 -->
+<!-- required-ci-integration-contract:v3 -->
 
 - A branch must not be merged, integrated into another merge candidate,
   fast-forwarded into the shared `/groups` checkout, used to activate a
   production selector/publication, or described as complete or merge-ready
   unless every required CI check for that change has completed successfully.
+- CI has two modes (`docs/ci_modes.md`). A pull request's own run is the fast
+  run: the static checks, the guard tests and the tests related to the changed
+  files. A green `ci-fast` is evidence only that the change is ready for
+  review.
+- Merge evidence is the full run, all 16 test shards and every other job
+  ending in a green `ci-required`, on the exact merge candidate that contains
+  the change: the merge queue's batch branch, or the pull request itself when
+  it ran in full mode. The shards a fast run skips are intentionally
+  inapplicable to that run by this contract, and they are unrun evidence for
+  merging; `ci-required` fails in a fast run to say so.
+- Nothing is merged, integrated, fast-forwarded into the shared checkout,
+  activated or called merge-ready without the full green run on the combined
+  commit. When a batch fails, the failing member is removed and the batch is
+  rebuilt.
+- To get a full run on one pull request, add the `ci-full` label and push or
+  re-run all jobs. A pull request that changes CI or test infrastructure runs
+  in full mode automatically.
 - After a merge to `main`, the resulting integration is validated by either a
   successful full CI run on the exact integrated commit or the successful
   `main-integration` same-tree gate. The same-tree gate is sufficient only when
