@@ -557,9 +557,16 @@ to stderr, which the LSF wrapper captures in `workflow_stdout.log`:
 | `recording_state` | What to do |
 | --- | --- |
 | `unchanged` | Submit again with a new execution ID. The old run name is also still free, but only with a fresh scratch root when `staging_store_exists` is true. |
-| `run_name_already_present`, `run_name_spent` | Submit again with a new execution ID; never reuse that name. |
+| `run_name_already_present`, `run_name_spent` | Submit again with a new execution ID; never reuse that name. With `run_name_spent` the run was tombstoned, and `recording_tombstone` says why: `import_failed_publication` or `final_validation_failed`. |
+| `run_name_taken_by_another_writer` | Another writer published that name while the job ran, and the run there is not this job's. Submit again with a new execution ID; this job's result exists only in its staging store. |
 | `run_published` | The run is valid. Do not recompute it: submit with a new execution ID and `--stage-run subject_mask_quality=<run>`, without `--force-stage subject_mask_quality`. |
 | `unknown` | Stop and inspect the recording by hand before submitting anything. |
+
+The command exits 2 (`status: refused`) only when it refuses at `failed_step:
+plan`, before anything is computed; every later failure exits 1 (`status:
+failed`). The full outcome table is `MATERIALIZE_OUTCOMES` in
+`fisheye.cluster.subject_masks.publish_refined_member_quality`, printed by
+`materialize --help`.
 
 A failed quality stage blocks eye angles and what reads them. The runner still
 executes the independent motion and tail branches of the same job.
