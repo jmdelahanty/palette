@@ -261,38 +261,8 @@ FROM recording_discovery d
 JOIN recording_processing p ON p.recording_id = d.recording_id
 WHERE d.line_strain LIKE 'AB%' AND d.dpf_at_acquisition = 7
   AND d.assay_family = 'chaser'
-  AND d.intake_class_label <> 'external_unsealed_v1';   -- schema 88+ only, see below
+  AND d.intake_class_label <> 'external_unsealed_v1';   -- schema 88+ only; see the end of this recipe
 ```
-
-### Recordings from another intake route (schema 88+)
-
-`recordings.intake_class` is `'sealed_transfer_v2'`, `'external_unsealed_v1'`,
-or NULL for a recording admitted before the label existed. The views show it
-as `intake_class_label`, which is `'not_recorded'` for NULL.
-
-An `'external_unsealed_v1'` recording was made with another Orange version and
-admitted without the lab's sealed H5: no protocol, no dish geometry, and
-possibly another species. It still gets a `recording_processing` row, with
-every stage column NULL. **That NULL does not mean work to do.** The lab's
-detect, pose and mask models and the dish and arena steps do not apply to it,
-and its pixels are under their own contract.
-
-- When the question is "what still needs processing" or "which recordings
-  should this stage run on", keep the
-  `d.intake_class_label <> 'external_unsealed_v1'` line, whatever else you
-  change in the `WHERE`. `recording_processing` and `recording_stage_runs`
-  have no class column, so the join to `recording_discovery` (or
-  `recording_overview`) is what carries it.
-- On schema 86 or 87 the column does not exist and the query fails with
-  `no such column: d.intake_class_label`. Delete that one line there: an
-  external recording cannot be registered before schema 88, so nothing is
-  missed.
-- Filter on `intake_class_label`, not `intake_class`. `intake_class` is NULL
-  on most lab recordings, and `intake_class <> 'external_unsealed_v1'` drops
-  every NULL row.
-- When the question is "what exists" (recipes 1–5), do not hide external
-  recordings. List them, with their label, apart from the lab recordings.
-- Include one in a processing plan only when Jeremy names it.
 
 Reading a stage column:
 
@@ -318,6 +288,56 @@ FROM recording_stage_runs WHERE recording_name = :name ORDER BY family_path;
 
 "Which recordings have tail splines" is `p.subject_shape IS NOT NULL`;
 "masks" is `p.refined_subject_masks` or `p.subject_masks`.
+
+### Recordings from another intake route (schema 88+)
+
+`recordings.intake_class` is `'sealed_transfer_v2'`, `'external_unsealed_v1'`,
+or NULL for a recording admitted before the label existed. The views show it
+as `intake_class_label`, which is `'not_recorded'` for NULL.
+
+An `'external_unsealed_v1'` recording was made with another Orange version and
+admitted without the lab's sealed H5. The registry records for it:
+
+- no protocol, rig, arena, canvas or dish geometry; `assay_family` reads
+  `'no_protocol'`;
+- no subject: species, age, line and every other subject field are NULL
+  (`subject_identity_status = 'missing'`), so a species filter never matches
+  it, whatever the animal is;
+- no date: `started_utc`, `started_utc_iso` and `recording_date` are NULL by
+  design, because the epoch of its camera clock is not established. Date
+  filters drop it and date sorts misplace it;
+- no video row: `full_video_path`, `full_video_bytes` and `full_video_exists`
+  are NULL and `full_stream_rows` is 0, because `acquisition_video_streams` is
+  filled only from sealed stream declarations. `recording_path` and
+  `analysis_zarr_path` are filled, and the video is under
+  `<recording_path>/cams/`. Report its video from `recording_path`. Never
+  read "no video row" as "video lost".
+
+It still gets a `recording_processing` row, with `stages_with_complete_run` 0
+and every stage column NULL. **That NULL does not mean work to do.** No lab
+pipeline step is run on such a recording by default, and its pixels are under
+their own contract.
+
+- When the question is "what still needs processing" or "which recordings
+  should this stage run on", keep the
+  `d.intake_class_label <> 'external_unsealed_v1'` line, whatever else you
+  change in the `WHERE`. `recording_processing` and `recording_stage_runs`
+  have no class column, so the join to `recording_discovery` (or
+  `recording_overview`) is what carries it.
+- On schema 86 or 87 the column does not exist and the query fails with
+  `no such column: d.intake_class_label`. Delete that one line there: an
+  external recording cannot be registered before schema 88, so nothing is
+  missed.
+- Filter on `intake_class_label`, not `intake_class`. `intake_class` is NULL
+  on most lab recordings, and `intake_class <> 'external_unsealed_v1'` drops
+  every NULL row.
+- When the question is "what exists", do not leave external recordings out,
+  and do not expect recipes 1–5 to find them: those filter on species, date
+  or protocol. List them with
+  `SELECT recording_name, recording_path, analysis_zarr_path FROM recording_discovery WHERE intake_class_label = 'external_unsealed_v1';`
+  and report them apart from the lab recordings, saying that the registry
+  records no species or date for them.
+- Include one in a processing plan only when Jeremy names it.
 
 ## Answering a colleague
 
