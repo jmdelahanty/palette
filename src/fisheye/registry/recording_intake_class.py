@@ -21,8 +21,13 @@ Value triggers (``recordings``, BEFORE INSERT and BEFORE UPDATE OF
 Immutability trigger (``recordings``, BEFORE UPDATE OF ``intake_class``)
     Aborts a change of a class that is set (to another class or to NULL), and
     aborts giving a class to a row that already has a
-    ``recording_identity_current`` row. A recording admitted without a class
-    never gains one: history is not relabelled.
+    ``recording_identity_current`` row. So a recording that has an identity
+    and no class never gains one: history is not relabelled. A row with no
+    class and no identity row is not protected by this trigger: an UPDATE can
+    give it either class. Registration uses that for a row another store
+    created before the recording was registered; recordings registered before
+    the identity authority existed have no identity row either, and nothing
+    but the code's own checks keeps an UPDATE from labelling one of them.
 
 Duplicate frame-table trigger (``recording_identity_revisions``, BEFORE INSERT)
     An external recording's identity claim carries one optional block,
