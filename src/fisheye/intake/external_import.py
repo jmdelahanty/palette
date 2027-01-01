@@ -282,10 +282,12 @@ def _validated_store_root(store_root: Path | str | None) -> Path:
             code="external_store_root_not_under_recordings",
         )
     # The lab's store is where the sealed route writes: the built-in root and
-    # the root PALETTE_RECORDINGS_ROOT names, when it names one.
-    lab_roots = {Path(os.path.abspath(delivery.DEFAULT_DESTINATION_ROOT))}
+    # the root PALETTE_RECORDINGS_ROOT names, when it names one. Both are
+    # resolved: the store root named here holds no symbolic link (above), so
+    # a lab root given through a link must be compared by where it leads.
+    lab_roots = {Path(os.path.realpath(delivery.DEFAULT_DESTINATION_ROOT))}
     try:
-        lab_roots.add(Path(os.path.abspath(delivery.default_destination_root())))
+        lab_roots.add(Path(os.path.realpath(delivery.default_destination_root())))
     except IntakeRefused:
         pass  # the variable names the retired store, which is refused above
     if any(root == live or live in root.parents for live in lab_roots):
