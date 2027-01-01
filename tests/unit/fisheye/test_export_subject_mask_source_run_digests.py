@@ -176,7 +176,11 @@ def test_a_refined_dense_source_records_one_valid_entry(tmp_path: Path, refined:
     assert source["labels"]["selected_rows"] is None and source["images"]["selected_rows"] is None
     # What was looked for and not there: absent marks, seed validity, a seed in the provenance, the
     # source's own target validity, and the run's own row-identity arrays (the crop run's were used).
+    # Of the crop run: the per-row pixel source codes and the crop windows, which the rule for rows
+    # without named crop pixels looks for (this crop run names no row, so no row is excluded).
     assert source["labels"]["absent"] == [
+        f"{CROP}/pixel_source_codes",
+        f"{CROP}/roi_coordinates_full",
         *(f"{REFINED}/components/{label}/provenance" for label in sorted(LABELS)),
         f"{REFINED}/marked_absent",
         f"{REFINED}/seed_valid",
@@ -184,9 +188,26 @@ def test_a_refined_dense_source_records_one_valid_entry(tmp_path: Path, refined:
         f"{REFINED}/source_refined_row_ids",
         f"{REFINED}/target_valid_channels",
     ]
-    assert source["images"]["absent"] == []
+    # The rows left out for their crop pixels are left out of the images too: what the rule looked
+    # for in the crop run is in both parts.
+    assert source["images"]["absent"] == [f"{CROP}/pixel_source_codes", f"{CROP}/roi_coordinates_full"]
+    # What the rule asks of the crop run: its compression record, its strict manifest, who wrote
+    # its pixels, and how many rows its pixel array has (the row count the naming is decided on).
+    crop_attributes = [
+        (CROP, "acquisition_encoder_contract", False),
+        (CROP, "roi_pixel_provider", False),
+        (CROP, "run_manifest", False),
+        (CROP, "source_crop_compression", False),
+        (CROP, "source_pixels", False),
+        (CROP, "training_materialization_provider", False),
+        (f"{CROP}/roi_images", "@row_count", True),
+        (f"{CROP}/roi_images", "@row_shape", True),
+    ]
+    assert _attribute(source["labels"], f"{CROP}/roi_images", "@row_count")["value"] == 4
+    assert _attribute(source["images"], f"{CROP}/roi_images", "@row_shape")["value"] == [16, 16]
     assert [(entry["path"], entry["name"], entry["present"]) for entry in source["labels"]["attributes"]] == [
         ("", "dataset_id", True),
+        *crop_attributes,
         (REFINED, "component_review_statuses", True),
         (REFINED, "label_schema_id", True),
         (REFINED, "marked_absent_contract", False),
@@ -197,6 +218,8 @@ def test_a_refined_dense_source_records_one_valid_entry(tmp_path: Path, refined:
     ]
     # The crop run was the mask run's own: what named it decides the images too.
     assert [(entry["path"], entry["name"], entry["value"]) for entry in source["images"]["attributes"]] == [
+        *((path, name, {"@row_count": 4, "@row_shape": [16, 16]}.get(name))
+          for path, name, _present in crop_attributes),
         (REFINED, "source_crop_run", "crop_001"),
     ]
     assert {key: source[key] for key in (
@@ -284,7 +307,8 @@ def test_a_named_run_does_not_depend_on_latest(tmp_path: Path, refined: Path) ->
     (source,) = _record(export)["sources"]
     assert _attribute(source["labels"], "refined_subject_masks_runs", "latest") is None
     assert _attribute(source["labels"], REFINED, "source_crop_run") is None
-    assert source["images"]["attributes"] == []
+    # Nothing chose the crop run; of it, only what the rule for rows without named pixels asked.
+    assert {entry["path"] for entry in source["images"]["attributes"]} == {CROP, f"{CROP}/roi_images"}
     root = _open(refined, "r+")
     root["refined_subject_masks_runs"].create_group("refined_subject_masks_002")
     root["refined_subject_masks_runs"].attrs["latest"] = "refined_subject_masks_002"
@@ -1066,7 +1090,10 @@ def test_a_missing_mask_chunk_reads_as_empty_masks_and_is_a_label_change(
         (f"{REFINED}/available_channels", _garbage_chunks, "labels_changed"),
         (f"{CROP}/bbox_norm_coords", _garbage_metadata, "labels_changed"),
         (f"{CROP}/roi_images", _garbage_chunks, "images_changed"),
-        (f"{CROP}/roi_images", _garbage_metadata, "images_changed"),
+        # The row count of the crop images is what the rule for rows without named crop pixels
+        # decides on, so it is recorded with the labels too: crop images whose metadata no
+        # longer parses can no longer say which label rows a re-export would leave out.
+        (f"{CROP}/roi_images", _garbage_metadata, "labels_and_images_changed"),
     ],
 )
 def test_a_stored_array_that_can_no_longer_be_read_is_a_change_not_a_crash(
@@ -1076,7 +1103,11 @@ def test_a_stored_array_that_can_no_longer_be_read_is_a_change_not_a_crash(
     damage(refined, array)
     source = _report(export)["sources"][0]
     assert source["status"] == status
-    part = "images" if status == "images_changed" else "labels"
+    part = "labels" if status == "labels_changed" else "images"
+    if status == "labels_and_images_changed":
+        assert source["labels"]["array_differences"] == []
+        (row_count,) = [line for line in source["labels"]["attribute_differences"] if "@row_count" in line]
+        assert row_count.startswith(f"{array} @row_count was 4, can no longer be read (")
     (difference,) = source[part]["array_differences"]
     assert difference.startswith(f"{array}: the array can no longer be read (")
     assert check.main(["--export", str(export), "--json"]) == 1
@@ -1413,6 +1444,30 @@ def _guard_case(tmp_path: Path, case: str) -> tuple[list[Path], dict]:
         group = _open(store, "r+")[REFINED].create_group("components").create_group("eye_left")
         group.create_group("provenance").attrs["source_method"] = "unet_subject_masks"
         return [store], REFINED_OPTIONS
+    if case == "crop_run_named_by_row":
+        # A crop run of the acquisition-hybrid provider with full-frame fallback rows: the rule for
+        # rows without named crop pixels reads its row evidence. It also holds an identity array
+        # (source_refined_row_ids) the mask run supplies itself, which must not be read.
+        from tests.unit.fisheye.test_row_validity_excludes_unnamed_crop_rows import _hybrid_seeded
+
+        store = _hybrid_seeded(tmp_path)
+        _editable(store)
+        _approve_all(store)
+        return [store], seeded_options
+    if case in ("crop_run_refused_for_its_contract", "crop_run_refused_for_its_manifest"):
+        # A crop run whose declared state the pixel reader refuses (as on real July 2026 runs):
+        # the run is not from a v4 seed, so it is exported, and what the reader asked before
+        # it refused, and what the refusal then asked of the mask run, must be in the record.
+        from tests.unit.fisheye.test_crop_run_rows_excluded_for_unnamed_pixels import (
+            crop_video_run_with_a_contract_of_another_shape_attrs,
+            run_manifest_of_another_schema,
+        )
+
+        store = refined_store()
+        _open(store, "r+")[CROP].attrs.update(
+            crop_video_run_with_a_contract_of_another_shape_attrs() if case.endswith("contract")
+            else {"run_manifest": run_manifest_of_another_schema("crop_001")})
+        return [store], REFINED_OPTIONS
     if case == "selection":
         return list(rx.reviewed_stores(tmp_path).values()), selection_options
     if case == "selection_marked":
@@ -1426,7 +1481,8 @@ def _guard_case(tmp_path: Path, case: str) -> tuple[list[Path], dict]:
 
 GUARD_CASES = ["raw_latest", "refined_dense", "refined_union", "refined_unapproved", "seeded_editable", "seed_run",
                "rle", "bitpacked", "export_as_source", "seeded_marked", "unseeded_marked", "provenance", "selection",
-               "selection_marked"]
+               "selection_marked", "crop_run_named_by_row", "crop_run_refused_for_its_contract",
+               "crop_run_refused_for_its_manifest"]
 # Paths the export looks for in a source run that decide nothing in that case, with why.
 # Anything else it looks for and does not find must be in the record's ``absent``.
 UNDECIDING_LOOKUPS = {

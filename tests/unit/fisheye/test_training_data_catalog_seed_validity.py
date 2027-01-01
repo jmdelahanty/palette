@@ -166,3 +166,46 @@ def test_reader_refuses_a_seeded_run_it_cannot_read_safely(chain_store, damage):
         edit.attrs["seed_validity"] = record
     with pytest.raises(ValueError, match="seed"):
         _reader().read_masks(str(chain_store), EDIT_PATH, slice(0, 2))
+
+
+def test_a_never_seeded_run_with_rows_excluded_for_their_crop_pixels_stays_not_from_a_seed(tmp_path):
+    """Review of PR #714 (S4a): the exclusion is not seed validity.
+
+    Row validity returns an array for such a run (every row but the excluded
+    ones), which the catalogue read as "from a seed" with label row counts.
+    The run is not from a seed; the rows that are not labels are said beside
+    that, in the reason column.
+    """
+
+    from tests.unit.fisheye import _promptable_seed_fixtures as fx
+    from tests.unit.fisheye.test_export_subject_mask_seed_validity import _editable
+    from tests.unit.fisheye.test_row_validity_excludes_unnamed_crop_rows import _hybrid_seeded
+    from tests.unit.fisheye.test_subject_mask_marked_absent import _unseeded_editable
+    from tests.unit.fisheye.test_subject_mask_seed_row_naming import ROWS, UNNAMED
+
+    (tmp_path / "hybrid").mkdir()
+    store = _hybrid_seeded(tmp_path / "hybrid")   # a v4 seed on a crop run with fallback rows [1, 3]
+    _editable(store)                              # refined_seed_001, made from the seed
+    _unseeded_editable(store)                     # older_001 and refined_older: never seeded
+    meta, rows = _catalogue(tmp_path, [store], "excluded")
+    # This change adds no column and no status value, so it does not bump the
+    # catalogue schema: the schema is whatever the catalogue module declares
+    # (v5 since the ruler cross-check of PR #710).
+    from fisheye.utils.training_data_catalog import CATALOG_SCHEMA
+
+    assert meta["schema"] == CATALOG_SCHEMA
+    said = (f"rows_excluded_for_unnamed_crop_pixels: {len(UNNAMED)} of {ROWS} rows {UNNAMED} are not labels: "
+            f"their crop pixels have no named format (crop run {fx.CROP_RUN}, rule "
+            "palette.crop_rows_unnamed_in_a_run_named_by_row.v1; sampled_images_full_fallback: 2)")
+    for path in ("subject_mask_runs/older_001", "refined_subject_masks_runs/refined_older"):
+        row = rows[("rec0", path)]
+        assert row["mask_seed_validity_status"] == "not_from_a_seed", path
+        assert row["mask_seed_label_rows"] == "", path
+        assert row["mask_seed_validity_reason"] == said, path
+    # A seeded run on the same crop run is from a seed; its label rows already leave those rows out.
+    for path in ("subject_mask_runs/seed_001", "refined_subject_masks_runs/refined_seed_001"):
+        row = rows[("rec0", path)]
+        assert row["mask_seed_validity_status"] == "from_a_seed", path
+        assert max(json.loads(row["mask_seed_label_rows"]).values()) <= ROWS - len(UNNAMED), path
+        assert row["mask_seed_validity_reason"] == said, path
+    assert meta["counts"]["mask_runs_by_seed_validity"] == {"from_a_seed": 2, "not_from_a_seed": 2}

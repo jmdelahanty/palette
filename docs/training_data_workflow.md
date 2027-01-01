@@ -164,8 +164,8 @@ run-level rule, with the compression record beside them. A row counts as a
 crop-video row only when its own record agrees: crop-video code, no fallback
 reason, and a crop-video frame it came from. He also agreed that
 unnamed rows stay out of merged training exports until their pixels have a named
-format. As of 2026-12-24 that reader exists but seeding and the exports do not
-call it yet.
+format. Mask seeding takes only the named rows (PR #695), and the merged
+exports leave the unnamed rows out (below).
 
 Which rows that leaves out is one rule,
 `crop_run_rows_excluded_for_unnamed_pixels` (same module, rule id
@@ -176,8 +176,214 @@ no named row, and their labels are used as before; excluding every unnamed row
 would empty their exports. Consumers of reviewed labels (mask row validity, the
 merged exports) are to take the excluded rows from this function and from
 nowhere else, so that a mask or keypoints written to a fallback row later, even
-after approval, are not taken as a training row. As of 2026-12-25 the function
-exists and nothing calls it yet.
+after approval, are not taken as a training row.
+
+Who calls it, as of 2026-12-25:
+
+- **Mask row validity** (`fisheye.shared.subject_mask_seed_validity`):
+  `training_row_validity` is what was written on a row AND "its crop run does
+  not exclude it". This is what consumers that do not go through the merged
+  mask export read: the keypoint-from-masks plan, boxes centred on a mask,
+  review copies.
+- **The merged mask export** leaves the excluded rows out altogether: their
+  crop, mask, validity and every per-row index array. It takes the rows from
+  the same exclusion the validity uses, on the crop run whose pixels it
+  copies. The rows that remain keep the validity that was written on them.
+- **The merged keypoint export** (source kind `legacy_crop_keypoints`) takes
+  the excluded rows out of the rows its row gate selected, so they are in no
+  array either.
+- **The mask task planner** (`fisheye.labeling.selection plan-masks`) puts
+  no such row of a *seeded* run into a labeling task: it takes the rows to
+  leave out from the seed's reasons, and says so in each task's note. It
+  does not yet do so for a run that was never seeded (known gap, below).
+- **The keypoint-from-masks plan** (`native_mask_tail_review`) refuses such
+  rows, or keeps them unsupervised with `--keep-partially-supervised-rows`,
+  and names them as rows without a named pixel format, not as empty seed
+  rows. On a crop run the reader refuses (below) it refuses the mask run
+  with the crop run's reason, also for a run that was never seeded, and
+  does not call that missing seed validity.
+- **The training-data catalogue** keeps `mask_seed_validity_status` for what
+  was written on the run (a never-seeded run with excluded rows is
+  `not_from_a_seed`) and names the excluded rows in
+  `mask_seed_validity_reason`.
+
+Known gap, a named follow-up (owners: the row-validity guard's owner and the
+labeling session). For a run that was never seeded, over a crop run with
+fallback rows, the task planner still takes the rows to leave out from seed
+reasons only, so it leaves out none: those rows are offered to a labeler,
+and with `--split-empty-seed` they go to the priority "Draw missing" task
+(row validity reports them as not valid), although the export will leave
+out whatever is drawn on them. The planner cannot be changed alone: the
+labeling review coverage (`labeling/partial_task_review.py`,
+`unreviewable_rows_for`) also takes the rows it does not wait for from seed
+reasons only, so a planner that left those rows out of every task would
+leave a run that could never be approved through partial tasks. The two
+change together in the follow-up. A test pins today's behaviour
+(`tests/unit/fisheye/test_export_leaves_out_rows_without_named_pixels.py`).
+With `--split-empty-seed` the planner reads row validity, so it stops with
+row validity's refusal: for any mask run whose acquisition-hybrid crop run
+the reader refuses, and for a v4-made run whose crop run cannot be
+resolved, no longer agrees with its seed, or whose seed record is gone.
+Without that option it never reads row validity and plans as before.
+
+Both exports say so in the set, once per source and only for a source that
+left rows out: root attribute
+`training_export.rows_left_out_for_unnamed_pixels`, a list of
+
+```json
+{"source_index": 0, "source_crop_run": "crop_acquisition_384_v1",
+ "rule": "palette.crop_rows_unnamed_in_a_run_named_by_row.v1",
+ "crop_row_count": 2266, "excluded_row_count": 2,
+ "excluded_row_reasons": {"sampled_images_full_fallback": 2},
+ "excluded_rows": [196, 878],
+ "left_out_row_count": 2, "left_out_rows": [196, 878]}
+```
+
+`excluded_rows` are the stored rows of the crop run the rule excludes;
+`left_out_rows` are those of them this export would otherwise have written
+(all of them for a mask export, which takes every row; for a keypoint export
+only the ones its row gate had selected). The rows exported are, as always,
+the export's own `source_index/source_roi_idx`. An export with no such source
+has no such key and is what it was. The rows are listed in full, not
+digested. On the real training stores as of 2026-12-25, three crop runs have
+such rows: the 2026-12-07 pigmented store (2 of 2,266) and two reviewed
+Batman stores of 2026-07-21T20-12-57Z, arena_1 and arena_3
+(`..._reviewed_acquisition_crops_384_v1_training.zarr`, 1 of 200 each).
+
+A crop run the reader refuses (maintainer decision 2026-12-31: "I agree
+with mask export waiting"). The reader refuses a crop run whose own stored
+state cannot be read as a pixel naming
+(`crop_consumer.CropRunDeclaredStateRefusal`): a declared pixel contract
+that contradicts its source profile or its evidence, a `run_manifest` of
+another schema, a stamped compression record that disagrees, row arrays of
+different lengths. That is a defect of the crop run's metadata, and nothing
+here repairs it. What happens to the masks on such a crop run depends on
+whether the crop run could hold full-frame fallback rows at all:
+
+- **A crop run that can be named by row** (an acquisition-hybrid run,
+  `crop_run_can_be_named_by_row`: `training_materialization_provider` is
+  `sampled_acquisition_crop_video_hybrid`; the question reads that one
+  attribute, so it is answered also for a run whose manifest is invalid).
+  Such a run can hold rows cut from the full frame, and while the reader
+  refuses it they cannot be told from the others. Row validity refuses
+  every mask run on it, seeded or not, and the mask export refuses with it:
+  the export waits until the crop run's metadata is repaired or the crop
+  run is built again. The refusal names the mask run, the crop run and the
+  reader's reason. If the question cannot be answered the run is treated
+  as one that can be named by row.
+- **Any other crop run.** It can never have an excluded row, so its pixel
+  naming is "not judged" and its masks are exported exactly as before the
+  rule (every row, the same validity and rule name). The set says so for
+  that source in
+  `training_export.sources_whose_crop_pixel_naming_could_not_be_judged`:
+
+  ```json
+  {"source_index": 0, "source_crop_run": "crop_default_screen_...",
+   "rule": "palette.crop_rows_unnamed_in_a_run_named_by_row.v1",
+   "outcome": "not_judged_every_row_exported",
+   "reason": "Acquisition crop-video run declares a pixel contract that differs from its authoritative PyNvVC luma source profile."}
+  ```
+
+  `reason` is the reader's refusal, word for word. The key is absent when
+  no source is in that state, and it is a different key from
+  `rows_left_out_for_unnamed_pixels`: nothing was left out. What the reader
+  asked of the crop run before it refused is in the source record, the
+  attribute it refused on and the provider attribute included, so once the
+  crop run is repaired the check command reads the source as changed.
+
+A mask run that is a `promptable_subject_mask_seed_v4` seed, or was made
+from one, is refused on either kind of crop run.
+
+Measured on the real training stores (a read-only pass, 2026-12-25 to
+2026-12-31; 153 stores, 280 crop runs): the reader refuses 28 crop runs.
+20 are not hybrid runs (16 DefaultScreen runs of 2026-07-01/02 and 4
+GoodCopBadCop runs of 2026-07-02: crop-video runs that declare a pixel
+contract differing from their source profile) and keep exporting, with the
+record above. 8 are the hybrid runs of Batman 2026-07-21T20-12-57Z, arenas
+1 to 4, a keypoint-review store and a mask-review store each, whose
+`run_manifest` was written under another schema; the arena_1 and arena_3
+runs hold one fallback row each. The mask exports of those four mask-review
+stores wait until the crop runs' manifests are repaired or the crop runs
+are rebuilt.
+
+The keypoint export agrees: it asks only acquisition-hybrid crop runs, and
+a hybrid crop run the reader refuses stops it with the reader's own
+refusal (where the pixel contract is resolved, or where the rows are
+decided). The 20 crop-video runs are not asked and export as before.
+
+A crop run that loses its evidence after a seed was made (review of
+PR #714). The rule reads the crop run as it is now. If an acquisition-hybrid
+crop run loses one piece of the evidence that names its rows (an attribute
+such as `pixel_verification`, or one of the per-row arrays), it names no row
+at all and the rule excludes nothing, so a mask drawn on a fallback row
+would be exported again. A mask seed keeps its own record of the rows that
+had no named crop pixels when it was written (reason `crop_pixels_not_named`
+in `seed_reason_code`; the seed validator holds it equal to the crop run's
+unnamed rows). So for a seed run that could write that reason, and for a
+refined run made from it (an editable run, or an assembled run through its
+component sources), row validity requires the rows the crop run excludes now
+to be exactly the rows the seed wrote as unnamed, and refuses otherwise,
+naming the run, both sets of rows and the crop run. The export refuses with
+it. There is no legitimate way for the two to differ afterwards: a crop run
+is immutable once published, and a crop run that is made again needs a new
+seed. When the seed run, or its reason array, is no longer in the store, a
+run that is a `promptable_subject_mask_seed_v4` seed or was made from one is
+refused as well: the seed held the only record of the rows that were unnamed
+when it was written. A run that was never seeded has no such record and is
+not checked.
+
+Which seeds could write the reason is read from the seed itself, and any one
+of three things is enough: the seed records how its crop run named its rows
+(`seed_crop_source` holding `row_naming`, the record the seed validator
+requires of a seed that may write the reason), or its `method` is
+`promptable_subject_mask_seed_v4`, or its reasons hold the code. A seed of
+`promptable_subject_mask_seed_v3` (the seeds of the November 2026 stores)
+shows none of them: it never looked at how its crop run names its rows,
+seeded a row cut from the full frame like any other, and holds the reason
+on no row whatever its crop run. Such a seed is not compared. For it, and
+for a run made from it, the crop run's exclusion applies as for a run that
+was never seeded: the excluded rows are left out and recorded. A seed that
+could write the reason and holds none, on a crop run that leaves rows out,
+is refused. A seed row counts as unnamed when any of its components
+carries the reason; the writer puts it on all of them.
+
+What this does not cover (a named follow-up, not built). A run that was
+never seeded, and a run made from a seed that could not write the reason,
+have only the crop run to go by. If an acquisition-hybrid crop run's
+`training_materialization_provider` attribute, or any of its row-evidence
+arrays (`fallback_reason_codes`, `source_crop_meta_row_indices`,
+`source_crop_video_frame_indices`, `source_crop_local_frame_ids`), or its
+`pixel_verification` attribute is removed while its `pixel_source_codes`
+still hold a fallback code, the reader names no row, so the rule excludes
+nothing: every row of such a mask run is exported, the rows cut from the
+full frame included, and the set records nothing about it (no
+`rows_left_out_for_unnamed_pixels`, no
+`sources_whose_crop_pixel_naming_could_not_be_judged`). A run made from a
+seed that could write the reason is refused in the same situation, as
+above. The check command does report such an edit as a change when an
+export made before it exists, because the attribute or array is in that
+export's source record; an export first made after the edit has nothing to
+be compared with. A test pins this
+(`test_a_never_seeded_run_exports_its_fallback_rows_once_its_crop_run_loses_what_names_its_rows`).
+
+A source left with no row gives no row and stays listed, with its source
+record, as a source with no rows always did (a keypoint source whose selected
+rows are all excluded; it cannot happen to a mask source, because a row is
+excluded only when another row of the run is named). A set whose only source
+is left empty is refused by the mask export ("contain no rows") and written
+empty by the keypoint export, as before for a source without rows.
+
+What decides the rows is in the source record
+(`training_export.source_run_digests`, below), so the check command reports
+a source whose row evidence changed after the export, whether a row would
+now be left out or taken in.
+
+Not covered: the `materialized_pose_crop` and `recovered_pose_crop` keypoint
+source kinds. Their run is a self-contained re-cut with its own pixel
+contract, not an acquisition-hybrid crop run, so the rule excludes nothing of
+it; whether a re-cut row made from a fallback row should stay out is not
+decided. The detection export copies full frames (`raw_video/images_ds`), not
+crops, so it has no such rows.
 
 Operator steps, all on the workstation:
 
@@ -2788,6 +2994,29 @@ source: the row of the crop run's `roi_images`, which is also the row of the
 keypoint array. This holds for all three source kinds and both storage
 layouts.
 
+Rows without a named pixel format (legacy kind; see "unnamed rows stay out of
+merged training exports" above). The export asks the crop run one thing
+first, `training_materialization_provider`, which is among the images
+attributes below for every source: only a run of the acquisition-hybrid
+provider can name its rows one by one. For any other crop run nothing else
+is read, and the record is what it was. For a hybrid crop run the rule
+(`crop_run_rows_excluded_for_unnamed_pixels`) is asked, with or without
+fallback rows, and what it reads is recorded: among the label arrays,
+`crop_runs/<crop run>/pixel_source_codes` and, when the run has fallback
+rows, `fallback_reason_codes`, `source_crop_meta_row_indices`,
+`source_crop_video_frame_indices` and `source_crop_local_frame_ids`, each
+whole (they decide the rows, like the success array); in both parts, the
+crop run's attributes as the rule asked for them (the provider, the
+compression record, the encoder contract, the code map, the pixel
+verification and the others the evidence reads, present or not) and the
+arrays it looked for and did not find, with `@row_count` / `@row_shape` of
+`roi_images` and `roi_coordinates_full` (the keypoint record digests the
+crops at the exported rows only, so their row count is in nothing else).
+The excluded rows are not exported,
+so they are not among the selected rows. A crop run that becomes a hybrid
+run after the export shows as `images_changed` through the provider
+attribute.
+
 Labels, per source:
 
 - arrays: the keypoint array first, then every other label array the export
@@ -2909,9 +3138,37 @@ edit.
 
 ### What the mask export records
 
-Every row of a source run is exported: mask row `i` with row `i` of the crop
-run. So every array below is digested whole (`rows: all`) and neither part
-names `selected_rows`.
+Every row of a source run is exported, mask row `i` with row `i` of the crop
+run, except the rows whose crop pixels have no named format in a crop run
+that names its rows one by one (see "unnamed rows stay out of merged training
+exports" above). Every array below is read and digested whole (`rows: all`)
+and neither part names `selected_rows`: the rows left out are read with the
+rest and not written. So a later change to a row that was left out reads as
+a change of the source, although a re-export would hold the same rows; the
+record errs towards changed.
+
+What the rule for those rows reads of the crop run is recorded for every
+source, in both parts (it decides the image rows as well as the label rows).
+On a crop run that is not of the acquisition-hybrid provider (every crop run
+made before pixel formats were named) that is: `absent`
+`crop_runs/<crop run>/pixel_source_codes` and, when the run stores pixels and
+no crop windows, `crop_runs/<crop run>/roi_coordinates_full`; `attributes`
+`acquisition_encoder_contract`, `roi_pixel_provider`, `run_manifest`,
+`source_crop_compression`, `source_pixels` and
+`training_materialization_provider` of the crop run, each with its presence,
+and `@row_count` / `@row_shape` of `roi_images` (and of `roi_coordinates_full`
+when the run has it): the rule decides on the row count of those arrays
+without reading them, so a crop run that gains or loses a row shows as a
+change (since the review of PR #714; before, the count was noted only when
+the reader refused the run). No array is added to such a source's digest. On a hybrid crop run the label
+arrays also hold `pixel_source_codes` and, when the run has fallback rows,
+the four row-evidence arrays, and the attributes are the ones the evidence
+reads. For a run made from a mask seed the label arrays also hold the seed
+run's `seed_reason_code` (`subject_mask_runs/<seed>/seed_reason_code`): the
+rows it marks as without named crop pixels are compared with the crop run's. With rows left out the label arrays also hold the mask run's
+`source_crop_row_ids`, which pairs its rows with crop rows. An export made
+before 2026-12-25 does not carry these entries; its record is still compared
+with the source, entry by entry, and reads `unchanged` while the source is.
 
 Labels, per source:
 

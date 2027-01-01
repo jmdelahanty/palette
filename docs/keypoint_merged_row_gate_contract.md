@@ -47,6 +47,34 @@ version is newer than the newest they know. Details:
 `docs/training_data_workflow.md`, "Points without a position in a merged
 keypoint export".
 
+## Rows without a named pixel format (2026-12-25)
+
+After the row gate, a `legacy_crop_keypoints` source leaves out the selected
+rows whose crop pixels have no named format, in a crop run that names its
+rows one by one (maintainer decision 2026-12-24;
+`crop_consumer.crop_run_rows_excluded_for_unnamed_pixels`, rule
+`palette.crop_rows_unnamed_in_a_run_named_by_row.v1`). Such a row is a
+full-frame fallback row of an acquisition-hybrid crop run, or a crop-video
+row whose own evidence contradicts its code. It is in no array of the
+export, whatever policy selected it and whatever was labelled on it.
+
+- Only a crop run of the acquisition-hybrid provider can have such rows; a
+  crop run with no named row excludes nothing, and every other source
+  exports exactly the rows the gate selected.
+- `sample_count` and `row_gate_selected` of the source count the rows
+  exported. `training_export.rows_left_out_for_unnamed_pixels` and the
+  merged manifest's entry for the source (same key) say what was left out:
+  the rule, the crop run's row count, the excluded rows with their count
+  and the count by reason, and `left_out_rows`, the excluded rows the gate
+  had selected. Neither is written for a source that leaves nothing out.
+- A source whose selected rows are all excluded gives no row and stays
+  listed, like a source the gate leaves empty.
+- The `materialized_pose_crop` and `recovered_pose_crop` kinds are not
+  covered (their run is not an acquisition-hybrid crop run).
+
+See "unnamed rows stay out of merged training exports" in
+`docs/training_data_workflow.md`.
+
 ## Provenance requirements
 
 Merged keypoint run attrs must include:
