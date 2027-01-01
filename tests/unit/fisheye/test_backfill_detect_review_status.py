@@ -75,3 +75,44 @@ def test_backfill_pending_status_does_not_set_authority_or_legacy_pointer(
     assert status["state"] == "pending"
     assert "authoritative_approval" not in status
     assert "detect_review_status_latest" not in parent.attrs
+
+
+def test_a_status_completed_by_the_copy_does_not_keep_the_box_binding_field(
+    tmp_path: Path,
+) -> None:
+    """A unit test of the copy in ``--fill-missing``, on a status made by hand.
+
+    ``accept_detect_review`` writes ``box_binding_schema_version`` in a status
+    only with an approval, and every status it writes holds the four keys
+    ``--fill-missing`` looks for (state, method, intended use, resolved
+    group). So this tool skips every status that command wrote, a training
+    candidate's included, and never reaches the copy with the field present.
+    It gets there only on a status changed by hand to lack one of those keys,
+    which is what this store holds. The copy drops the field because this
+    tool writes no box binding, and a status must not say one was written.
+    """
+
+    from fisheye.shared.detect_review_box_binding import BOX_BINDING_ATTR, BOX_BINDING_STATUS_KEY
+
+    zarr_path = _make_refined_detect_zarr(tmp_path / "rec.zarr")
+    run = zarr.open_group(store=zarr_path, mode="r+")["refined_detect_runs"]["refined_1"]
+    run.attrs["detect_review_status"] = {
+        "state": "pending", "intended_use": "training", "resolved_group": "interpolated",
+        "reviewer": "someone", BOX_BINDING_STATUS_KEY: 1,
+    }
+
+    assert mod.main([str(zarr_path), "--apply", "--fill-missing"]) == 0
+
+    run = zarr.open_group(store=zarr_path, mode="r")["refined_detect_runs"]["refined_1"]
+    status = dict(run.attrs["detect_review_status"])
+    assert status["method"] == "manual" and status["reviewer"] == "someone"
+    assert BOX_BINDING_STATUS_KEY not in status and BOX_BINDING_ATTR not in run.attrs
+    # Without --fill-missing, and on a status that holds the four keys, the
+    # tool writes nothing.
+    run = zarr.open_group(store=zarr_path, mode="r+")["refined_detect_runs"]["refined_1"]
+    complete = {**status, BOX_BINDING_STATUS_KEY: 1}
+    run.attrs["detect_review_status"] = complete
+    for options in ([], ["--fill-missing"]):
+        assert mod.main([str(zarr_path), "--apply", *options]) == 0
+        run = zarr.open_group(store=zarr_path, mode="r")["refined_detect_runs"]["refined_1"]
+        assert dict(run.attrs["detect_review_status"]) == complete

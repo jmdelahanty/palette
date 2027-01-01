@@ -46,7 +46,8 @@ place that checks them, and the record's ``boxes_bound_to_approval`` says
 which:
 
 - A run accepted on a review basis (``recovered_historical_review``,
-  ``derived_from_reviewed_keypoints``): acceptance compared the boxes with
+  ``derived_from_reviewed_keypoints``, ``derived_from_reviewed_masks``):
+  acceptance compared the boxes with
   what the run's tool wrote and recorded their digest in the status
   (``review_basis_evidence.boxes_at_acceptance``). Admission makes the
   comparison again and requires the recorded digest to equal the boxes now
@@ -67,12 +68,18 @@ which:
 
 A run accepted after a review session with no binding is refused: its
 approval does not say which boxes it is of. The refusal says what to do,
-from what the store holds. If crop runs were cut from the run, the binding
-is added from one of them (``bind_detect_review_boxes_from_crop_run``), which
-changes neither the approval nor the crops; accepting the run again would
-write a new review status, and the crop runs cut from the present one would
-no longer bind to it. If the store holds no crop run cut from the run, it is
-accepted again.
+from what the store holds. If crop runs were cut from the run and the
+store's record of its crops is of the review status on the run now, the
+binding is added from one of them
+(``bind_detect_review_boxes_from_crop_run``), which changes neither the
+approval nor the crops; accepting the run again would write a new review
+status, and the crop runs cut from the present one would no longer bind to
+it. If the store holds no crop run cut from the run, or its record of its
+crops is of another box run or another review status (the backfill then
+refuses), the run is accepted again. The advice does not say why a run has
+no binding: a run whose binding and status field were both removed by hand
+reads as one accepted before bindings existed, with a status its crops were
+not cut from.
 
 A run whose review status says its approval was made with a binding
 (``box_binding_schema_version``, written by ``accept_detect_review`` since
@@ -110,6 +117,7 @@ import numpy as np
 from fisheye.shared.detect_review_basis import (
     REVIEW_BASIS_KEY,
     SOURCE_KEYPOINT_ANCHOR_ATTR,
+    SOURCE_MASK_ANCHOR_ATTR,
     SOURCE_RECOVERED_BOXES_ATTR,
     recheck_accepted_review_basis,
     written_boxes_record,
@@ -130,6 +138,7 @@ from fisheye.shared.zarr.training_base_frames import (
 )
 from fisheye.shared.zarr.training_dataset_composition import (
     SELECTOR_INELIGIBLE_TRAINING_CANDIDATE_SCOPE,
+    TRAINING_DATASET_COMPOSITION_ATTRIBUTE,
     read_reviewed_box_table,
     validate_selector_ineligible_candidate_receipt,
     validate_training_detection_review_base,
@@ -181,12 +190,36 @@ _KEYPOINT_ANCHOR_RULE_FIELDS = (
     "box_count",
     "boxes_cut_at_frame_edge",
 )
+# What a mask-anchor record says about how its boxes were placed: the mask run
+# and component, the rule that decided which rows were reviewed, the centre
+# rule, and the digest over the mask rows used with their pixel digests.
+_MASK_ANCHOR_RULE_FIELDS = (
+    "schema_id",
+    "schema_version",
+    "anchor",
+    "anchor_source_kind",
+    "mask_run",
+    "mask_component",
+    "mask_row_validity_rule",
+    "centroid_rule",
+    "mask_rows_sha256",
+    "size_rule",
+    "box_size_norm",
+    "edge_rule",
+    "source_refined_run",
+    "row_correspondence",
+    "crop_run",
+    "crop_origin_array",
+    "box_count",
+    "boxes_cut_at_frame_edge",
+)
 # The records a box-placing tool leaves on its run, by the run attribute that
 # holds them, with the fields that say how the boxes were placed. Each record
 # names, in ``source_refined_run``, the accepted box review its boxes were
 # placed from. A new anchor tool adds one entry here; nothing else changes.
 _ANCHOR_RECORDS: dict[str, tuple[str, ...]] = {
     SOURCE_KEYPOINT_ANCHOR_ATTR: _KEYPOINT_ANCHOR_RULE_FIELDS,
+    SOURCE_MASK_ANCHOR_ATTR: _MASK_ANCHOR_RULE_FIELDS,
 }
 _RECOVERED_RULE_FIELDS = (
     "schema_id",
@@ -342,8 +375,37 @@ def _crop_runs_cut_from(root: Any, name: str) -> list[str] | None:
         return None
 
 
-def _no_binding_advice(root: Any, name: str) -> str:
-    """What to do about a session-reviewed run without a box binding."""
+def _composition_is_of_this_review(root: Any, status: Mapping[str, Any]) -> bool:
+    """Whether the store's record of its crops is of this run under the status on it now.
+
+    The store keeps one record of its published crops
+    (``training_dataset_composition``, a root attribute), which names the box
+    run and the digest of the review status the crops were cut from. The
+    crop-run backfill binds only from a crop run that binds to that record as
+    the store stands, so when the record is of another box run or of another
+    review status, the backfill refuses whatever the crop rows hold.
+    """
+
+    try:
+        record = root.attrs.get(TRAINING_DATASET_COMPOSITION_ATTRIBUTE)
+        detection = record["payload"]["review_surfaces"]["detection"]
+        # A candidate's status holds its receipt, which names the run, so the
+        # digest of this run's status is never the digest of another run's.
+        return detection.get("review_status_digest") == canonical_json_sha256(dict(status))
+    except (KeyError, ValueError, TypeError, AttributeError, OSError):
+        return False
+
+
+def _no_binding_advice(root: Any, name: str, status: Mapping[str, Any]) -> str:
+    """What to do about a session-reviewed run without a box binding.
+
+    Said from what the store holds: whether crop runs were cut from the run,
+    and whether the store's record of its crops is of the review status that
+    is on the run now. It does not say why a run has no binding. A run
+    accepted before bindings existed and a run whose binding and status
+    field were both removed by hand read the same here; the second has a
+    status its crops were not cut from, and gets the advice for that.
+    """
 
     backfill = "fisheye.utils.bind_detect_review_boxes_from_crop_run"
     stale = (
@@ -351,22 +413,36 @@ def _no_binding_advice(root: Any, name: str) -> str:
         "one, with everything made from them, no longer bind to it"
     )
     crops = _crop_runs_cut_from(root, name)
-    if crops:
+    if crops is None:
         return (
-            f"The store holds crop runs cut from this run ({', '.join(crops)}): add the "
-            f"binding with {backfill}, which writes it only if a crop run proves the "
-            "boxes and changes neither the approval nor the crops. Do not accept the "
-            f"run again to get a binding: {stale}."
+            f"If a crop run of the store was cut from this run under the review status "
+            f"that is on it now, add the binding with {backfill}, which changes neither "
+            "the approval nor the crops, and which refuses if no crop run proves the "
+            "boxes. Otherwise accept it again with accept_detect_review, which records "
+            f"the boxes; {stale}."
         )
-    if crops is not None:
+    if not crops:
         return (
             "The store holds no crop run cut from this run: accept it again with "
             "accept_detect_review, which records the boxes."
         )
+    held = f"The store holds crop runs cut from this run ({', '.join(crops)})"
+    if _composition_is_of_this_review(root, status):
+        return (
+            f"{held}, and its record of its crops ({TRAINING_DATASET_COMPOSITION_ATTRIBUTE}) "
+            f"is of the review status on the run now: add the binding with {backfill}, "
+            "which writes it only if a crop run proves the boxes and changes neither "
+            "the approval nor the crops. If it refuses, its message says why and what "
+            f"to do. Do not accept the run again only to get a binding: {stale}."
+        )
     return (
-        f"If a crop run of the store was cut from this run, add the binding with "
-        f"{backfill}, which changes neither the approval nor the crops. Otherwise "
-        f"accept it again with accept_detect_review, which records the boxes; {stale}."
+        f"{held}, but its record of its crops ({TRAINING_DATASET_COMPOSITION_ATTRIBUTE}) "
+        "is absent or is not of this run under the review status on it now: crops were "
+        "published for another box run since, or this run was accepted again or its "
+        "status changed after its crops were cut. Those crop runs do not bind to the present "
+        f"approval, so {backfill} refuses to bind the boxes from them. Accept the run "
+        "again with accept_detect_review, which records the boxes; its crops are then "
+        "cut again."
     )
 
 
@@ -416,7 +492,7 @@ def _boxes_bound_to_approval(
         raise NamedRefinedRunError(
             "it was accepted after a review session and carries no box binding "
             "(detect_review_box_binding), so its approval does not say which boxes it "
-            f"is of. {_no_binding_advice(root, name)}"
+            f"is of. {_no_binding_advice(root, name, status)}"
         )
     if bound_by == BOUND_BY_ACCEPTANCE:
         return BOXES_COMPARED_WITH_ACCEPTANCE, binding
