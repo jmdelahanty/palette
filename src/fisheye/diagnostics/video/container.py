@@ -249,6 +249,11 @@ class VideoTrackSyncSamples:
       sample ``k`` is exactly ``k * d`` (constant frame duration from time 0,
       so the k-th frame in decode order is the frame at time ``k * d``);
       ``None`` when frame durations vary or the track has no samples.
+    * ``edit_end_pts``: ``None`` when the track has no edit list. Otherwise
+      the time, in ``timescale`` units, at which its one identity edit stops
+      presenting: a sample at or after it is in the file but trimmed from the
+      presentation. ``0`` when that time cannot be read, so that nothing is
+      taken as presented. The sync-sample fields ignore it.
     """
 
     timescale: int
@@ -256,6 +261,7 @@ class VideoTrackSyncSamples:
     sync_sample_indices: Tuple[int, ...] = ()
     sample_count: int = 0
     uniform_sample_delta: Optional[int] = None
+    edit_end_pts: Optional[int] = None
 
 
 def _payload(fh: Any, atom: _Atom) -> bytes:
@@ -314,6 +320,30 @@ def _edit_list_is_identity(fh: Any, trak: _Atom) -> bool:
     return media_time == 0 and media_rate == b"\x00\x01\x00\x00"
 
 
+def _identity_edit_end_pts(
+    fh: Any, moov: _Atom, trak: _Atom, media_timescale: int
+) -> Optional[int]:
+    """Where the track's identity edit stops presenting, in media time.
+
+    Call only after ``_edit_list_is_identity`` accepted the track. The edit's
+    duration is in the movie timescale (``mvhd``); it is converted rounding up,
+    so an integer sample time is before the result exactly when it is before
+    the edit's end. Never raises: an end that cannot be read is ``0``.
+    """
+
+    edts = _children(fh, trak, b"edts")
+    if not edts:
+        return None
+    try:
+        data = _payload(fh, _children(fh, edts[0], b"elst")[0])
+        time_size = 4 if data[0] == 0 else 8
+        segment_duration = int.from_bytes(data[8 : 8 + time_size], "big")
+        movie_timescale = _mdhd_timescale(_payload(fh, _one_child(fh, moov, b"mvhd")))
+    except (_AtomLayoutError, IndexError, OSError):
+        return 0
+    return -(-segment_duration * int(media_timescale) // movie_timescale)
+
+
 def video_track_sync_samples(video_path: Path) -> VideoTrackSyncSamples:
     """Presentation times of the video track's sync samples, from ``moov`` alone.
 
@@ -342,6 +372,7 @@ def video_track_sync_samples(video_path: Path) -> VideoTrackSyncSamples:
             if not _edit_list_is_identity(fh, trak):
                 raise _AtomLayoutError("video track has a non-identity edit list")
             timescale = _mdhd_timescale(_payload(fh, _one_child(fh, mdia, b"mdhd")))
+            edit_end_pts = _identity_edit_end_pts(fh, moov_atoms[0], trak, timescale)
             stbl = _one_child(fh, _one_child(fh, mdia, b"minf"), b"stbl")
             if _children(fh, stbl, b"ctts"):
                 raise _AtomLayoutError("video track has composition offsets (ctts)")
@@ -405,6 +436,7 @@ def video_track_sync_samples(video_path: Path) -> VideoTrackSyncSamples:
         uniform_sample_delta=(
             first_delta if uniform and first_delta is not None and first_delta > 0 else None
         ),
+        edit_end_pts=edit_end_pts,
     )
 
 

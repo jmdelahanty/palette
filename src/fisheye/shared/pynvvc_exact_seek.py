@@ -20,6 +20,19 @@ EXACT_SEEK_DECODER_FUNCTION = (
 EXACT_SEEK_DECODER_VERSION = 1
 EXACT_SEEK_FRAME_PROOF = "demuxer_isSeekDone_exact_monotonic_pts_ordered_display_queue"
 EXACT_SEEK_DEFAULT_MAX_PACKETS_PER_SEEK = 256
+# Packets a caller's plan can set aside for a decoder that returns each frame
+# late. PyNvVideoCodec 2.1.0 documents its default decoder mode
+# (DISPLAYDECODELATENCY_NATIVE, what ``CreateDecoder`` gives when no latency is
+# passed) as "a latency of 4 frames"; 2 was measured for an HEVC stream
+# without B-frames on an NVIDIA L4. The bound is the library's statement, not
+# something this module can prove: a decoder that holds frames longer is
+# refused during the decode by the packet limit.
+EXACT_SEEK_NATIVE_DECODER_LATENCY_PACKETS = 4
+# The opt-in check that the picture the decoder hands back is the picture of
+# the packet the ordered queue pairs it with (``require_returned_frame_pts``).
+EXACT_SEEK_RETURNED_FRAME_PTS_CHECK = (
+    "decoded_surface_getPTS_equals_its_queue_packet_pts_and_the_target_pts_v1"
+)
 # How ``plan_container_verified_exact_seek`` and ``check_exact_seek_proof``
 # tie a frame number to the frame sequential decoding would give it.
 EXACT_SEEK_FRAME_INDEX_CHECK = (
@@ -32,6 +45,29 @@ class ExactSeekError(RuntimeError):
     """The exact-seek decoder could not prove the requested frame."""
 
 
+def _returned_frame_pts(frame: Any) -> int:
+    """The presentation time the decoder itself attaches to a returned surface."""
+
+    getter = getattr(frame, "getPTS", None)
+    if not callable(getter):
+        raise ExactSeekError(
+            "the decoder's returned surface has no getPTS(), so the picture "
+            "cannot be matched to its packet"
+        )
+    try:
+        value = getter()
+    except Exception as exc:
+        raise ExactSeekError(
+            f"the decoder's returned surface getPTS() failed: {exc}"
+        ) from exc
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ExactSeekError(
+            "the decoder's returned surface getPTS() gave "
+            f"{value!r} ({type(value).__name__}), not an integer time"
+        )
+    return int(value)
+
+
 def decode_one_frame_from_preceding_keyframe(
     *,
     demuxer: Any,
@@ -40,6 +76,7 @@ def decode_one_frame_from_preceding_keyframe(
     materialize_frame: Callable[[Any], np.ndarray],
     max_packets_per_seek: int = EXACT_SEEK_DEFAULT_MAX_PACKETS_PER_SEEK,
     flush_at_end_of_stream: bool = False,
+    require_returned_frame_pts: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Seek to a GOP keyframe and prove the exact requested display frame.
 
@@ -54,6 +91,17 @@ def decode_one_frame_from_preceding_keyframe(
     the decoder once the target packet has been submitted, which is how a
     sequential read of the same demuxer obtains those frames; the proof then
     carries ``end_of_stream_flush``.
+
+    The queue pairs the n-th returned surface with the n-th submitted packet.
+    That is an assumption about the decoder: one that withholds a picture
+    shifts every later pairing, and the surface taken for the target would be
+    a neighbour's. By default nothing checks it (the callers that predate the
+    option are unchanged). With ``require_returned_frame_pts`` every returned
+    surface must itself report (``getPTS()``) the presentation time of the
+    packet it is paired with, flushed surfaces included; a surface with
+    another time, or without a readable integer time, is refused. The proof
+    then carries ``returned_frame_pts`` (the target surface's own time) and
+    ``returned_frame_pts_check``.
     """
 
     target = int(target_frame_index)
@@ -110,6 +158,15 @@ def decode_one_frame_from_preceding_keyframe(
             )
         for frame in decoded:
             output_relation, output_pts = pending.popleft()
+            if require_returned_frame_pts:
+                returned_pts = _returned_frame_pts(frame)
+                if returned_pts != output_pts:
+                    raise ExactSeekError(
+                        f"the decoder returned a picture timed {returned_pts} "
+                        f"where packet order expects the picture timed "
+                        f"{output_pts}, so the picture for frame {target} "
+                        "cannot be told from a neighbour's"
+                    )
             if output_relation == 0:
                 if target_packet_number is None:
                     raise ExactSeekError("target display frame preceded its packet")
@@ -128,6 +185,11 @@ def decode_one_frame_from_preceding_keyframe(
                 }
                 if end_of_stream:
                     proof["end_of_stream_flush"] = True
+                if require_returned_frame_pts:
+                    proof["returned_frame_pts"] = returned_pts
+                    proof["returned_frame_pts_check"] = (
+                        EXACT_SEEK_RETURNED_FRAME_PTS_CHECK
+                    )
                 return materialize_frame(frame), proof
         if end_of_stream:
             raise ExactSeekError(
@@ -170,6 +232,7 @@ class PynvvcExactSeekSource:
         materialize_frame: Callable[[Any], Any],
         max_packets_per_seek: int = EXACT_SEEK_DEFAULT_MAX_PACKETS_PER_SEEK,
         flush_at_end_of_stream: bool = False,
+        require_returned_frame_pts: bool = False,
     ) -> tuple[Any, dict[str, Any]]:
         """Decode one frame; ``materialize_frame`` must copy what it keeps."""
 
@@ -186,6 +249,7 @@ class PynvvcExactSeekSource:
                 materialize_frame=materialize_frame,
                 max_packets_per_seek=int(max_packets_per_seek),
                 flush_at_end_of_stream=bool(flush_at_end_of_stream),
+                require_returned_frame_pts=bool(require_returned_frame_pts),
             )
         finally:
             del decoder
@@ -213,6 +277,8 @@ def plan_container_verified_exact_seek(
     sample_count: int,
     uniform_sample_delta: int | None,
     max_packets_per_seek: int = EXACT_SEEK_DEFAULT_MAX_PACKETS_PER_SEEK,
+    reserved_latency_packets: int = 0,
+    presentation_end_pts: int | None = None,
 ) -> list[ExactSeekFrameExpectation]:
     """Say, from the container index alone, what each exact seek must find.
 
@@ -221,7 +287,21 @@ def plan_container_verified_exact_seek(
     time of the k-th frame is ``k`` constant steps from zero, which the caller
     reads from the video's sample table (``uniform_sample_delta``; ``None``
     means the durations vary). ``sync_sample_indices`` are the 0-based frame
-    numbers of the keyframes, strictly increasing.
+    numbers of the keyframes, strictly increasing. A track whose index has no
+    sync-sample table is passed as every frame a keyframe, which is what the
+    MP4 rule says; nothing here checks that such a stream really is all
+    intra-coded.
+
+    One seek submits at most ``max_packets_per_seek`` packets, and that count
+    includes the packets a decoder needs after the target before it returns
+    the target's picture. ``reserved_latency_packets`` sets that many aside,
+    so a frame is planned only when its distance from its keyframe plus the
+    reserve fits the limit and the refusal comes here, before any decode,
+    for every decoder that stays within the reserve.
+
+    ``presentation_end_pts`` is the time at which the track's edit list stops
+    presenting (``None``: the whole track is presented). A frame at or after
+    it is in the file but trimmed from the presentation and is refused.
 
     Raises ``ExactSeekError`` when a frame cannot be reached this way.
     """
@@ -234,6 +314,12 @@ def plan_container_verified_exact_seek(
         )
     delta = int(uniform_sample_delta)
     limit = int(max_packets_per_seek)
+    reserve = int(reserved_latency_packets)
+    if reserve < 0 or reserve >= limit:
+        raise ValueError(
+            "reserved_latency_packets must be nonnegative and below "
+            "max_packets_per_seek"
+        )
     keyframes = [int(value) for value in sync_sample_indices]
     expectations: list[ExactSeekFrameExpectation] = []
     for value in frame_indices:
@@ -248,10 +334,19 @@ def plan_container_verified_exact_seek(
             raise ExactSeekError(f"no keyframe at or before frame {frame}")
         keyframe = keyframes[position - 1]
         packet_number = frame - keyframe + 1
-        if packet_number > limit:
+        if packet_number + reserve > limit:
             raise ExactSeekError(
                 f"frame {frame} is {packet_number} packets from its keyframe "
-                f"{keyframe}, more than the {limit}-packet limit of one seek"
+                f"{keyframe}; with {reserve} reserved for decoder latency "
+                f"that is more than the {limit}-packet limit of one seek"
+            )
+        if presentation_end_pts is not None and frame * delta >= int(
+            presentation_end_pts
+        ):
+            raise ExactSeekError(
+                f"frame {frame} (time {frame * delta}) is at or after the end "
+                f"of the track's edit list (time {int(presentation_end_pts)}): "
+                "it is in the file but trimmed from the presentation"
             )
         expectations.append(
             ExactSeekFrameExpectation(
@@ -266,9 +361,17 @@ def plan_container_verified_exact_seek(
 
 
 def check_exact_seek_proof(
-    expectation: ExactSeekFrameExpectation, proof: dict[str, Any]
+    expectation: ExactSeekFrameExpectation,
+    proof: dict[str, Any],
+    *,
+    require_returned_frame_pts: bool = False,
 ) -> None:
-    """Refuse a seek whose packets are not the ones the container index names."""
+    """Refuse a seek whose packets are not the ones the container index names.
+
+    With ``require_returned_frame_pts`` the proof must also show that the
+    returned surface's own presentation time was read and is the time the
+    index gives the frame (see ``decode_one_frame_from_preceding_keyframe``).
+    """
 
     observed = {
         "target_frame_index": proof.get("target_frame_index"),
@@ -282,6 +385,11 @@ def check_exact_seek_proof(
         "target_packet_pts": expectation.target_pts,
         "target_packet_number": expectation.target_packet_number,
     }
+    if require_returned_frame_pts:
+        observed["returned_frame_pts"] = proof.get("returned_frame_pts")
+        observed["returned_frame_pts_check"] = proof.get("returned_frame_pts_check")
+        expected["returned_frame_pts"] = expectation.target_pts
+        expected["returned_frame_pts_check"] = EXACT_SEEK_RETURNED_FRAME_PTS_CHECK
     if observed != expected:
         raise ExactSeekError(
             f"the seek to frame {expectation.frame_index} did not read the "
@@ -296,6 +404,8 @@ __all__ = [
     "EXACT_SEEK_DEFAULT_MAX_PACKETS_PER_SEEK",
     "EXACT_SEEK_FRAME_INDEX_CHECK",
     "EXACT_SEEK_FRAME_PROOF",
+    "EXACT_SEEK_NATIVE_DECODER_LATENCY_PACKETS",
+    "EXACT_SEEK_RETURNED_FRAME_PTS_CHECK",
     "ExactSeekError",
     "ExactSeekFrameExpectation",
     "PynvvcExactSeekSource",
