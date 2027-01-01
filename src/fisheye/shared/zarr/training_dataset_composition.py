@@ -1,4 +1,13 @@
-"""Bind sampled full-frame detection review to crop-based training surfaces."""
+"""Bind sampled full-frame detection review to crop-based training surfaces.
+
+The reviewed boxes of a store normally come from a detector run, and the gate
+here (``validate_training_detection_review_base``) requires that run. One
+other start exists: a box run a person drew from scratch
+(``fisheye.shared.refined_detect_from_scratch``), on a store no detector has
+run on. The gate accepts such a run without ``detect_runs`` only when the
+caller names it and the run verifies as holding nothing from a detector.
+Everything else the gate requires is the same for both.
+"""
 
 from __future__ import annotations
 
@@ -19,6 +28,13 @@ from fisheye.shared.detect_review_box_binding import (
     check_box_binding,
     read_box_binding_for_status,
 )
+from fisheye.shared.refined_detect_from_scratch import (
+    FROM_SCRATCH_START_ATTR,
+    FROM_SCRATCH_START_KIND,
+    FromScratchStartError,
+    declares_from_scratch_start,
+    require_from_scratch_start,
+)
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from fisheye.shared.zarr.training_crop_materialization import (
     BoundTrainingCropMaterialization,
@@ -38,6 +54,9 @@ from fisheye.shared.zarr.detection_frame_supervision import (
 TRAINING_DATASET_COMPOSITION_ATTRIBUTE = "training_dataset_composition"
 TRAINING_DATASET_COMPOSITION_SCHEMA_ID = "palette.training_dataset_composition"
 TRAINING_DATASET_COMPOSITION_SCHEMA_VERSION = 1
+# The record of a store whose boxes were drawn from scratch: no detector run,
+# no detector row count, and the digest of the run's from-scratch record.
+TRAINING_DATASET_COMPOSITION_FROM_SCRATCH_SCHEMA_VERSION = 2
 _SELECTOR_ORDER = ("authoritative_run", "latest_complete", "latest")
 SELECTOR_INELIGIBLE_TRAINING_CANDIDATE_SCOPE = "selector_ineligible_training_candidate"
 
@@ -51,19 +70,23 @@ class TrainingDetectionReviewBase:
     archive_path: Path
     frame_count: int
     original_frame_indices: np.ndarray
-    detect_run_id: str
+    # None for a box run drawn from scratch: no detector run exists.
+    detect_run_id: str | None
     refined_run_id: str
     refined_review_state: str
     refined_review_intended_use: str
     refined_review_authority_scope: str
     refined_review_status_digest: str
-    detect_row_count: int
+    detect_row_count: int | None
     refined_row_count: int
     refined_bbox_source_dtype: str
     refined_bbox_source_digest: str
     refined_instance_keys: np.ndarray
     refined_frame_indices: np.ndarray
     refined_bbox_norm_coords: np.ndarray
+    # Digest of the run's verified from-scratch record; None for a run made
+    # from a detector run.
+    from_scratch_start_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -387,7 +410,8 @@ def validate_selector_ineligible_candidate_receipt(
     run_names = {refined_run_id}
     parents = [refined_parent]
     if detect_run_id is not None:
-        # A recovered store has no detector run; a sampled store names its own.
+        # A recovered store, and a store whose boxes were drawn from scratch,
+        # have no detector run; any other sampled store names its own.
         run_names.add(detect_run_id)
         parents.insert(0, root["detect_runs"])
     for parent in parents:
@@ -457,13 +481,55 @@ def require_review_basis_still_holds(
         ) from exc
 
 
+def _from_scratch_start(
+    refined_parent: Any, refined_run_id: str | None, *, frame_count: int
+) -> dict[str, Any] | None:
+    """The verified from-scratch record of the named run, or ``None``.
+
+    ``None`` means the run is not a from-scratch start, and the caller
+    applies the full rule: a detector run is required. Only a run the caller
+    names is considered; a run found through a selector never is, since a
+    from-scratch candidate is never selected. A run that carries the record
+    but contradicts it is refused, never passed on to the other rule.
+    """
+
+    if refined_parent is None or refined_run_id is None:
+        return None
+    candidate = str(refined_run_id).strip()
+    if not candidate or candidate not in refined_parent:
+        return None
+    run = refined_parent[candidate]
+    if not declares_from_scratch_start(run):
+        return None
+    if run.attrs.get("stage_selector_eligible") is not False:
+        raise TrainingDatasetCompositionError(
+            f"Refined detection run {candidate!r} declares a from-scratch start "
+            "but is not a selector-ineligible candidate."
+        )
+    try:
+        return require_from_scratch_start(run, frame_count=frame_count)
+    except FromScratchStartError as exc:
+        raise TrainingDatasetCompositionError(
+            f"Refined detection run {candidate!r} does not hold as a from-scratch "
+            f"start: {exc}"
+        ) from exc
+
+
 def validate_training_detection_review_base(
     archive: str | Path,
     *,
     detect_run_id: str | None = None,
     refined_run_id: str | None = None,
 ) -> TrainingDetectionReviewBase:
-    """Require sampled pixels plus canonical and refined detection-review rows."""
+    """Require sampled pixels plus canonical and refined detection-review rows.
+
+    A store whose named refined run was drawn from scratch has no detector
+    run: ``detect_run_id`` must then be ``None``, and the run must verify as
+    a from-scratch start. Its rows are read in the order the review writer
+    stores them (by frame, then by row id), because a drawn box's key is
+    minted from its content and two boxes on one frame are in key order only
+    by chance.
+    """
 
     path = Path(archive).expanduser().resolve()
     root = open_zarr_group_direct(path, mode="r")
@@ -520,20 +586,35 @@ def validate_training_detection_review_base(
 
     detect_parent = root.get("detect_runs")
     refined_parent = root.get("refined_detect_runs")
-    if detect_parent is None or refined_parent is None:
-        raise TrainingDatasetCompositionError(
-            "Training Zarr must contain detect_runs and refined_detect_runs before crop enrichment."
-        )
-    detect_id = _selected_run(detect_parent, detect_run_id, family="detect")
-    refined_id = _selected_run(
-        refined_parent,
-        refined_run_id,
-        family="refined-detect",
+    from_scratch = _from_scratch_start(
+        refined_parent, refined_run_id, frame_count=frame_count
     )
-    for family, run in (
-        ("detect", detect_parent[detect_id]),
-        ("refined-detect", refined_parent[refined_id]),
-    ):
+    detect_id: str | None
+    if from_scratch is not None:
+        if detect_run_id is not None:
+            raise TrainingDatasetCompositionError(
+                f"Refined detection run {refined_run_id!r} was drawn from scratch; "
+                f"it has no detector run, but {detect_run_id!r} was named."
+            )
+        detect_id = None
+        refined_id = str(refined_run_id).strip()
+        reviewed_runs = [("refined-detect", refined_parent[refined_id])]
+    else:
+        if detect_parent is None or refined_parent is None:
+            raise TrainingDatasetCompositionError(
+                "Training Zarr must contain detect_runs and refined_detect_runs before crop enrichment."
+            )
+        detect_id = _selected_run(detect_parent, detect_run_id, family="detect")
+        refined_id = _selected_run(
+            refined_parent,
+            refined_run_id,
+            family="refined-detect",
+        )
+        reviewed_runs = [
+            ("detect", detect_parent[detect_id]),
+            ("refined-detect", refined_parent[refined_id]),
+        ]
+    for family, run in reviewed_runs:
         legacy_status_complete = str(run.attrs.get("status") or "").strip().lower() in {
             "complete",
             "completed",
@@ -559,16 +640,28 @@ def validate_training_detection_review_base(
             "Refined detection review must be approved for training before crop enrichment."
         )
     authority_scope = str(review_status.get("authority_scope") or "").strip()
-    review_status_digest = canonical_json_sha256(dict(review_status))
-    detect_frames, _detect_boxes, _detect_keys, _detect_dtype, _detect_digest = (
-        # Read for its row count only; see ``require_key_order``.
-        _read_detection_table(
-            detect_parent[detect_id],
-            family="detect",
-            frame_count=frame_count,
-            require_key_order=False,
+    if (
+        from_scratch is not None
+        and authority_scope != SELECTOR_INELIGIBLE_TRAINING_CANDIDATE_SCOPE
+    ):
+        # The candidate receipt below is what shows every frame was decided.
+        raise TrainingDatasetCompositionError(
+            "A box run drawn from scratch must be accepted as a selector-ineligible "
+            "training candidate (accept_detect_review --selector-ineligible-candidate)."
         )
-    )
+    review_status_digest = canonical_json_sha256(dict(review_status))
+    detect_row_count: int | None = None
+    if detect_id is not None:
+        detect_frames, _detect_boxes, _detect_keys, _detect_dtype, _detect_digest = (
+            # Read for its row count only; see ``require_key_order``.
+            _read_detection_table(
+                detect_parent[detect_id],
+                family="detect",
+                frame_count=frame_count,
+                require_key_order=False,
+            )
+        )
+        detect_row_count = int(detect_frames.shape[0])
     (
         refined_frames,
         refined_boxes,
@@ -580,6 +673,7 @@ def validate_training_detection_review_base(
         family="refined-detect",
         frame_count=frame_count,
         allow_float64_boxes=True,
+        require_key_order=from_scratch is None,
     )
     if authority_scope == SELECTOR_INELIGIBLE_TRAINING_CANDIDATE_SCOPE:
         validate_selector_ineligible_candidate_receipt(
@@ -608,13 +702,16 @@ def validate_training_detection_review_base(
         refined_review_intended_use=intended_use,
         refined_review_authority_scope=authority_scope,
         refined_review_status_digest=review_status_digest,
-        detect_row_count=int(detect_frames.shape[0]),
+        detect_row_count=detect_row_count,
         refined_row_count=int(refined_frames.shape[0]),
         refined_bbox_source_dtype=refined_bbox_source_dtype,
         refined_bbox_source_digest=refined_bbox_source_digest,
         refined_instance_keys=refined_keys,
         refined_frame_indices=refined_frames,
         refined_bbox_norm_coords=refined_boxes,
+        from_scratch_start_sha256=(
+            str(from_scratch["record_sha256"]) if from_scratch is not None else None
+        ),
     )
 
 
@@ -756,6 +853,20 @@ def build_training_dataset_composition(
         "stage_selector_eligible": False,
         "registry_activation": "deferred",
     }
+    if base.from_scratch_start_sha256 is not None:
+        # A store whose boxes were drawn from scratch: detect_run and
+        # detect_row_count above are null, and the record says why. Stores
+        # with a detector run keep the version 1 record, byte for byte.
+        payload["schema_version"] = (
+            TRAINING_DATASET_COMPOSITION_FROM_SCRATCH_SCHEMA_VERSION
+        )
+        payload["review_surfaces"]["detection"]["box_start"] = {
+            "kind": FROM_SCRATCH_START_KIND,
+            "record": (
+                f"refined_detect_runs/{base.refined_run_id}@{FROM_SCRATCH_START_ATTR}"
+            ),
+            "record_sha256": base.from_scratch_start_sha256,
+        }
     return (
         base,
         crop,
@@ -809,6 +920,7 @@ def bind_training_dataset_composition(
 __all__ = [
     "BoundTrainingDatasetComposition",
     "TRAINING_DATASET_COMPOSITION_ATTRIBUTE",
+    "TRAINING_DATASET_COMPOSITION_FROM_SCRATCH_SCHEMA_VERSION",
     "TRAINING_DATASET_COMPOSITION_SCHEMA_ID",
     "TRAINING_DATASET_COMPOSITION_SCHEMA_VERSION",
     "TrainingDatasetCompositionError",

@@ -21,6 +21,11 @@ from fisheye.shared.crop_roi_layout import (
     build_crop_roi_create_kwargs,
     crop_roi_layout_attrs,
 )
+from fisheye.shared.refined_detect_from_scratch import (
+    FromScratchStartError,
+    declares_from_scratch_start,
+    require_from_scratch_start,
+)
 from fisheye.shared.row_source_signature import (
     RowSourceSignatureSpec,
     build_row_source_signatures,
@@ -212,7 +217,20 @@ def build_sampled_training_crop_plan(
     )
     if np.any(refined_row_ids < 0) or np.unique(refined_row_ids).shape[0] != row_count:
         raise ValueError("refined_row_ids must be unique and nonnegative.")
-    if row_count:
+    if declares_from_scratch_start(refined):
+        # Every box was drawn by a person, so the rows are in the review
+        # writer's order (by frame, then by row id): a drawn box's key is
+        # minted from its content, and two boxes on one frame are in key
+        # order only by chance. The crops follow the stored row order; the
+        # frame order is checked with the frame decisions below.
+        try:
+            require_from_scratch_start(refined, frame_count=n_frames)
+        except FromScratchStartError as exc:
+            raise ValueError(
+                f"Refined detection review run {run_id!r} does not hold as a "
+                f"from-scratch start: {exc}"
+            ) from exc
+    elif row_count:
         expected_order = np.lexsort((keys, frames))
         if not np.array_equal(expected_order, np.arange(row_count, dtype=np.int64)):
             raise ValueError(

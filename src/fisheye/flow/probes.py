@@ -173,8 +173,10 @@ def detection_review_approved(values: Mapping[str, str]) -> str:
     return _review_evidence(values)[1]
 
 
-def training_store_crop_run(values: Mapping[str, str]) -> str:
-    """The store's crops bind to the review the gate accepted."""
+def _crops_bound_to_review(
+    values: Mapping[str, str], review: tuple[Any, str], *, detect_run: str | None
+) -> Any:
+    """The crop run's composition, bound to the review the gate accepted."""
 
     from fisheye.shared.zarr.training_crop_materialization import (
         TrainingCropMaterializationError,
@@ -184,16 +186,14 @@ def training_store_crop_run(values: Mapping[str, str]) -> str:
     )
 
     store = _store(values)
-    if not (store / "crop_runs" / values["crop_run"] / "zarr.json").is_file():
-        raise ProbeNotSatisfied(f"crop run is absent: {store / 'crop_runs' / values['crop_run']}")
-    base, evidence = _review_evidence(values)
+    base, evidence = review
     if evidence != values[GATE_EVIDENCE_KEY]:
         raise ProbeNotSatisfied("the store's review changed after the gate accepted it")
     try:
         bound = bind_training_dataset_composition(
             store,
             crop_run_id=values["crop_run"],
-            detect_run_id=values["detect_run"],
+            detect_run_id=detect_run,
             refined_run_id=values["refined_run"],
         )
     except (ValueError, KeyError, OSError, TrainingCropMaterializationError) as exc:
@@ -201,6 +201,22 @@ def training_store_crop_run(values: Mapping[str, str]) -> str:
     recorded = bound.binding["payload"]["review_surfaces"]["detection"]["review_status_digest"]
     if recorded != base.refined_review_status_digest:
         raise ProbeNotSatisfied("the crops were built from another review")
+    return bound
+
+
+def _require_crop_run_present(values: Mapping[str, str]) -> None:
+    store = _store(values)
+    if not (store / "crop_runs" / values["crop_run"] / "zarr.json").is_file():
+        raise ProbeNotSatisfied(f"crop run is absent: {store / 'crop_runs' / values['crop_run']}")
+
+
+def training_store_crop_run(values: Mapping[str, str]) -> str:
+    """The store's crops bind to the review the gate accepted."""
+
+    _require_crop_run_present(values)
+    bound = _crops_bound_to_review(
+        values, _review_evidence(values), detect_run=values["detect_run"]
+    )
     return str(bound.binding["payload_digest"])
 
 
@@ -558,6 +574,104 @@ def recovered_pose_rows_cover_every_frame(values: Mapping[str, str]) -> str:
     })
 
 
+# --------------------------------------------------------------------------
+# the full-frame training-store chain (workflows/chains/full_frame_training_store.json)
+
+
+def from_scratch_refined_detect_run(values: Mapping[str, str]) -> str:
+    """The box run was started from scratch on this store, for the sealed reason.
+
+    Holds before and after a person draws boxes: the run must stay a
+    from-scratch run (nothing from a detector in it), not stay empty.
+    """
+
+    from fisheye.shared.refined_detect_from_scratch import (
+        FromScratchStartError,
+        require_from_scratch_start,
+    )
+
+    store = _store(values)
+    group = _valid_refined_run(store, values["refined_run"])
+    root = _open(store)
+    if "raw_video" not in root or "images_full" not in root["raw_video"]:
+        raise ProbeNotSatisfied("the store holds no raw_video/images_full")
+    try:
+        start = require_from_scratch_start(
+            group, frame_count=int(root["raw_video/images_full"].shape[0])
+        )
+    except FromScratchStartError as exc:
+        raise ProbeNotSatisfied(f"not a from-scratch box run: {exc}") from exc
+    if start["record"]["reason"] != values["box_start_reason"]:
+        raise ProbeNotSatisfied(
+            "the box run was not started for the reason the task sealed"
+        )
+    return _digest({"run": values["refined_run"], "record": start["record"]})
+
+
+def _from_scratch_review_evidence(values: Mapping[str, str]) -> tuple[Any, str]:
+    from fisheye.shared.refined_detect_from_scratch import declares_from_scratch_start
+    from fisheye.shared.zarr.training_dataset_composition import (
+        validate_training_detection_review_base,
+    )
+
+    store = _store(values)
+    run_path = store / "refined_detect_runs" / values["refined_run"]
+    if not (run_path / "zarr.json").is_file():
+        raise ProbeNotSatisfied(f"box run is absent: {run_path}")
+    if not declares_from_scratch_start(_open(run_path)):
+        # This chain seals no detector run, so it never binds one by selector.
+        raise ProbeNotSatisfied(
+            f"box run {values['refined_run']!r} is not a from-scratch start"
+        )
+    try:
+        base = validate_training_detection_review_base(
+            store, detect_run_id=None, refined_run_id=values["refined_run"]
+        )
+    except (ValueError, KeyError, OSError) as exc:
+        raise ProbeNotSatisfied(str(exc)) from exc
+    if base.from_scratch_start_sha256 is None or base.detect_run_id is not None:
+        raise ProbeNotSatisfied(
+            f"box run {values['refined_run']!r} is not a from-scratch start"
+        )
+    return base, _digest({
+        "refined_run": base.refined_run_id,
+        "box_start_record_sha256": base.from_scratch_start_sha256,
+        "review_status_digest": base.refined_review_status_digest,
+        "refined_bbox_source_digest": base.refined_bbox_source_digest,
+    })
+
+
+def from_scratch_detection_review_approved(values: Mapping[str, str]) -> str:
+    """Gate: a person drew this store's boxes from scratch and the review is approved for training."""
+
+    return _from_scratch_review_evidence(values)[1]
+
+
+def full_frame_training_store_crop_run(values: Mapping[str, str]) -> str:
+    """The crops were cut from the store's full frames at the sealed size, from the accepted review."""
+
+    from fisheye.shared.zarr.training_crop_materialization import (
+        SAMPLED_TRAINING_IMAGES_FULL_MATERIALIZATION_PROVIDER,
+    )
+
+    _require_crop_run_present(values)
+    bound = _crops_bound_to_review(
+        values, _from_scratch_review_evidence(values), detect_run=None
+    )
+    run = _open(_store(values) / "crop_runs" / values["crop_run"])
+    provider = run.attrs.get("training_materialization_provider")
+    if provider != SAMPLED_TRAINING_IMAGES_FULL_MATERIALIZATION_PROVIDER:
+        raise ProbeNotSatisfied(
+            f"the crops were made by {provider!r}, not cut from the store's full frames"
+        )
+    size = int(values["crop_roi_size"])
+    if tuple(int(value) for value in bound.crop.roi_shape) != (size, size):
+        raise ProbeNotSatisfied(
+            f"the crops are {list(bound.crop.roi_shape)} pixels, not the sealed {size} x {size}"
+        )
+    return str(bound.binding["payload_digest"])
+
+
 # Step validators: "this step's destination is published and valid".
 VALIDATORS: dict[str, Probe] = {
     "sampled_training_base": sampled_training_base,
@@ -572,6 +686,8 @@ VALIDATORS: dict[str, Probe] = {
     "recovered_boxes_accepted": recovered_boxes_accepted,
     "recovered_anchor_boxes_run": recovered_anchor_boxes_run,
     "recovered_anchor_boxes_accepted": recovered_anchor_boxes_accepted,
+    "from_scratch_refined_detect_run": from_scratch_refined_detect_run,
+    "full_frame_training_store_crop_run": full_frame_training_store_crop_run,
 }
 
 # Gates: "this recording may proceed", decided from validated evidence in the
@@ -580,6 +696,7 @@ VALIDATORS: dict[str, Probe] = {
 GATES: dict[str, Probe] = {
     "detection_review_approved": detection_review_approved,
     "recovered_pose_rows_cover_every_frame": recovered_pose_rows_cover_every_frame,
+    "from_scratch_detection_review_approved": from_scratch_detection_review_approved,
 }
 
 
