@@ -9644,9 +9644,12 @@ class RegistryMigrationMixin:
           ``recording_identity_current`` row. Consequence: the class has to be
           written by the INSERT that creates the ``recordings`` row, or at
           the latest before that row's identity pointer is inserted. A
-          recording admitted without a class never gains one. Labelling
-          existing rows later would need a migration that replaces this
-          trigger.
+          recording that has an identity and no class never gains one;
+          labelling such rows later would need a migration that replaces
+          this trigger. A row with no class and no identity row (a
+          recording registered before the identity authority existed, or
+          one another store named first) is not protected: an UPDATE can
+          give it either class.
         - ``recording_identity_revisions_reject_duplicate_frame_table`` aborts
           a revision whose evidence claim carries a
           ``session_id_minting.frame_table_sha256`` already carried by the

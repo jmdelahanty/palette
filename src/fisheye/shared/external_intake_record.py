@@ -36,6 +36,17 @@ EXTERNAL_CHROMA_METHOD = "ffmpeg_rawvideo_native_chroma_planes_v1"
 EXTERNAL_CHROMA_NEUTRAL_VALUE = 128
 EXTERNAL_CHROMA_NEUTRAL_TOLERANCE = 0
 
+# ``origin`` of a fact in the record (and in the inspection document) that
+# Palette measured from the bytes, as opposed to one read from a source file
+# or stored as missing.
+EXTERNAL_ORIGIN_MEASURED = "measured_by_palette"
+
+# The manifest field and root attribute that say where the recording context
+# (behavior / free / free) came from, and the value the external route writes:
+# the producer declared nothing, so the context is the route's default.
+EXTERNAL_RECORDING_CONTEXT_ORIGIN_ATTR = "recording_context_origin"
+EXTERNAL_ROUTE_DEFAULT_ORIGIN = "external_route_default_not_declared"
+
 __all__ = [
     "EXTERNAL_CHROMA_METHOD",
     "EXTERNAL_CHROMA_NEUTRAL_TOLERANCE",
@@ -43,4 +54,7 @@ __all__ = [
     "EXTERNAL_DELIVERY_ATTR",
     "EXTERNAL_INTAKE_RECORD_ATTR",
     "EXTERNAL_INTAKE_RECORD_SCHEMA",
+    "EXTERNAL_ORIGIN_MEASURED",
+    "EXTERNAL_RECORDING_CONTEXT_ORIGIN_ATTR",
+    "EXTERNAL_ROUTE_DEFAULT_ORIGIN",
 ]
