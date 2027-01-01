@@ -1064,7 +1064,20 @@ def _import_camera(
     # disk has not moved, so an unchanged video is not read again.
     for item in files.values():
         stored = camera.recording_dir / item["relative_path"]
-        if stored.lstat().st_mode & _WRITE_BITS:
+        info = stored.lstat()
+        # A linked file has two names until its source name is retired (the
+        # store's and the source's); a copied one has the store's only. One
+        # more is a name made since the check before the lock, under which the
+        # stored file could be changed after the receipt.
+        names = 2 if item["materialization"] == MATERIALIZED_BY_LINK else 1
+        if info.st_nlink != names:
+            raise IntakeRefused(
+                f"{item['relative_path']} has {info.st_nlink} names and this import gave it "
+                f"{names}: another hard link was made during the import; remove it first",
+                code="external_source_has_another_hard_link",
+                details={"files": [item["source_name"]]},
+            )
+        if info.st_mode & _WRITE_BITS:
             raise _source_changed(f"{item['relative_path']} became writable in the store")
         if file_ref(camera.recording_dir, item["relative_path"])["sha256"] != item["sha256"]:
             raise _source_changed(
@@ -1151,6 +1164,20 @@ def _has_receipt(camera: _CameraPlan) -> bool:
     return camera.zarr_path.is_dir() and bool(recording_import_receipt_paths(camera.zarr_path))
 
 
+def _source_name_is_a_store_file(folder: Path, camera: _CameraPlan) -> bool:
+    """Whether a source name of the camera is the same file as its store file."""
+
+    for item in camera.files:
+        try:
+            here = (folder / item.name).lstat()
+            there = (camera.recording_dir / item.relative_path).lstat()
+        except OSError:
+            continue
+        if (here.st_dev, here.st_ino) == (there.st_dev, there.st_ino):
+            return True
+    return False
+
+
 def _plan_retirement(
     folder: Path, camera: _CameraPlan, verified: Mapping[str, Any], *, replay: bool
 ) -> tuple[list[tuple[Path, dict[str, Any], list[int], Path | None]], list[str]]:
@@ -1208,9 +1235,15 @@ def _import_under_claim(
     for camera in cameras:
         if camera.serial not in replayed:
             continue
-        # Imported before: check it without reading the video again.
+        # Imported before. When a source name is still the store's own file,
+        # an earlier attempt published the receipt and did not finish, so its
+        # last check (every file by checksum) may never have passed: this run
+        # makes it before it retires that name. Otherwise nothing of the
+        # folder is retired and the video is not read again.
         try:
-            verified[camera.serial] = verify_external_import(camera.zarr_path, hash_files=False)
+            verified[camera.serial] = verify_external_import(
+                camera.zarr_path, hash_files=_source_name_is_a_store_file(folder, camera)
+            )
         except ExternalImportVerificationError as exc:
             if isinstance(exc.__cause__, OSError):
                 raise RuntimeError(f"the store could not be read: {exc}") from exc

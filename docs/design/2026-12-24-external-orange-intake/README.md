@@ -550,6 +550,14 @@ This is the code half of rollout step 5. It does two things and runs nothing: th
 
 **The lab's store.** `import-external` now accepts the lab's recording store as the named store root. A folder inside the lab's store is refused (`external_store_root_inside_the_lab_store`). Every other rule of the store root stands: it is named by the caller, exists, holds no symbolic link, sits below `recordings`, and is not the retired store. `register-external` already required the lab's store for the canonical registry.
 
+**Three tightenings before the lab's store is opened** (from the recheck of step 3; until this change an import could exist only in a scratch store):
+
+- A replay that is about to retire a source name reads every file in full first. A source name that is still the store's own file means an earlier attempt published its receipt and did not finish, so its last check may never have passed. Before, such a replay verified by size and modification time, and a video changed just before the receipt, with its time put back, would have been accepted and its folder emptied. A replay that retires nothing (another copy of an imported folder) still does not read the video again.
+- At the read-back before the receipt, a linked store file must have exactly two names (the store's and the source's) and a copied one exactly one. A hard link made at any time before the receipt is refused (`external_source_has_another_hard_link`), not only one present before the lock.
+- Tests pin the remaining guards the recheck found unpinned: the built-in lab root when the environment names another, the read-back's mode check and checksum check separately, the link count and the inode of a store file left by an interrupted attempt, and the frame table and keyframe file in the hard-link check.
+
+Known limits, unchanged: the test that no module outside `fisheye.intake` names the importer reads import statements in `src/fisheye` only (not `importlib` strings, a star import, or a file under `scripts/`); relative imports are held by the import-linter contract. An empty `PALETTE_RECORDINGS_ROOT` means the working directory to the sealed route, and so to this check.
+
 **What the real import needs, in order.** None of these is done by merging this change:
 
 1. Steps 3, 4a and 4b, the proof module and this change are on main.
