@@ -1560,6 +1560,299 @@ def test_two_simultaneous_jobs_one_name_exactly_one_wins(
     }
 
 
+def _other_job_materializes(
+    case: dict[str, Any], *, staging_root: Path, label: str
+) -> dict[str, Any]:
+    """Another job publishes ``RUN`` through materialize, start to finish."""
+
+    scratch = case["base"] / f"scratch_{label}"
+    scratch.mkdir()
+    return driver.materialize_refined_member_quality(
+        analysis_zarr=case["recording"],
+        refined_run=case["refined_run"],
+        quality_recipe=CONN_ID,
+        quality_recipe_version=None,
+        output_run=RUN,
+        staging_root=staging_root,
+        scratch_root=scratch,
+        source_compute_block_bytes=SMALL_BLOCK,
+        apply=True,
+    )
+
+
+def test_compute_failure_while_another_job_publishes_reports_no_staging_run(
+    plain: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """This job's compute fails before it sealed anything; meanwhile another
+    job (its own staging root) published the name.  The run at the name is
+    not this job's: it has no sealed staging run to compare."""
+
+    other_staging = plain["base"] / "other_staging"
+    real_publish = driver.publish_selector_ineligible_subject_mask_quality_snapshot
+    calls: list[int] = []
+
+    def other_job_then_fail(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 1:
+            other = _other_job_materializes(
+                plain, staging_root=other_staging, label="other"
+            )
+            assert other["status"] == "imported"
+            raise OSError("injected compute failure before anything was written")
+        return real_publish(*args, **kwargs)
+
+    monkeypatch.setattr(
+        driver,
+        "publish_selector_ineligible_subject_mask_quality_snapshot",
+        other_job_then_fail,
+    )
+    code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
+    assert code == 1 and out is None
+    failed = _assert_failure(
+        err,
+        status="failed",
+        step="compute",
+        state="run_name_taken_by_another_writer",
+        staging_exists=False,
+    )
+    assert "injected compute failure" in failed["error"]
+    theirs = _staging_digest(other_staging)
+    assert any(
+        "this job has no sealed staging run" in item and theirs[:12] in item
+        for item in failed["recording_state_evidence"]
+    ), failed["recording_state_evidence"]
+    assert not (plain["staging"] / f"{RUN}.zarr").exists()
+    monkeypatch.undo()
+    _pin_identity(monkeypatch)
+    _valid_in_both_views(plain)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="ownership is read from a staging store this job did not write",
+)
+def test_job_that_loses_a_shared_staging_root_does_not_claim_the_run(
+    plain: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two jobs share one --staging-root.  This job is delayed between plan
+    and compute until the other job has computed into
+    ``<staging-root>/<run>.zarr`` and published the run; this job's compute
+    then fails on the existing destination.  The staging run and the
+    recording's run are the other job's, so the report must not say
+    ``run_published`` (this job's run is there)."""
+
+    real_apply = driver._apply_planned_quality  # noqa: SLF001
+    other: dict[str, Any] = {}
+
+    def delayed_until_the_other_job_published(*args: Any, **kwargs: Any) -> Any:
+        if not other:
+            other["report"] = {}
+            other["report"] = _other_job_materializes(
+                plain, staging_root=plain["staging"], label="other"
+            )
+            other["staging"] = _tree(plain["staging"])
+            other["run"] = _tree(plain["recording"] / FAMILY / RUN)
+        return real_apply(*args, **kwargs)
+
+    monkeypatch.setattr(
+        driver, "_apply_planned_quality", delayed_until_the_other_job_published
+    )
+    code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
+    assert other["report"]["status"] == "imported"
+    assert code == 1 and out is None
+    failed = _assert_failure(
+        err,
+        status="failed",
+        step="compute",
+        state="run_name_taken_by_another_writer",
+        staging_exists=True,
+    )
+    assert any(
+        "this job has no sealed staging run" in item
+        for item in failed["recording_state_evidence"]
+    ), failed["recording_state_evidence"]
+    # Report correction only: the other job's staging store and run are
+    # untouched by this job.
+    assert _tree(plain["staging"]) == other["staging"]
+    assert _tree(plain["recording"] / FAMILY / RUN) == other["run"]
+    monkeypatch.undo()
+    _pin_identity(monkeypatch)
+    _valid_in_both_views(plain)
+
+
+def test_same_bytes_published_by_another_writer_is_not_this_jobs_run(
+    plain: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Equal manifest payload digest, different publication owner.
+
+    After this job's import published (and stamped its owner), an outside
+    actor removes the run and another writer imports this job's own staging
+    store under the same name: the bytes, and so the digest, are this job's,
+    but the publication is not.  Only the owner comparison tells them apart.
+    """
+
+    from fisheye.shared.zarr_helpers import (
+        consolidate_metadata_capture_expected_warnings,
+    )
+
+    real_publish = driver.atomic_publish_run_group
+    real_check = driver._transport_only_copy_check  # noqa: SLF001
+    returned: list[bool] = []
+    owners: dict[str, Any] = {}
+
+    def publish(*args: Any, **kwargs: Any) -> Any:
+        result = real_publish(*args, **kwargs)
+        returned.append(True)
+        return result
+
+    def replace_then_fail(*args: Any, **kwargs: Any) -> Any:
+        if returned and not owners:
+            returned.clear()
+            target = plain["recording"] / FAMILY / RUN
+            owners["ours"] = _run_attrs(plain["recording"])[
+                publisher.ATOMIC_PUBLICATION_OWNER_ATTR
+            ]
+            shutil.rmtree(target)
+            consolidate_metadata_capture_expected_warnings(plain["recording"])
+            imported = driver.import_refined_member_quality(
+                analysis_zarr=plain["recording"],
+                refined_run=plain["refined_run"],
+                output_run=RUN,
+                output_root=plain["staging"],
+            )
+            owners["theirs"] = imported["publication_owner"]["value"]
+            raise RuntimeError("injected failure after the publisher returned")
+        return real_check(*args, **kwargs)
+
+    monkeypatch.setattr(driver, "atomic_publish_run_group", publish)
+    monkeypatch.setattr(driver, "_transport_only_copy_check", replace_then_fail)
+    code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
+    assert code == 1 and out is None
+    assert owners["ours"] != owners["theirs"]
+    failed = _assert_failure(
+        err,
+        status="failed",
+        step="import",
+        state="run_name_taken_by_another_writer",
+        staging_exists=True,
+    )
+    evidence = failed["recording_state_evidence"]
+    # Same digest: no digest difference is reported, only the owner.
+    assert _run_attrs(plain["recording"])["run_manifest"]["payload_digest"] == (
+        _staging_digest(plain["staging"])
+    )
+    assert not any("manifest payload digest" in item for item in evidence), evidence
+    assert any(
+        f"publication owner {owners['theirs']!r} at the name" in item
+        and repr(owners["ours"]) in item
+        for item in evidence
+    ), evidence
+    monkeypatch.undo()
+    _pin_identity(monkeypatch)
+    _valid_in_both_views(plain)
+
+
+# --- outcome-table rows, each driven through the real driver ---------------------
+
+
+def test_error_while_planning_reports_failed_plan_unchanged(
+    plain: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-refusal error while planning (an I/O error) is 1 / failed."""
+
+    def unreadable(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("injected read error while planning")
+
+    before = _tree(plain["recording"])
+    monkeypatch.setattr(driver, "_source_shapes", unreadable)
+    for extra in ((), ("--apply",)):
+        code, out, err = _run(_materialize_argv(plain, *extra), capsys)
+        assert code == 1 and out is None
+        failed = _assert_failure(
+            err, status="failed", step="plan", state="unchanged", staging_exists=False
+        )
+        assert failed["error"] == "OSError: injected read error while planning"
+    assert _tree(plain["recording"]) == before
+    assert not plain["staging"].exists()
+
+
+def test_error_while_planning_with_the_name_present_reports_already_present(
+    plain: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unreadable(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("injected read error while planning")
+
+    (plain["recording"] / FAMILY / RUN).mkdir(parents=True)
+    before = _tree(plain["recording"])
+    monkeypatch.setattr(driver, "_source_shapes", unreadable)
+    code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
+    assert code == 1 and out is None
+    failed = _assert_failure(
+        err,
+        status="failed",
+        step="plan",
+        state="run_name_already_present",
+        staging_exists=False,
+    )
+    assert failed["error"] == "OSError: injected read error while planning"
+    assert _tree(plain["recording"]) == before
+    assert not plain["staging"].exists()
+
+
+def test_compute_failure_before_the_staging_store_reports_no_staging_store(
+    plain: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def failing(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("injected compute failure before the store was created")
+
+    before = _tree(plain["recording"])
+    monkeypatch.setattr(
+        driver, "publish_selector_ineligible_subject_mask_quality_snapshot", failing
+    )
+    code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
+    assert code == 1 and out is None
+    failed = _assert_failure(
+        err, status="failed", step="compute", state="unchanged", staging_exists=False
+    )
+    assert "injected compute failure" in failed["error"]
+    assert failed["staging_store"] == str((plain["staging"] / f"{RUN}.zarr").resolve())
+    assert not (plain["staging"] / f"{RUN}.zarr").exists()
+    assert _tree(plain["recording"]) == before
+
+
+def test_command_line_error_exits_2_with_usage_and_no_json(
+    plain: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """argparse exits 2, like a refusal, but prints usage text and no JSON."""
+
+    full = _materialize_argv(plain, "--apply")
+    index = full.index("--staging-root")
+    for argv in (full[:index] + full[index + 2 :], [*full, "--no-such-option"]):
+        with pytest.raises(SystemExit) as raised:
+            driver.main(argv)
+        assert raised.value.code == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.startswith("usage: ")
+        assert "error:" in captured.err
+        for line in captured.err.splitlines():
+            with pytest.raises(ValueError):
+                json.loads(line)
+    assert not plain["staging"].exists()
+
+
 def test_outcome_table_is_the_same_in_the_docstring_and_the_help() -> None:
     table = driver.MATERIALIZE_OUTCOMES.split("\n\nNotes:")[0].strip()
     doc = "\n".join(
