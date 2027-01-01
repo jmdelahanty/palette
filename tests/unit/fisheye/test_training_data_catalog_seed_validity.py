@@ -188,7 +188,12 @@ def test_a_never_seeded_run_with_rows_excluded_for_their_crop_pixels_stays_not_f
     _editable(store)                              # refined_seed_001, made from the seed
     _unseeded_editable(store)                     # older_001 and refined_older: never seeded
     meta, rows = _catalogue(tmp_path, [store], "excluded")
-    assert meta["schema"] == "palette.training_data_catalog.v4"
+    # This change adds no column and no status value, so it does not bump the
+    # catalogue schema: the schema is whatever the catalogue module declares
+    # (v5 since the ruler cross-check of PR #710).
+    from fisheye.utils.training_data_catalog import CATALOG_SCHEMA
+
+    assert meta["schema"] == CATALOG_SCHEMA
     said = (f"rows_excluded_for_unnamed_crop_pixels: {len(UNNAMED)} of {ROWS} rows {UNNAMED} are not labels: "
             f"their crop pixels have no named format (crop run {fx.CROP_RUN}, rule "
             "palette.crop_rows_unnamed_in_a_run_named_by_row.v1; sampled_images_full_fallback: 2)")
