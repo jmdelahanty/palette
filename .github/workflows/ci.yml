@@ -248,6 +248,7 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
             ci-constraints.txt
+            requirements-megabouts.txt
 
       - name: Restore persistent test fixtures
         uses: actions/cache@v4
@@ -261,6 +262,8 @@ jobs:
         run: |
           python -m pip install -c ci-constraints.txt --upgrade pip
           python -m pip install -c ci-constraints.txt -e ".[dev,gpu]"
+          # Megabouts pins numpy 1.26; see requirements-megabouts.txt.
+          python -m pip install --no-deps --require-hashes -r requirements-megabouts.txt
 
       - name: Select canonical subject-shape fixture owner
         id: subject-shape-fixture-owner

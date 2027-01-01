@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import numpy as np
 
 from fisheye.analysis.subject_shape_runs import (
@@ -42,6 +44,80 @@ from fisheye.shared.keypoint_origin import (
 
 LEGACY_SCHEMA_NAME = "head_tail11_fins_v1"
 SCHEMA_NAME = "head_tail11_fins_v2"
+# The 15-point layout (2026-12-24): the 19 points of ``SCHEMA_NAME`` without
+# the four pectoral fin points (indices 14-17), in the same order, so
+# ``snout_tip`` is index 14. It is a separate skeleton with its own recipe id
+# and run names; a 19-point run is never converted to it. Only an explicit
+# request (``pose_schema``) selects it.
+NO_FINS_SCHEMA_NAME = "head_tail11_v1"
+# Per pose schema: (point count, snout index or None, run-name stem). In
+# every layout the head points are indices 0-2 and the tail stations 3-13.
+_POINT_LAYOUTS = {
+    LEGACY_SCHEMA_NAME: (18, None, "head_tail11_fins"),
+    SCHEMA_NAME: (19, 18, "head_tail11_fins"),
+    NO_FINS_SCHEMA_NAME: (15, 14, "head_tail11"),
+}
+
+
+def checked_pose_schema(schema_name):
+    """``schema_name`` if it is a registered mask-tail layout; refuse anything else."""
+    if schema_name not in _POINT_LAYOUTS:
+        raise ValueError(f"Unsupported recovered pose schema: {schema_name}")
+    return schema_name
+
+
+def layout_point_count(schema_name) -> int:
+    return _POINT_LAYOUTS[checked_pose_schema(schema_name)][0]
+
+
+def layout_snout_index(schema_name):
+    """Index of ``snout_tip`` in the layout; ``None`` when it has no snout point."""
+    return _POINT_LAYOUTS[checked_pose_schema(schema_name)][1]
+
+
+def layout_run_name_stem(schema_name) -> str:
+    """Stem of the layout's keypoint run names: ``<stem>_seed_<version>``, ``<stem>_edit_<version>``."""
+    return _POINT_LAYOUTS[checked_pose_schema(schema_name)][2]
+
+
+RUN_NAME_STEMS = tuple(sorted({layout[2] for layout in _POINT_LAYOUTS.values()}))
+
+# Rules for a saved training row of a layout whose points can be marked not
+# visible (the maintainer, 2026-12-24). Only the 15-point layout can, so only
+# it has an entry. ``required_placed``: points that must be placed for the row
+# to be usable; any other point may be marked. ``swim_bladder`` is the centre
+# of the swim-bladder mask; ``tail_base`` is the start of the tail, at the
+# caudal end of the swim bladder on the body's centreline. Together they fix
+# where the fish is and which way its tail leaves the body.
+# ``marked_row_box_floor``: a row with a marked point is usable only if the
+# box of its placed points meets the merged export's floor
+# (``MIN_MARKED_ROW_BOX_SIDE_PX``). These rows leave through the listing
+# tool, not the merged export, so the floor is applied when the row is saved.
+_MARKED_ROW_RULES = {
+    NO_FINS_SCHEMA_NAME: {
+        "required_placed": ("swim_bladder", "tail_base"),
+        "marked_row_box_floor": True,
+    },
+}
+
+
+def declared_layout(run_attrs):
+    """The mask-tail layout a keypoint run declares (its ``pose_schema`` name); ``None`` for any other run."""
+    schema = run_attrs.get("pose_schema") if run_attrs is not None else None
+    name = schema.get("name") if isinstance(schema, Mapping) else None
+    return name if name in _POINT_LAYOUTS else None
+
+
+def layout_required_placed_points(schema_name) -> tuple[str, ...]:
+    """Labels a usable training row of the layout must have placed; empty when it has no such rule."""
+    return tuple(_MARKED_ROW_RULES.get(schema_name, {}).get("required_placed", ()))
+
+
+def layout_holds_marked_rows_to_box_floor(schema_name) -> bool:
+    """Whether a saved row of the layout with a marked point must meet the box floor."""
+    return bool(_MARKED_ROW_RULES.get(schema_name, {}).get("marked_row_box_floor", False))
+
+
 LEGACY_RECIPE = {
     "id": "recovered_head_oriented_subject_shape_tail11_arclength_v1",
     "orientation": "existing_head3_camera_y_down_axes_in_roi",
@@ -260,6 +336,14 @@ CONTINUOUS_RECIPE_IDS = {
     VISIBLE_ENDPOINT_RECIPE_ID: "recovered_head_oriented_subject_shape_visible_endpoint_tail11_continuous_px_v3",
     HEAD_ANCHORED_RECIPE_ID: "recovered_head_anchored_subject_shape_tail11_continuous_px_v4",
 }
+# The 15-point layout's recipe: the fields of the 19-point continuous recipe
+# (same geometry for the points it keeps) under its own id. It exists in the
+# continuous pixel-edge convention only, and registers no visible-endpoint or
+# head-anchored variant (those belong to mask-Apply tail successors, which
+# this layout does not have).
+NO_FINS_RECIPE_ID = (
+    "recovered_head_oriented_subject_shape_snout_tail11_no_fins_arclength_continuous_px_v1"
+)
 CONTINUOUS_KEYPOINT_HEAD_ORIENTATION = (
     "existing_head3_minus_half_pixel_raster_camera_y_down_axes_in_roi"
 )
@@ -308,6 +392,10 @@ def mask_head_orientation(point_convention=RASTER_INDEX_POINTS) -> str:
 
 
 def recipe_with_visible_endpoint(schema_name, *, point_convention=RASTER_INDEX_POINTS):
+    if schema_name == NO_FINS_SCHEMA_NAME:
+        raise ValueError(
+            f"No visible-endpoint recipe is registered for {NO_FINS_SCHEMA_NAME}"
+        )
     return _in_convention(
         {
             **recipe_for_schema(schema_name),
@@ -344,6 +432,16 @@ def recipe_for_schema(schema_name, *, point_convention=RASTER_INDEX_POINTS):
         return _in_convention(LEGACY_RECIPE, point_convention)
     if schema_name == SCHEMA_NAME:
         return _in_convention(RECIPE, point_convention)
+    if schema_name == NO_FINS_SCHEMA_NAME:
+        if checked_point_convention(point_convention) != CONTINUOUS_PIXEL_EDGE_POINTS:
+            raise ValueError(
+                f"{NO_FINS_SCHEMA_NAME} has only {CONTINUOUS_PIXEL_EDGE_POINTS} "
+                f"recipes; it has no {point_convention} variant"
+            )
+        return {
+            **_in_convention(RECIPE, CONTINUOUS_PIXEL_EDGE_POINTS),
+            "id": NO_FINS_RECIPE_ID,
+        }
     raise ValueError(f"Unsupported recovered pose schema: {schema_name}")
 
 
@@ -359,6 +457,9 @@ def derive_tail_seed(
 ) -> dict[str, np.ndarray]:
     """Keep every row, preserve head coordinates, leave fins/failures as NaNs.
 
+    The layout (point count, snout index) follows ``schema_name``; the
+    15-point layout has no fin points.
+
     ``point_convention`` is the recipe's (see ``CONTINUOUS_RECIPE_IDS``). The
     default, ``raster_index``, is the historical behaviour, byte for byte.
     """
@@ -371,7 +472,8 @@ def derive_tail_seed(
         if point_convention == CONTINUOUS_PIXEL_EDGE_POINTS
         else 0.0
     )
-    include_snout = schema_name == SCHEMA_NAME
+    snout_index = layout_snout_index(schema_name)
+    include_snout = snout_index is not None
     masks, head = np.asarray(masks), np.asarray(head_points)
     if (
         masks.ndim != 4
@@ -426,7 +528,7 @@ def derive_tail_seed(
         accepted = np.asarray(accepted_crop_border_rows)
         if accepted.shape != (n,) or accepted.dtype != np.bool_:
             raise ValueError("Expected one boolean crop-border acceptance per ROI")
-    point_count = 19 if include_snout else 18
+    point_count = layout_point_count(schema_name)
     points = np.full((n, point_count, 2), np.nan, dtype=head.dtype)
     points[:, :3] = head
     origins = np.zeros((n, point_count), dtype=np.uint8)
@@ -507,10 +609,10 @@ def derive_tail_seed(
         snout_reasons = _decode_reason_rows(snout.failure_reason_bytes).copy()
         snout_reasons[snout_valid & ~inside] = "snout_outside_crop"
         snout_valid &= inside
-        points[snout_valid, 18] = snout.point_xy[snout_valid]
+        points[snout_valid, snout_index] = snout.point_xy[snout_valid]
         if offset:
-            points[snout_valid, 18] += points.dtype.type(offset)
-        origins[snout_valid, 18] = ORIGIN_CODES["mask_derived"]
+            points[snout_valid, snout_index] += points.dtype.type(offset)
+        origins[snout_valid, snout_index] = ORIGIN_CODES["mask_derived"]
         result.update(
             {
                 "snout_valid": snout_valid,

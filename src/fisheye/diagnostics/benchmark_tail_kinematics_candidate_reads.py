@@ -742,7 +742,10 @@ def _require_stable_scientific_identity(
         logical["schema_id"] != "analysis.tail_kinematics_runs"
         or logical["schema_version"] != 2
         or logical["method"] != TAIL_KINEMATICS_METHOD
-        or logical["method_version"] != TAIL_KINEMATICS_METHOD_VERSION
+        # Version 1 predates the stored-point-convention record; version 2
+        # carries it. Both stay readable so recorded benchmarks still validate.
+        or type(logical["method_version"]) is not int
+        or logical["method_version"] not in {1, TAIL_KINEMATICS_METHOD_VERSION}
         or logical["row_axis"] != "observation_instance"
         or logical["compute_kernel"] != TAIL_KINEMATICS_COMPUTE_KERNEL
         or type(logical["row_count"]) is not int
