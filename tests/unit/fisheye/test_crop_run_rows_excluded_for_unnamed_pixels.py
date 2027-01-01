@@ -385,6 +385,27 @@ def test_a_refusal_of_the_runs_declared_state_is_one_type_and_still_a_value_erro
         assert counted, name
 
 
+def test_the_refusal_type_is_a_direct_value_error_subclass_under_one_name() -> None:
+    """Pinned for the callers that catch ``ValueError`` or everything.
+
+    The registry crop extractor catches every exception of the resolver so one
+    refused run does not fail its dataset, and older callers catch
+    ``ValueError``; both keep working only while the refusal is a
+    ``ValueError``. Its name is what those callers put in their warnings and
+    failure records, so it is pinned too, with the one class object the two
+    modules export.
+    """
+
+    from fisheye.shared import roi_pixel_contract
+    from fisheye.shared.zarr import crop_consumer
+
+    assert issubclass(CropRunDeclaredStateRefusal, ValueError)
+    assert CropRunDeclaredStateRefusal.__bases__ == (ValueError,)
+    assert CropRunDeclaredStateRefusal.__name__ == "CropRunDeclaredStateRefusal"
+    assert crop_consumer.CropRunDeclaredStateRefusal is roi_pixel_contract.CropRunDeclaredStateRefusal
+    assert CropRunDeclaredStateRefusal is roi_pixel_contract.CropRunDeclaredStateRefusal
+
+
 def test_the_two_refusals_met_on_real_crop_runs_are_reproduced_word_for_word() -> None:
     run, _text = _refused_runs()["crop-video contract of another shape"]
     with pytest.raises(CropRunDeclaredStateRefusal) as raised:
