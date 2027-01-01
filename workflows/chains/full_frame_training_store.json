@@ -9,6 +9,8 @@
     "source_frame_count",
     "frame_count_proof",
     "frame_count_proof_sha256",
+    "frame_count_proof_clock_cross_check",
+    "source_video_sha256_declared",
     "import_config",
     "frame_list",
     "frame_list_sha256",

@@ -317,8 +317,11 @@ What a store built this way lacks, compared with one from the other chain:
 - **A frame clock only if the recording has one where the publisher looks**
   (a manifest-declared one, `<video stem>_meta.csv` beside the video, or
   `recording_frame_index.parquet`). The publisher reads such a file with the
-  lab recorder's meanings. A recording from another producer needs its own
-  loader, which is not on main yet.
+  lab recorder's meanings. A recording from another producer has its own
+  loader (`load_external_acquisition_frame_clock_source`), which the intake
+  uses to publish the clock on the analysis Zarr; the base publisher does not
+  call it, so the base of such a recording says it has no clock. The sealing
+  command does read the analysis Zarr's clock, as described below.
 
 #### Sealing
 
@@ -362,12 +365,47 @@ seals only a recording like this; each refusal names what is missing:
     command re-hashes the frame table; it does not hash the video. The intake
     that admits the recording is the one writer of this record
     (maintainer, 2026-12-25, on whether such a declared count is enough to
-    seal without a full decode: "Yes").
+    seal without a full decode: "Yes"). That writer is not on main yet:
+    `fisheye.intake.external_import` publishes the recording's frame clock and
+    does not yet write this record, so a recording it took in is refused here
+    ("declares no frame-count proof") until it does.
+
+    The declared proof is held against the recording's published frame clock.
+    The sealing command resolves the clock on the analysis Zarr
+    (`resolve_acquisition_frame_clock`) and passes the reader its row count,
+    its record's `source.kind` and, when the record has one, the SHA-256 of
+    the frame table it was built from
+    (`clock_semantic_evidence.frame_table.sha256`):
+    - the proof's frame table must have the clock's row count;
+    - for a clock built from an external producer's frame table (source kind
+      `external_producer_frame_table_csv`) the proof's frame table must also
+      be the file the clock was built from, by SHA-256. A clock built by the
+      lab recorder's loaders records no such checksum, and only the row count
+      is held;
+    - a recording with a declared proof and no published clock, or a clock
+      that does not resolve or is of another camera, is refused by name: the
+      proof cannot be cross-checked.
 
 The declared proof is not a decoded count. It says the container and the frame
 table agree; it does not show that the decoder returns that many frames. The
 sealed task records which proof it was sealed on (`frame_count_proof`,
-`frame_count_proof_sha256`). The base step then decodes the video in order
+`frame_count_proof_sha256`), which clock cross-check was applied
+(`frame_count_proof_clock_cross_check`: `row_count_only` or
+`row_count_and_frame_table_sha256`) and the video's SHA-256 as the proof
+declares it (`source_video_sha256_declared`). For a recording sealed on its
+detection run's full decode the last two say that neither applies
+(`not_applied_detection_run_full_decode`,
+`not_declared_detection_run_full_decode`).
+
+The video's checksum is carried from the proof and not verified at sealing.
+The sealing command never reads the video (maintainer, 2026-12-25: "some of
+those videos will be very difficult to hash because they are so long"), so
+`source_video_sha256_declared` is what the intake recorded, not what the file
+at `video_path` hashes to. A video replaced under an unchanged locator and
+fingerprint is not noticed at sealing. Whoever relies on the video's bytes
+hashes it.
+
+The base step then decodes the video in order
 from frame 0 to the last chosen frame and fails if the video ends first. So
 for the frames the store holds, the frame number is the decode order by
 construction; the count beyond the last chosen frame stays a declaration.

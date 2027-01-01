@@ -7,6 +7,7 @@ tools write. Nothing here starts a job or opens a registry.
 
 from __future__ import annotations
 
+import builtins
 import functools
 import hashlib
 import json
@@ -23,8 +24,16 @@ import torch
 import zarr
 
 from fisheye.flow import chain, probes
+from fisheye.shared.acquisition_frame_clock import (
+    EXTERNAL_FRAME_TABLE_SOURCE_KIND,
+    import_acquisition_frame_clock,
+    publish_acquisition_frame_clock,
+    resolve_acquisition_frame_clock,
+)
 from fisheye.shared.acquisition_frame_count_proof import (
     ACQUISITION_FRAME_COUNT_PROOF_ATTR,
+    CLOCK_CROSS_CHECK_ROW_COUNT_AND_FRAME_TABLE_SHA256,
+    CLOCK_CROSS_CHECK_ROW_COUNT_ONLY,
     PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS,
     acquisition_frame_count_proof_record,
 )
@@ -71,6 +80,8 @@ from fisheye.utils import seal_full_frame_training_store_tasks as seal
 from fisheye.utils import seal_training_store_tasks as crop_stream_seal
 from fisheye.utils import start_refined_detect_from_scratch as start_tool
 
+from tests.unit.fisheye import test_acquisition_frame_clock as lab_clock_fixtures
+from tests.unit.fisheye import test_acquisition_frame_clock_external as external_clock_fixtures
 from tests.unit.fisheye import test_prepare_detect_training_named_run as named_run_fixtures
 from tests.unit.fisheye import test_training_store_chain as crop_stream_chain
 
@@ -81,6 +92,9 @@ RECORDING = "2026-12-01T09-00-00Z_danionella_tank_3"
 CAMERA = "2010093"
 VIDEO = "video/danionella_tank_3.mp4"
 FRAME_TABLE = "video/danionella_tank_3_frames.csv"
+# Where the lab recorder's loaders look for a camera's frame clock.
+LAB_CLOCK_TABLE = "video/danionella_tank_3_meta.csv"
+VIDEO_SHA256 = hashlib.sha256(b"full-frame video").hexdigest()
 FRAMES = 40
 HEIGHT, WIDTH = 96, 128
 CROP = 32
@@ -112,19 +126,69 @@ class _FakeReader:
         pass
 
 
-def _recording(tmp_path: Path, *, proof: str | None = "declared", frames: int = FRAMES) -> Path:
+def _external_frame_table(frames: int) -> str:
+    """A frame table in the form of the other Orange version's producer profile."""
+
+    rows = external_clock_fixtures._rows(frames)
+    return external_clock_fixtures.HEADER + "\n" + "".join(
+        ",".join(map(str, row)) + "\n" for row in rows)
+
+
+def _publish_clock(
+    root: zarr.Group, recording: Path, *, kind: str, rows: int, camera: str = CAMERA
+) -> None:
+    """Publish the recording's frame clock on its analysis Zarr with the real loaders.
+
+    ``external``: from the recording's frame table, by the producer-profile
+    loader an external intake uses; the clock record keeps the table's
+    checksum. ``lab``: from ``<video stem>_meta.csv`` by the lab recorder's
+    loader; that record keeps no checksum of its source.
+    """
+
+    if kind == "external":
+        source = external_clock_fixtures._load(
+            recording, recording / FRAME_TABLE, frames=rows, camera_id=camera)
+        publish_acquisition_frame_clock(root, source)
+        return
+    assert kind == "lab"
+    lab_clock_fixtures._write_clock_csv(recording / LAB_CLOCK_TABLE, frame_count=rows)
+    import_acquisition_frame_clock(
+        root, recording_dir=recording, camera_id=camera, video_path=recording / VIDEO,
+        expected_frame_count=rows)
+
+
+def _recording(
+    tmp_path: Path,
+    *,
+    proof: str | None = "declared",
+    frames: int = FRAMES,
+    clock: str | None = "external",
+    clock_rows: int | None = None,
+    clock_camera: str = CAMERA,
+    proof_table: str = FRAME_TABLE,
+) -> Path:
     """A single-video recording with no crop stream, as an external intake would leave it.
 
     ``proof``: ``"declared"`` stamps the intake's frame-count record;
     ``"detector"`` adds the detection runs of the crop-stream chain's
     single-video fixture; ``None`` leaves the frame count with nothing behind it.
+
+    ``clock`` is the frame clock published on the analysis Zarr
+    (``_publish_clock``), or ``None`` for a recording without one; a detector
+    recording gets none. ``clock_rows`` and ``clock_camera`` make a clock that
+    does not fit the recording. ``proof_table`` is the file the proof declares
+    as its frame table.
     """
 
     recording = tmp_path / "recordings" / RECORDING
     (recording / "video").mkdir(parents=True)
     (recording / VIDEO).write_bytes(b"full-frame video")
-    table = "frame_id\n" + "".join(f"{index}\n" for index in range(frames))
-    (recording / FRAME_TABLE).write_text(table)
+    external_rows = frames if clock_rows is None or clock != "external" else clock_rows
+    (recording / FRAME_TABLE).write_text(_external_frame_table(external_rows))
+    if proof_table != FRAME_TABLE:
+        # Another table of the same length: not the file the clock is built from.
+        (recording / proof_table).write_text(
+            "frame_id\n" + "".join(f"{index}\n" for index in range(frames)))
     analysis = recording / "zarr" / f"{RECORDING}_analysis.zarr"
     root = zarr.open_group(str(analysis), mode="w", zarr_format=3)
     stat = (recording / VIDEO).stat()
@@ -153,7 +217,7 @@ def _recording(tmp_path: Path, *, proof: str | None = "declared", frames: int = 
             "locator": {"kind": "recording_relative", "relative_path": VIDEO},
             "file_fingerprint": {
                 "strategy": "stat_v1",
-                "value": hashlib.sha256(b"full-frame video").hexdigest(),
+                "value": VIDEO_SHA256,
                 "size_bytes": stat.st_size,
                 "mtime_ns": stat.st_mtime_ns,
                 "relocation_stable": False,
@@ -168,18 +232,25 @@ def _recording(tmp_path: Path, *, proof: str | None = "declared", frames: int = 
     frame = stamp_acquisition_camera_frame(
         root, node, import_ownership=stamp_acquisition_import_ownership(root, node)
     )
+    if clock is not None:
+        _publish_clock(
+            root, recording, kind=clock, camera=clock_camera,
+            rows=frames if clock_rows is None else clock_rows)
     if proof == "declared":
         metadata = root.attrs["source_video_metadata"]
         stamp_and_bind_persisted_coordinate_record(node, acquisition_frame_count_proof_record(
             source_total_frames=frames,
+            container_frame_count=frames,
+            frame_table_row_count=frames,
             frame_record_ref=frame.record_ref,
             frame_record_sha256=frame.record_sha256,
             source_video_locator=metadata["locator"],
             source_video_fingerprint=metadata["file_fingerprint"],
             container_frame_count_method="ffprobe_stream_nb_frames",
-            frame_table_relative_path=FRAME_TABLE,
-            frame_table_sha256=hashlib.sha256(table.encode()).hexdigest(),
-            source_video_sha256=hashlib.sha256(b"full-frame video").hexdigest(),
+            frame_table_relative_path=proof_table,
+            frame_table_sha256=hashlib.sha256(
+                (recording / proof_table).read_bytes()).hexdigest(),
+            source_video_sha256=VIDEO_SHA256,
             method_details={"ffprobe": "7.1"},
         ), attr_name=ACQUISITION_FRAME_COUNT_PROOF_ATTR)
     return analysis
@@ -465,10 +536,13 @@ def test_a_random_choice_that_cannot_be_made_is_refused(arguments: dict, reason:
 
 def test_a_sealed_task_is_exactly_this_and_loads_in_the_chain(tmp_path: Path) -> None:
     analysis = _recording(tmp_path)
+    recording = tmp_path / "recordings" / RECORDING
+    # Beside the analysis Zarr: the lock file its clock's publication left.
+    zarr_folder_before = sorted(path.name for path in (recording / "zarr").iterdir())
+    assert analysis.name in zarr_folder_before
 
     result = _seal(analysis, tmp_path)
 
-    recording = tmp_path / "recordings" / RECORDING
     store = recording / "zarr" / f"{RECORDING}_training.zarr"
     campaign = tmp_path / "campaign"
     frame_list = campaign / "frame_lists" / f"{RECORDING}.frames.json"
@@ -483,6 +557,10 @@ def test_a_sealed_task_is_exactly_this_and_loads_in_the_chain(tmp_path: Path) ->
         "source_frame_count": str(FRAMES),
         "frame_count_proof": PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS,
         "frame_count_proof_sha256": node.attrs[f"{ACQUISITION_FRAME_COUNT_PROOF_ATTR}_sha256"],
+        # The proof's table is the file the recording's clock was built from.
+        "frame_count_proof_clock_cross_check": CLOCK_CROSS_CHECK_ROW_COUNT_AND_FRAME_TABLE_SHA256,
+        # As the proof declares it; sealing does not read the video.
+        "source_video_sha256_declared": VIDEO_SHA256,
         "import_config": str(tmp_path / "import.yaml"),
         "frame_list": str(frame_list),
         "frame_list_sha256": hashlib.sha256(frame_list.read_bytes()).hexdigest(),
@@ -504,7 +582,7 @@ def test_a_sealed_task_is_exactly_this_and_loads_in_the_chain(tmp_path: Path) ->
         source_frame_count=FRAMES, count=6, seed=20261225)
     # Nothing was written into the recording.
     assert not store.exists()
-    assert sorted(path.name for path in (recording / "zarr").iterdir()) == [analysis.name]
+    assert sorted(path.name for path in (recording / "zarr").iterdir()) == zarr_folder_before
     # The other chain's runner refuses it: a task belongs to one chain.
     other = chain.parse_definition(json.loads(CROP_STREAM_DEFINITION_PATH.read_text()))
     with pytest.raises(ValueError, match="task is for chain 'full_frame_training_store'"):
@@ -626,8 +704,13 @@ def _remove_the_frame_table(analysis: Path) -> None:
     (_edit_proof_without_its_digest, "acquisition_frame_count_proof does not verify"),
     (lambda analysis: _restamp_proof(analysis, proof="somebody_counted_them"), "not a known method"),
     (lambda analysis: _restamp_proof(analysis, decoded_count=True), "decoded_count must be false"),
-    (lambda analysis: _restamp_proof(analysis, source_total_frames=FRAMES - 1),
+    # A well-formed proof of another frame count: its three counts agree.
+    (lambda analysis: _restamp_proof(
+        analysis, source_total_frames=FRAMES - 1, container_frame_count={"value": FRAMES - 1},
+        frame_table={"row_count": FRAMES - 1}),
      f"source_total_frames is {FRAMES - 1}, expected {FRAMES}"),
+    (lambda analysis: _restamp_proof(analysis, source_total_frames=FRAMES - 1),
+     f"the container's frame count is {FRAMES}, but source_total_frames is {FRAMES - 1}"),
     (lambda analysis: _restamp_proof(analysis, container_frame_count={"value": FRAMES - 1}),
      f"the container's frame count is {FRAMES - 1}"),
     (lambda analysis: _restamp_proof(analysis, frame_table={"row_count": FRAMES + 2}),
@@ -680,6 +763,156 @@ def test_the_optional_field_of_the_declared_proof_may_be_left_out(tmp_path: Path
     assert _seal(analysis, tmp_path)["frame_count_proof"] == PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS
 
 
+# --- the declared proof against the recording's published frame clock -------------------
+
+
+def _clock(analysis: Path):
+    return resolve_acquisition_frame_clock(
+        zarr.open_group(str(analysis), mode="r", use_consolidated=False), required=True)
+
+
+def test_a_proof_whose_table_the_external_clock_was_built_from_is_held_to_its_checksum(
+    tmp_path: Path,
+) -> None:
+    analysis = _recording(tmp_path)
+    clock = _clock(analysis)
+    table_sha256 = hashlib.sha256(
+        (tmp_path / "recordings" / RECORDING / FRAME_TABLE).read_bytes()).hexdigest()
+    assert clock.record["source"]["kind"] == EXTERNAL_FRAME_TABLE_SOURCE_KIND
+    assert clock.record["clock_semantic_evidence"]["frame_table"]["sha256"] == table_sha256
+    assert clock.row_count == FRAMES
+
+    result = _seal(analysis, tmp_path)
+
+    assert result["frame_count_proof_clock_cross_check"] == (
+        CLOCK_CROSS_CHECK_ROW_COUNT_AND_FRAME_TABLE_SHA256)
+    assert _task_values(tmp_path)["frame_count_proof_clock_cross_check"] == (
+        CLOCK_CROSS_CHECK_ROW_COUNT_AND_FRAME_TABLE_SHA256)
+
+
+def test_against_a_lab_recorder_clock_the_proof_is_held_to_the_row_count_only(
+    tmp_path: Path,
+) -> None:
+    analysis = _recording(tmp_path, clock="lab", proof_table="video/frame_ids.csv")
+    clock = _clock(analysis)
+    # The lab recorder's clock record keeps no checksum of the file it was built from.
+    assert clock.record["source"]["kind"] == "orange_camera_metadata_csv"
+    assert "frame_table" not in clock.record["clock_semantic_evidence"]
+    assert clock.row_count == FRAMES
+
+    result = _seal(analysis, tmp_path)
+
+    assert result["frame_count_proof_clock_cross_check"] == CLOCK_CROSS_CHECK_ROW_COUNT_ONLY
+    values = _task_values(tmp_path)
+    assert values["frame_count_proof_clock_cross_check"] == CLOCK_CROSS_CHECK_ROW_COUNT_ONLY
+    assert values["source_video_sha256_declared"] == VIDEO_SHA256
+
+
+def test_a_recording_with_a_declared_proof_and_no_published_clock_is_refused_by_name(
+    tmp_path: Path,
+) -> None:
+    analysis = _recording(tmp_path, clock=None)
+    with pytest.raises(ValueError, match=(
+            f"recording {RECORDING} has no detection run, and a declared frame-count proof "
+            "cannot be cross-checked: the recording has no published acquisition frame "
+            "clock that resolves \\(Missing analysis/acquisition_frame_clock_runs")):
+        _seal(analysis, tmp_path)
+    assert not (tmp_path / "campaign").exists()
+
+
+def _unbind_the_clock(analysis: Path) -> None:
+    root = zarr.open_group(str(analysis), mode="r+", use_consolidated=False)
+    root.attrs["acquisition_frame_clock_sha256"] = "0" * 64
+
+
+def _mark_the_clock_unavailable(analysis: Path) -> None:
+    root = zarr.open_group(str(analysis), mode="r+", use_consolidated=False)
+    root.attrs["acquisition_frame_clock_available"] = False
+
+
+@pytest.mark.parametrize("change,reason", [
+    (_unbind_the_clock, "Root acquisition_frame_clock_sha256 does not bind"),
+    (_mark_the_clock_unavailable, "does not mark the selected acquisition frame clock available"),
+])
+def test_a_published_clock_that_does_not_resolve_is_refused(tmp_path: Path, change, reason) -> None:
+    analysis = _recording(tmp_path)
+    change(analysis)
+    with pytest.raises(ValueError, match=f"recording {RECORDING} .* cannot be cross-checked.*{reason}"):
+        _seal(analysis, tmp_path)
+    assert not (tmp_path / "campaign").exists()
+
+
+@pytest.mark.parametrize("clock", ["external", "lab"])
+def test_a_clock_with_another_row_count_than_the_proofs_table_is_refused(
+    tmp_path: Path, clock: str
+) -> None:
+    analysis = _recording(
+        tmp_path, clock=clock, clock_rows=FRAMES + 1, proof_table="video/frame_ids.csv")
+    assert _clock(analysis).row_count == FRAMES + 1
+    with pytest.raises(ValueError, match=(
+            f"the frame table is declared to have {FRAMES} rows, but the recording's "
+            f"published frame clock has {FRAMES + 1}")):
+        _seal(analysis, tmp_path)
+    assert not (tmp_path / "campaign").exists()
+
+
+def test_an_external_clock_built_from_another_file_than_the_proofs_table_is_refused(
+    tmp_path: Path,
+) -> None:
+    # The same number of rows, and not the file the clock was built from.
+    analysis = _recording(tmp_path, proof_table="video/frame_ids.csv")
+    clock_table = _clock(analysis).record["clock_semantic_evidence"]["frame_table"]["sha256"]
+    declared = hashlib.sha256(
+        (tmp_path / "recordings" / RECORDING / "video/frame_ids.csv").read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match=(
+            f"the frame table is declared with sha256 {declared}, but the recording's "
+            f"published frame clock was built from a file with sha256 {clock_table}")):
+        _seal(analysis, tmp_path)
+    assert not (tmp_path / "campaign").exists()
+
+
+def test_a_clock_of_another_camera_is_refused(tmp_path: Path) -> None:
+    analysis = _recording(tmp_path, clock_camera="2010094")
+    with pytest.raises(ValueError, match=(
+            f"recording {RECORDING}'s published acquisition frame clock is of camera "
+            f"'2010094', not '{CAMERA}'")):
+        _seal(analysis, tmp_path)
+    assert not (tmp_path / "campaign").exists()
+
+
+def test_the_videos_checksum_is_carried_from_the_proof_and_the_video_is_not_read(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Sealing records what the intake declared; it does not hash the video."""
+
+    analysis = _recording(tmp_path)
+    video = tmp_path / "recordings" / RECORDING / VIDEO
+    declared = "ab" * 32
+    assert declared != hashlib.sha256(video.read_bytes()).hexdigest()
+    _restamp_proof(analysis, source_video_sha256=declared)
+    opened: list[str] = []
+    real_path_open, real_open = Path.open, builtins.open
+
+    def watched_path_open(self, *args, **kwargs):
+        opened.append(str(self))
+        return real_path_open(self, *args, **kwargs)
+
+    def watched_open(file, *args, **kwargs):
+        opened.append(str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", watched_path_open)
+    monkeypatch.setattr(builtins, "open", watched_open)
+    _seal(analysis, tmp_path)
+    monkeypatch.undo()
+
+    # A declared checksum that is not the file's is sealed as declared.
+    assert _task_values(tmp_path)["source_video_sha256_declared"] == declared
+    assert str(video) not in opened and str(video.resolve()) not in opened
+    # The frame table, which the reader does hash, was opened.
+    assert [path for path in opened if path.endswith(FRAME_TABLE)]
+
+
 def test_a_recording_with_detection_runs_is_held_to_the_full_decode_proof(tmp_path: Path) -> None:
     """The declared proof is for a recording with no detection run, and never replaces the stronger one."""
 
@@ -690,6 +923,10 @@ def test_a_recording_with_detection_runs_is_held_to_the_full_decode_proof(tmp_pa
         f"detect_runs/{crop_stream_chain.SINGLE_RAW_DETECT}"]
     values = _task_values(tmp_path)
     assert values["frame_count_proof_sha256"] == raw.attrs["detection_acquisition_frame_mapping_sha256"]
+    # No declared proof was read: no clock cross-check and no declared video checksum.
+    assert values["frame_count_proof_clock_cross_check"] == "not_applied_detection_run_full_decode"
+    assert values["source_video_sha256_declared"] == "not_declared_detection_run_full_decode"
+    assert result["frame_count_proof_clock_cross_check"] == "not_applied_detection_run_full_decode"
 
     # With its detection runs unusable it is refused, even if a declared proof is added.
     other = tmp_path / "other"
@@ -700,11 +937,13 @@ def test_a_recording_with_detection_runs_is_held_to_the_full_decode_proof(tmp_pa
     table = (other / "recordings" / RECORDING / FRAME_TABLE).read_bytes()
     stamp_and_bind_persisted_coordinate_record(node, acquisition_frame_count_proof_record(
         source_total_frames=FRAMES,
+        container_frame_count=FRAMES,
+        frame_table_row_count=FRAMES,
         frame_record_ref=f"/analysis/acquisition_camera_frames/{CAMERA}@acquisition_camera_frame",
         frame_record_sha256=node.attrs["acquisition_camera_frame_sha256"],
         source_video_locator=metadata["locator"],
         source_video_fingerprint=metadata["file_fingerprint"],
-        source_video_sha256=hashlib.sha256(b"full-frame video").hexdigest(),
+        source_video_sha256=VIDEO_SHA256,
         container_frame_count_method="ffprobe_stream_nb_frames",
         frame_table_relative_path=FRAME_TABLE,
         frame_table_sha256=hashlib.sha256(table).hexdigest(),

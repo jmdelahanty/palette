@@ -28,6 +28,25 @@ this:
   frame count equals the rows of the recording's frame table. That is not a
   decoded count, and the task records which of the two it was sealed on.
 
+The declared proof is held against the recording's published frame clock,
+which this command resolves on the analysis Zarr
+(``resolve_acquisition_frame_clock(root, required=True)``). The proof's frame
+table must have the clock's row count. For a clock built from an external
+producer's frame table (source kind ``external_producer_frame_table_csv``) it
+must also be the file the clock was built from, by SHA-256; a clock of
+another kind that records its table's SHA-256 is held to it the same way. A
+recording with a declared proof and no published clock is refused: the proof
+cannot be cross-checked. The task records which cross-check was applied
+(``frame_count_proof_clock_cross_check``).
+
+The video is not hashed here. The declared proof carries the video's SHA-256
+as the intake recorded it; this command copies it into the task
+(``source_video_sha256_declared``) and does not read the video to verify it
+(maintainer, 2026-12-25: "some of those videos will be very difficult to hash
+because they are so long"). The task value says what the intake declared,
+not what the file at ``video_path`` hashes to. For a recording sealed on its
+detection run's full decode, both task values say that neither applies.
+
 Frames are chosen in one of two ways, written as the same
 ``palette.sampled_training_frame_list`` document either way:
 
@@ -49,9 +68,10 @@ import argparse
 import json
 from pathlib import Path
 import sys
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from fisheye.flow.chain import seal_task
+from fisheye.shared.acquisition_frame_clock import resolve_acquisition_frame_clock
 from fisheye.shared.acquisition_frame_count_proof import (
     AcquisitionFrameCountProofError,
     require_declared_frame_count_proof,
@@ -78,6 +98,11 @@ from fisheye.utils.seal_training_store_tasks import (
 
 CHAIN_ID = "full_frame_training_store"
 FRAME_COUNT_PROOF_DETECTION_RUN = "detection_run_full_decode_exact_count"
+# Task values of a recording sealed on its detection run's full decode: no
+# declared proof was read, so no clock cross-check was applied and no video
+# checksum was declared.
+NO_CLOCK_CROSS_CHECK_DETECTION_RUN = "not_applied_detection_run_full_decode"
+NO_DECLARED_VIDEO_SHA256_DETECTION_RUN = "not_declared_detection_run_full_decode"
 MIN_CROP_ROI_SIZE = 16
 
 
@@ -87,6 +112,45 @@ def _has_crop_stream(root: Any) -> bool:
     except KeyError:
         return False
     return True
+
+
+def _published_clock_facts(
+    root: Any, analysis_zarr: Path, *, recording_name: str, camera_id: str
+) -> dict[str, Any]:
+    """What the declared proof is held against: the recording's published frame clock.
+
+    The clock's row count, its record's ``source.kind`` and, when the record
+    has one, the SHA-256 of the frame table it was built from
+    (``clock_semantic_evidence.frame_table.sha256``). Refuses a recording
+    whose clock is absent or does not resolve, naming the recording.
+    """
+
+    try:
+        clock = resolve_acquisition_frame_clock(root, required=True)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError(
+            f"{analysis_zarr}: recording {recording_name} has no detection run, and a "
+            "declared frame-count proof cannot be cross-checked: the recording has "
+            f"no published acquisition frame clock that resolves ({exc})"
+        ) from exc
+    if clock.camera_id != camera_id:
+        raise ValueError(
+            f"{analysis_zarr}: recording {recording_name}'s published acquisition "
+            f"frame clock is of camera {clock.camera_id!r}, not {camera_id!r}; a "
+            "declared frame-count proof cannot be cross-checked against it."
+        )
+    facts: dict[str, Any] = {
+        "clock_row_count": clock.row_count,
+        "clock_source_kind": clock.record["source"]["kind"],
+    }
+    evidence = clock.record.get("clock_semantic_evidence")
+    table = evidence.get("frame_table") if isinstance(evidence, Mapping) else None
+    table_sha256 = table.get("sha256") if isinstance(table, Mapping) else None
+    if table_sha256 is not None:
+        # Passed whenever the clock records it. For the external kind the
+        # reader refuses when it is absent.
+        facts["clock_frame_table_sha256"] = table_sha256
+    return facts
 
 
 def stream_facts(analysis_zarr: Path) -> dict[str, Any]:
@@ -130,8 +194,13 @@ def stream_facts(analysis_zarr: Path) -> dict[str, Any]:
         proof_sha256 = _exact_count_proof(
             root, analysis_zarr, frame=frame, video=video, total_frames=total_frames
         )
+        clock_cross_check = NO_CLOCK_CROSS_CHECK_DETECTION_RUN
+        video_sha256_declared = NO_DECLARED_VIDEO_SHA256_DETECTION_RUN
     else:
         node = root[f"analysis/acquisition_camera_frames/{camera_id}"]
+        clock = _published_clock_facts(
+            root, analysis_zarr, recording_name=recording_dir.name, camera_id=camera_id
+        )
         try:
             declared = require_declared_frame_count_proof(
                 node,
@@ -140,14 +209,19 @@ def stream_facts(analysis_zarr: Path) -> dict[str, Any]:
                 frame_record_sha256=frame.record_sha256,
                 video=video,
                 total_frames=total_frames,
+                **clock,
             )
-        except AcquisitionFrameCountProofError as exc:
+        except (AcquisitionFrameCountProofError, TypeError) as exc:
             raise ValueError(
                 f"{analysis_zarr} has nothing behind its frame count of "
                 f"{total_frames} ({SEQUENTIAL_FRAME_DOMAIN}): it has no detection "
                 f"run, and {exc}"
             ) from exc
         proof, proof_sha256 = declared["proof"], declared["record_sha256"]
+        clock_cross_check = declared["clock_cross_check"]
+        # Carried from the proof. The video is not read here, so this is what
+        # the intake declared, not what the file hashes to.
+        video_sha256_declared = declared["source_video_sha256"]
     return {
         "recording_name": recording_dir.name,
         "recording_dir": recording_dir,
@@ -158,6 +232,8 @@ def stream_facts(analysis_zarr: Path) -> dict[str, Any]:
         "source_frame_count": total_frames,
         "frame_count_proof": proof,
         "frame_count_proof_sha256": proof_sha256,
+        "frame_count_proof_clock_cross_check": clock_cross_check,
+        "source_video_sha256_declared": video_sha256_declared,
     }
 
 
@@ -225,6 +301,8 @@ def seal_stream(
         "source_frame_count": str(facts["source_frame_count"]),
         "frame_count_proof": facts["frame_count_proof"],
         "frame_count_proof_sha256": facts["frame_count_proof_sha256"],
+        "frame_count_proof_clock_cross_check": facts["frame_count_proof_clock_cross_check"],
+        "source_video_sha256_declared": facts["source_video_sha256_declared"],
         "import_config": import_config,
         "frame_list": str(frame_list),
         "frame_list_sha256": frame_list_sha256,
@@ -243,6 +321,7 @@ def seal_stream(
         "training_zarr": str(store),
         "frames": len(document["source_frame_indices"]),
         "frame_count_proof": facts["frame_count_proof"],
+        "frame_count_proof_clock_cross_check": facts["frame_count_proof_clock_cross_check"],
         "crop_roi_size": crop_roi_size,
     }
     if frame_lists is not None:
