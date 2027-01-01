@@ -29,6 +29,7 @@ from fisheye.shared.training_zarr_helpers import ROWS_LEFT_OUT_FOR_UNNAMED_PIXEL
 from fisheye.shared.zarr.crop_consumer import (
     CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE,
     CropRunDeclaredStateRefusal,
+    crop_run_can_be_named_by_row,
     crop_run_rows_excluded_for_unnamed_pixels,
 )
 from fisheye.utils import check_training_export_source_digests as check
@@ -788,16 +789,21 @@ def test_readers_outside_the_export_get_what_they_got_for_a_run_not_from_a_v4_se
     assert (exclusion.excluded_row_count, exclusion.not_judged_reason) == (0, reason)
     assert exclusion.resolved and exclusion.not_resolved_reason is None and exclusion.record() == {}
 
-    # A run with seed validity whose seed is not a v4 seed: its written validity, the same rule
-    # name, and the same keypoint-from-masks supervision record as without the refusal.
-    seeded = _hybrid_seeded(tmp_path / "seeded")
+    # A run with seed validity whose seed is not a v4 seed, on a crop run that cannot be named by
+    # row: its written validity, the same rule name, and the same keypoint-from-masks supervision
+    # record as without the refusal.
+    from tests.unit.fisheye.test_export_subject_mask_seed_validity import _seeded_store
+
+    (tmp_path / "seeded").mkdir()
+    seeded = _seeded_store(tmp_path / "seeded")
+    assert not crop_run_can_be_named_by_row(_open(seeded)[CROP])
     _editable(seeded)
     _make_v3(seeded)
     seeded_group = lambda: _open(seeded)[REFINED]  # noqa: E731
     seeded_kwargs = dict(stage_group="refined_subject_masks_runs", mask_labels=labels, rows=ROWS, label="seeded")
     written = sv.refined_run_row_validity_terms(seeded, RUN).valid
     supervised_before, record_before = native._mask_supervision(seeded_group(), labels, ROWS, keep_partial=True)
-    assert not sv.refined_run_row_validity(seeded, RUN)[UNNAMED].any()  # judged: the fallback rows are excluded
+    np.testing.assert_array_equal(sv.refined_run_row_validity(seeded, RUN), written)  # judged: nothing excluded
     _refuse(seeded, CROP, name)
     np.testing.assert_array_equal(sv.refined_run_row_validity(seeded, RUN), written)
     detail = sv.training_row_validity_detail(seeded_group(), **seeded_kwargs)
@@ -1297,37 +1303,59 @@ def test_the_seed_method_that_is_refused_is_exactly_v4_and_a_later_method_is_not
     """The refusals for a seed-made run test the method name ``promptable_subject_mask_seed_v4``.
 
     A seed written under a later method name (a v5) is not recognised by that
-    test until the constant is updated: with a crop run the reader refuses it
-    is treated like a run that is not from such a seed (not judged, exported)
-    instead of being refused. The check against the seed's own unnamed rows
-    does not test the method, so it still applies.
+    test until the constant is updated. Where that matters: a crop run that
+    cannot be resolved, and a seed record that is gone, are refused only for
+    a run the test recognises, so a v5 run keeps its result there. Where it
+    does not: a hybrid crop run the reader refuses stops every mask run, and
+    the check against the seed's own unnamed rows does not test the method.
     """
+
+    from tests.unit.fisheye.test_row_validity_excludes_unnamed_crop_rows import _strip_crop_run
 
     assert sv.SEED_METHOD_NAMED_BY_ROW == "promptable_subject_mask_seed_v4"
     later = "promptable_subject_mask_seed_v5"
-    store = _reviewed_hybrid(tmp_path)
-    root = _open(store, "r+")
-    root["subject_mask_runs/seed_001"].attrs["method"] = later
-    editable = root[REFINED]
-    record = dict(editable.attrs["seed_validity"])
-    record["source_method"] = later
-    editable.attrs["seed_validity"] = record
-    if editable.attrs.get("source_subject_mask_method") == sv.SEED_METHOD_NAMED_BY_ROW:
-        editable.attrs["source_subject_mask_method"] = later
-    for name in LABELS_LR:
-        try:
-            provenance = root[f"{REFINED}/components/{name}/provenance"]
-        except KeyError:
-            continue
-        if provenance.attrs.get("source_method") == sv.SEED_METHOD_NAMED_BY_ROW:
-            provenance.attrs["source_method"] = later
-    assert not sv._made_from_a_seed_named_by_row(_open(store)[REFINED], LABELS_LR)
+
+    def as_a_later_method(store: Path) -> None:
+        root = _open(store, "r+")
+        root["subject_mask_runs/seed_001"].attrs["method"] = later
+        editable = root[REFINED]
+        record = dict(editable.attrs["seed_validity"])
+        record["source_method"] = later
+        editable.attrs["seed_validity"] = record
+        if editable.attrs.get("source_subject_mask_method") == sv.SEED_METHOD_NAMED_BY_ROW:
+            editable.attrs["source_subject_mask_method"] = later
+        for name in LABELS_LR:
+            try:
+                provenance = root[f"{REFINED}/components/{name}/provenance"]
+            except KeyError:
+                continue
+            if provenance.attrs.get("source_method") == sv.SEED_METHOD_NAMED_BY_ROW:
+                provenance.attrs["source_method"] = later
+        assert not sv._made_from_a_seed_named_by_row(_open(store)[REFINED], LABELS_LR)
+
+    (tmp_path / "a").mkdir(), (tmp_path / "b").mkdir(), (tmp_path / "c").mkdir()
     # Judged: the fallback rows are excluded whatever the method is called.
+    store = _reviewed_hybrid(tmp_path / "a")
+    as_a_later_method(store)
     assert not sv.refined_run_row_validity(store, RUN)[UNNAMED].any()
-    # The crop run is refused by the reader: a v4 run would be refused, this one is "not judged".
-    reason = _refuse(store, CROP, "run_manifest of another schema")
+    # Its crop run cannot be resolved: a v4 run is refused, this one keeps its result.
+    _strip_crop_run(store, "refined_subject_masks_runs", RUN)
     exclusion = sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, RUN)
-    assert (exclusion.excluded_row_count, exclusion.not_judged_reason) == (0, reason)
+    assert exclusion.excluded_row_count == 0 and not exclusion.resolved
+    assert "no source_crop_run attribute" in exclusion.not_resolved_reason
+    # Its seed record is gone: a v4 run is refused, this one is not checked.
+    store = _reviewed_hybrid(tmp_path / "b")
+    as_a_later_method(store)
+    _remove(store, "subject_mask_runs/seed_001")
+    assert np.flatnonzero(sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, RUN).excluded_rows
+                          ).tolist() == UNNAMED
+    # The reader refuses its hybrid crop run: refused like every mask run on it, by the other message.
+    store = _reviewed_hybrid(tmp_path / "c")
+    as_a_later_method(store)
+    _refuse(store, CROP, "run_manifest of another schema")
+    with pytest.raises(sv.SeedValidityError, match="can hold rows cut from the full frame") as raised:
+        sv.refined_run_row_validity(store, RUN)
+    assert "promptable_subject_mask_seed_v4" not in str(raised.value)
     # The crop run loses a piece of evidence instead: the seed's own record still stops it.
     del _open(store, "r+")[CROP].attrs["run_manifest"]
     _lose_pixel_verification(_open(store, "r+")[CROP])
@@ -1407,20 +1435,22 @@ def test_known_gap_the_planner_offers_the_excluded_rows_of_a_never_seeded_run(tm
     assert sorted(row for task in tasks for row in task["scope"]["target_roi_indices"]) == NAMED
 
 
-def test_the_planner_stops_only_with_split_empty_seed_and_only_for_a_v4_made_run(tmp_path: Path) -> None:
+def test_the_planner_stops_only_with_split_empty_seed_and_only_where_row_validity_refuses(tmp_path: Path) -> None:
     """When the planner can raise where origin/main's does not.
 
     Only ``--split-empty-seed`` reads row validity, which on this branch asks
-    the crop run. It raises row validity's refusal for a v4-made editable run
-    whose crop run the reader refuses (likewise: whose crop run cannot be
-    resolved, no longer agrees with its seed, or whose seed record is gone).
-    Without that option, and for a run that is not v4-made, it plans as before.
+    the crop run. It then raises row validity's refusal: for any mask run
+    whose acquisition-hybrid crop run the reader refuses, and for a v4-made
+    run whose crop run cannot be resolved, no longer agrees with its seed,
+    or whose seed record is gone. Without that option it plans as before,
+    and so it does for a run that is not v4-made on a refused crop run that
+    cannot be named by row.
     """
 
     store = _hybrid_seeded(tmp_path)
     _editable(store)
     _never_seeded_complete(store)
-    _refuse(store, CROP, "run_manifest of another schema")
+    _refuse(store, CROP, "run_manifest of another schema")  # a hybrid crop run the reader refuses
     seeded = ("--subject-run", "seed_001", "--refined-run", RUN)
     never_seeded = ("--subject-run", "older_001", "--refined-run", "refined_older")
     plans = tmp_path / "plans"
@@ -1429,10 +1459,205 @@ def test_the_planner_stops_only_with_split_empty_seed_and_only_for_a_v4_made_run
     assert summary["rows_without_named_crop_pixels"] == UNNAMED
     summary, _tasks = _plan_mask_tasks(store, plans, "older_plain", *never_seeded)
     assert summary["rows_without_named_crop_pixels"] == []
-    # With it: the never-seeded run is planned (its naming is "not judged": nothing is excluded) ...
-    summary, tasks = _plan_mask_tasks(store, plans, "older_split", *never_seeded, "--split-empty-seed")
+    # With it, both stop: row validity refuses every mask run on a refused hybrid crop run.
+    with pytest.raises(sv.SeedValidityError, match="comes from a promptable_subject_mask_seed_v4 mask seed"):
+        _plan_mask_tasks(store, plans, "seeded_split", *seeded, "--split-empty-seed")
+    with pytest.raises(sv.SeedValidityError, match="can hold rows cut from the full frame"):
+        _plan_mask_tasks(store, plans, "older_split", *never_seeded, "--split-empty-seed")
+    # The crop run is no longer of that kind (and still refused): the never-seeded run is planned,
+    # its naming "not judged"; the v4-made run still stops.
+    crop = _open(store, "r+")[CROP]
+    del crop.attrs["training_materialization_provider"]
+    assert not crop_run_can_be_named_by_row(_open(store)[CROP])
+    summary, tasks = _plan_mask_tasks(store, plans, "older_split_again", *never_seeded, "--split-empty-seed")
     assert summary["empty_seed_rows"] == []
     assert sorted(row for task in tasks for row in task["scope"]["target_roi_indices"]) == list(range(ROWS))
-    # ... and the v4-made run stops with row validity's refusal.
-    with pytest.raises(sv.SeedValidityError, match="cannot be judged"):
-        _plan_mask_tasks(store, plans, "seeded_split", *seeded, "--split-empty-seed")
+    with pytest.raises(sv.SeedValidityError, match="comes from a promptable_subject_mask_seed_v4 mask seed"):
+        _plan_mask_tasks(store, plans, "seeded_split_again", *seeded, "--split-empty-seed")
+
+
+# --- a refused crop run that can hold full-frame rows stops the mask export (2026-12-31) ----
+
+FULL_FRAME_ROWS = "A crop run of this kind can hold rows cut from the full frame"
+
+
+def _never_seeded_on_a_hybrid_crop_run(tmp_path: Path, *, unnamed=UNNAMED) -> Path:
+    """A reviewed, approved run that was never seeded (``refined_older``) on an acquisition-hybrid crop run."""
+
+    store = _hybrid_store(tmp_path / "rec_training.zarr", unnamed=[])
+    _seed(store, tmp_path, **_sealed(unnamed=[]))  # only to give the fixture masks to copy
+    if unnamed:
+        fx.mark_fallback_rows(store, unnamed)
+    root = _open(store, "r+")
+    root.attrs.update({"dataset_id": "rec_plain", "session_uuid": "rec_plain"})
+    if "bbox_norm_coords" not in root[CROP]:
+        root[CROP].create_array("bbox_norm_coords", data=np.zeros((ROWS, 4), dtype=np.float32))
+    _unseeded_editable(store)
+    _approve_all(store, "refined_older")
+    assert crop_run_can_be_named_by_row(_open(store)[CROP])
+    return store
+
+
+def _stamp_a_whole_run_contract(crop) -> None:
+    crop.attrs["roi_pixel_contract_name"] = "orange_mono_pynvvc_luma_uint8_v1"
+
+
+def _a_pixel_source_code_too_few(crop) -> None:
+    del crop["pixel_source_codes"]
+    crop.create_array("pixel_source_codes", data=np.zeros((ROWS - 1,), dtype=np.uint8))
+
+
+# (what is done to the hybrid crop run, fallback rows, the reader's refusal)
+HYBRID_REFUSALS = {
+    "run_manifest of another schema, fallback rows": (
+        lambda crop: crop.attrs.update({"run_manifest": run_manifest_of_another_schema(fx.CROP_RUN)}),
+        UNNAMED, OTHER_SCHEMA_MANIFEST_REFUSAL),
+    "run_manifest of another schema, no fallback row": (
+        lambda crop: crop.attrs.update({"run_manifest": run_manifest_of_another_schema(fx.CROP_RUN)}),
+        [], OTHER_SCHEMA_MANIFEST_REFUSAL),
+    "whole-run contract its evidence does not establish, fallback rows 1 and 3": (
+        _stamp_a_whole_run_contract, [1, 3],
+        "Acquisition-hybrid training crop run declares a pixel contract its evidence does not establish"),
+    "row arrays of different lengths": (
+        _a_pixel_source_code_too_few, UNNAMED, f"Crop run '{fx.CROP_RUN}' per-row arrays differ in length"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(HYBRID_REFUSALS))
+def test_a_never_seeded_run_on_a_refused_hybrid_crop_run_is_refused_and_nothing_is_written(
+    tmp_path: Path, name: str
+) -> None:
+    """Maintainer decision 2026-12-31: the mask export waits until the crop run's metadata is repaired.
+
+    Before it such a run was "not judged": every row exported, the fallback
+    rows included, with only a note in the set.
+    """
+
+    edit, unnamed, text = HYBRID_REFUSALS[name]
+    store = _never_seeded_on_a_hybrid_crop_run(tmp_path, unnamed=unnamed)
+    edit(_open(store, "r+")[CROP])
+    with pytest.raises(CropRunDeclaredStateRefusal) as from_reader:
+        crop_run_rows_excluded_for_unnamed_pixels(_open(store)[CROP], run_id=fx.CROP_RUN)
+    reason = str(from_reader.value)
+    assert reason.startswith(text)
+
+    expected = (
+        f"refined_subject_masks_runs/refined_older: the pixel naming of its crop run crop_runs/{fx.CROP_RUN} "
+        f"cannot be judged ({reason}). A crop run of this kind can hold rows cut from the full frame, and "
+        "while the reader refuses the run they cannot be told from the others; the crop run's metadata must "
+        "be repaired before its masks are exported"
+    )
+    group = _open(store)["refined_subject_masks_runs/refined_older"]
+    kwargs = dict(stage_group="refined_subject_masks_runs", mask_labels=LABELS_LR, rows=ROWS,
+                  label="refined_subject_masks_runs/refined_older")
+    for refuse in (
+        lambda: sv.refined_run_row_validity(store, "refined_older"),
+        lambda: sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, "refined_older"),
+        lambda: sv.training_row_validity(group, **kwargs),
+        lambda: sv.training_row_validity_detail(group, **kwargs),
+    ):
+        with pytest.raises(sv.SeedValidityError) as raised:
+            refuse()
+        assert str(raised.value) == expected
+        assert isinstance(raised.value.__cause__, CropRunDeclaredStateRefusal)
+    # The subject run it was made from, likewise.
+    with pytest.raises(sv.SeedValidityError, match=FULL_FRAME_ROWS):
+        sv.training_row_validity(
+            _open(store)["subject_mask_runs/older_001"], stage_group="subject_mask_runs", mask_labels=LABELS_LR,
+            rows=ROWS, label="subject_mask_runs/older_001")
+    # The export: its usual error, naming the store, the run, the crop run and the reader's reason.
+    out = tmp_path / "out.zarr"
+    with pytest.raises(ValueError, match=FULL_FRAME_ROWS) as raised:
+        _mask_export(store, out, run="refined_older")
+    message = str(raised.value)
+    assert message.startswith("rec_training.zarr: refined_subject_masks_runs/refined_older: the pixel naming of "
+                              f"its crop run crop_runs/{fx.CROP_RUN} cannot be judged ({reason}).")
+    assert not (out / "zarr.json").exists() or "training_export" not in dict(_open(out).attrs)
+    with pytest.raises(ValueError, match=FULL_FRAME_ROWS):
+        mask_export.export_merged_subject_mask_training_zarr(
+            store, tmp_path / "selection.zarr", run_name="export_run",
+            source_stage_group="refined_subject_masks_runs", subject_run="refined_older",
+            subject_label_schema="subject_v1_lr", record_source_selection=True)
+
+
+def test_row_arrays_of_different_lengths_on_a_crop_run_that_cannot_be_named_by_row_are_not_judged(
+    tmp_path: Path,
+) -> None:
+    """Such a crop run can never have an excluded row, so the export is made as on main, with the record."""
+
+    store = _plain_reviewed(tmp_path / "plain.zarr")
+    before = _plain_export(store, tmp_path / "before.zarr")
+    crop = _open(store, "r+")[PLAIN_CROP]
+    assert not crop_run_can_be_named_by_row(crop)
+    crop.create_array("roi_coordinates_full", data=np.zeros((5, 2), dtype=np.int32))  # four crops, five windows
+    with pytest.raises(CropRunDeclaredStateRefusal, match="per-row arrays differ in length") as from_reader:
+        crop_run_rows_excluded_for_unnamed_pixels(_open(store)[PLAIN_CROP], run_id="crop_001")
+    assert sv.refined_run_row_validity(store, "refined_subject_masks_001") is None
+    out = _plain_export(store, tmp_path / "out.zarr")
+    assert _content(out) == _content(before)
+    (record,) = _training_export(out)[NOT_JUDGED_KEY]
+    assert record["reason"] == str(from_reader.value)
+
+
+def test_when_the_question_itself_is_refused_the_run_is_refused_not_left_unjudged(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Never "not judged" on uncertainty; and an error that is not a refusal of the run is raised as it is."""
+
+    from fisheye.shared.zarr import crop_consumer
+
+    store = _plain_reviewed(tmp_path / "plain.zarr")
+    reason = _refuse(store, PLAIN_CROP, "crop-video contract of another shape")
+    exclusion = sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, "refined_subject_masks_001")
+    assert exclusion.not_judged_reason == reason  # the question is answered: it cannot be named by row
+
+    def refused(*_args, **_kwargs):
+        raise CropRunDeclaredStateRefusal("the provider attribute cannot be read as a provider")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(crop_consumer, "crop_run_can_be_named_by_row", refused)
+        with pytest.raises(sv.SeedValidityError, match=FULL_FRAME_ROWS) as raised:
+            sv.refined_run_row_validity(store, "refined_subject_masks_001")
+        assert reason in str(raised.value)
+        with pytest.raises(ValueError, match=FULL_FRAME_ROWS):
+            _plain_export(store, tmp_path / "out.zarr")
+
+    def broken(*_args, **_kwargs):
+        raise OSError("the attributes cannot be read")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(crop_consumer, "crop_run_can_be_named_by_row", broken)
+        with pytest.raises(OSError, match="the attributes cannot be read"):
+            sv.refined_run_row_validity(store, "refined_subject_masks_001")
+
+
+def test_the_question_reads_one_attribute_and_can_be_asked_of_a_run_the_reader_refuses(tmp_path: Path) -> None:
+    """``crop_run_can_be_named_by_row`` looks at ``training_materialization_provider`` and nothing else.
+
+    So it answers for a run whose manifest is invalid (the real Batman
+    2026-07-21 runs: the reader refuses them, and they are hybrid runs).
+    """
+
+    store = _never_seeded_on_a_hybrid_crop_run(tmp_path)
+    crop = _open(store, "r+")[CROP]
+    crop.attrs["run_manifest"] = run_manifest_of_another_schema(fx.CROP_RUN)
+    _a_pixel_source_code_too_few(crop)
+    log = sd.SourceReadLog()
+    assert crop_run_can_be_named_by_row(_open(store)[CROP], reads=log.view(prefix=CROP)) is True
+    assert [(e["path"], e["name"], e["value"]) for e in log.attributes("labels")] == [
+        (CROP, "training_materialization_provider", "sampled_acquisition_crop_video_hybrid")]
+    assert log.arrays() == {} and log.absent("labels") == []
+
+
+def test_the_two_exports_agree_on_a_refused_hybrid_crop_run(tmp_path: Path, monkeypatch) -> None:
+    """Neither exports from it. The keypoint export raises the reader's own refusal, unwrapped."""
+
+    built, manifest = _keypoint_source(tmp_path, monkeypatch, success=[True, True, True])
+    crop = _open(built.store, "r+")[f"crop_runs/{built.crop_run}"]
+    _stamp_a_whole_run_contract(crop)  # a whole-run name on a run with fallback rows
+    with pytest.raises(CropRunDeclaredStateRefusal, match="its evidence does not establish"):
+        _keypoint_export(tmp_path, manifest)
+    del crop.attrs["roi_pixel_contract_name"]
+    crop.attrs["run_manifest"] = run_manifest_of_another_schema(built.crop_run)
+    with pytest.raises(CropRunDeclaredStateRefusal, match="Invalid crop run_manifest"):
+        _keypoint_export(tmp_path, manifest)

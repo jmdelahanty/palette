@@ -219,8 +219,10 @@ leave a run that could never be approved through partial tasks. The two
 change together in the follow-up. A test pins today's behaviour
 (`tests/unit/fisheye/test_export_leaves_out_rows_without_named_pixels.py`).
 With `--split-empty-seed` the planner reads row validity, so it stops with
-row validity's refusal for a v4-made run whose crop run cannot be judged or
-no longer agrees with its seed; it does not stop for any other run.
+row validity's refusal: for any mask run whose acquisition-hybrid crop run
+the reader refuses, and for a v4-made run whose crop run cannot be
+resolved, no longer agrees with its seed, or whose seed record is gone.
+Without that option it never reads row validity and plans as before.
 
 Both exports say so in the set, once per source and only for a source that
 left rows out: root attribute
@@ -246,38 +248,66 @@ such rows: the 2026-12-07 pigmented store (2 of 2,266) and two reviewed
 Batman stores of 2026-07-21T20-12-57Z, arena_1 and arena_3
 (`..._reviewed_acquisition_crops_384_v1_training.zarr`, 1 of 200 each).
 
-A crop run whose pixel naming cannot be judged (built 2026-12-25 ahead of
-the maintainer's decision). The reader refuses a crop run whose own stored
+A crop run the reader refuses (maintainer decision 2026-12-31: "I agree
+with mask export waiting"). The reader refuses a crop run whose own stored
 state cannot be read as a pixel naming
-(`crop_consumer.CropRunDeclaredStateRefusal`). On the real training stores
-28 crop runs in 24 July 2026 stores are refused: 20 crop-video runs
-(DefaultScreen 07-01/02, GoodCopBadCop 07-02) declare a pixel contract that
-differs from their source profile, and 8 Batman 07-21 runs carry a
-`run_manifest` written under another schema. That is a defect of those crop
-runs' metadata, and this change does not repair it. What it does: a mask run
-that is a `promptable_subject_mask_seed_v4` seed, or was made from one, is
-refused by row validity and by the export, naming the run and giving the
-reader's reason; any other mask run is exported exactly as before the rule
-(every row, the same validity and rule name), and the set says so for that
-source in `training_export.sources_whose_crop_pixel_naming_could_not_be_judged`:
+(`crop_consumer.CropRunDeclaredStateRefusal`): a declared pixel contract
+that contradicts its source profile or its evidence, a `run_manifest` of
+another schema, a stamped compression record that disagrees, row arrays of
+different lengths. That is a defect of the crop run's metadata, and nothing
+here repairs it. What happens to the masks on such a crop run depends on
+whether the crop run could hold full-frame fallback rows at all:
 
-```json
-{"source_index": 0, "source_crop_run": "crop_default_screen_...",
- "rule": "palette.crop_rows_unnamed_in_a_run_named_by_row.v1",
- "outcome": "not_judged_every_row_exported",
- "reason": "Acquisition crop-video run declares a pixel contract that differs from its authoritative PyNvVC luma source profile."}
-```
+- **A crop run that can be named by row** (an acquisition-hybrid run,
+  `crop_run_can_be_named_by_row`: `training_materialization_provider` is
+  `sampled_acquisition_crop_video_hybrid`; the question reads that one
+  attribute, so it is answered also for a run whose manifest is invalid).
+  Such a run can hold rows cut from the full frame, and while the reader
+  refuses it they cannot be told from the others. Row validity refuses
+  every mask run on it, seeded or not, and the mask export refuses with it:
+  the export waits until the crop run's metadata is repaired or the crop
+  run is built again. The refusal names the mask run, the crop run and the
+  reader's reason. If the question cannot be answered the run is treated
+  as one that can be named by row.
+- **Any other crop run.** It can never have an excluded row, so its pixel
+  naming is "not judged" and its masks are exported exactly as before the
+  rule (every row, the same validity and rule name). The set says so for
+  that source in
+  `training_export.sources_whose_crop_pixel_naming_could_not_be_judged`:
 
-`reason` is the reader's refusal, word for word. The key is absent when no
-source is in that state, and it is a different key from
-`rows_left_out_for_unnamed_pixels`: nothing was left out. What the reader
-asked of the crop run before it refused is in the source record, the
-attribute it refused on included, so once the crop run is repaired the check
-command reads the source as changed (a re-export could then leave rows out).
-The keypoint export does not apply this: it asks only acquisition-hybrid
-crop runs, the 20 crop-video runs are not of that provider, and a hybrid
-crop run the reader refuses (the 8 Batman runs) is refused where the export
-resolves its pixel contract, as origin/main already refused it.
+  ```json
+  {"source_index": 0, "source_crop_run": "crop_default_screen_...",
+   "rule": "palette.crop_rows_unnamed_in_a_run_named_by_row.v1",
+   "outcome": "not_judged_every_row_exported",
+   "reason": "Acquisition crop-video run declares a pixel contract that differs from its authoritative PyNvVC luma source profile."}
+  ```
+
+  `reason` is the reader's refusal, word for word. The key is absent when
+  no source is in that state, and it is a different key from
+  `rows_left_out_for_unnamed_pixels`: nothing was left out. What the reader
+  asked of the crop run before it refused is in the source record, the
+  attribute it refused on and the provider attribute included, so once the
+  crop run is repaired the check command reads the source as changed.
+
+A mask run that is a `promptable_subject_mask_seed_v4` seed, or was made
+from one, is refused on either kind of crop run.
+
+Measured on the real training stores (a read-only pass, 2026-12-25 to
+2026-12-31; 153 stores, 280 crop runs): the reader refuses 28 crop runs.
+20 are not hybrid runs (16 DefaultScreen runs of 2026-07-01/02 and 4
+GoodCopBadCop runs of 2026-07-02: crop-video runs that declare a pixel
+contract differing from their source profile) and keep exporting, with the
+record above. 8 are the hybrid runs of Batman 2026-07-21T20-12-57Z, arenas
+1 to 4, a keypoint-review store and a mask-review store each, whose
+`run_manifest` was written under another schema; the arena_1 and arena_3
+runs hold one fallback row each. The mask exports of those four mask-review
+stores wait until the crop runs' manifests are repaired or the crop runs
+are rebuilt.
+
+The keypoint export agrees: it asks only acquisition-hybrid crop runs, and
+a hybrid crop run the reader refuses stops it with the reader's own
+refusal (where the pixel contract is resolved, or where the rows are
+decided). The 20 crop-video runs are not asked and export as before.
 
 A crop run that loses its evidence after a seed was made (review of
 PR #714). The rule reads the crop run as it is now. If an acquisition-hybrid

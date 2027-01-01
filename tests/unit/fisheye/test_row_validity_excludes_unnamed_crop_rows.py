@@ -498,13 +498,16 @@ def test_a_v3_shaped_seed_on_a_crop_run_with_fallback_rows_still_loses_them(tmp_
     assert bool(sv.refined_run_row_validity_terms(store, RUN).valid[UNNAMED[0], BODY])
 
 
-def test_a_crop_run_the_reader_refuses_stops_a_v4_run_and_leaves_any_other_run_as_it_was(tmp_path) -> None:
-    """The reader's refusal of the crop run's declared state (2026-12-25).
+def test_a_hybrid_crop_run_the_reader_refuses_stops_every_mask_run_on_it(tmp_path) -> None:
+    """The reader's refusal of an acquisition-hybrid crop run (maintainer decision 2026-12-31).
 
-    A run from a v4 seed is refused, as when its crop run cannot be resolved.
-    Any other run keeps the result it had before the rule: its pixel naming
-    cannot be judged, nothing is excluded, and the exclusion says so with the
-    reader's own text. (Before, every run raised the helper's error.)
+    Such a crop run can hold rows cut from the full frame, and while the
+    reader refuses it they cannot be told from the others. A run from a v4
+    seed is refused with its own message, as when its crop run cannot be
+    resolved; any other mask run on it is refused too. (Between 2026-12-25
+    and the decision a run that is not from a v4 seed kept its result, "not
+    judged"; that now holds only for crop runs that cannot be named by row,
+    see test_export_leaves_out_rows_without_named_pixels.py.)
     """
 
     store = _hybrid_seeded(tmp_path)
@@ -521,13 +524,21 @@ def test_a_crop_run_the_reader_refuses_stops_a_v4_run_and_leaves_any_other_run_a
     assert RUN in str(raised.value) and str(from_helper.value) in str(raised.value)
     assert "cannot be judged" in str(raised.value) and raised.value.__cause__ is not None
     assert type(raised.value.__cause__) is type(from_helper.value)
-    # A run that is not from a v4 seed: what it returned before the rule, and why nothing was judged.
-    assert sv.refined_run_row_validity(store, "refined_older") is None
-    exclusion = sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, "refined_older")
-    assert exclusion.excluded_row_count == 0 and not exclusion.excluded_rows.any()
-    assert exclusion.not_judged_reason == str(from_helper.value)
-    # Not the same outcome as a crop run that cannot be resolved.
-    assert exclusion.resolved and exclusion.not_resolved_reason is None and exclusion.record() == {}
+    assert "comes from a promptable_subject_mask_seed_v4 mask seed" in str(raised.value)
+    # A run that is not from a v4 seed, on the same hybrid crop run: refused as well.
+    for refuse in (
+        lambda: sv.refined_run_row_validity(store, "refined_older"),
+        lambda: sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, "refined_older"),
+    ):
+        with pytest.raises(sv.SeedValidityError, match="cannot be judged") as raised:
+            refuse()
+        message = str(raised.value)
+        assert message.startswith(
+            f"refined_subject_masks_runs/refined_older: the pixel naming of its crop run crop_runs/{fx.CROP_RUN} "
+            f"cannot be judged ({from_helper.value}). ")
+        assert "can hold rows cut from the full frame" in message and "must be repaired" in message
+        assert "promptable_subject_mask_seed_v4" not in message
+        assert type(raised.value.__cause__) is type(from_helper.value)
 
 
 def _outside_the_family():

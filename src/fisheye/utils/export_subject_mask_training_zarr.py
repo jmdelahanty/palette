@@ -430,9 +430,10 @@ class SubjectResolvedSource:
     source_rows: Optional[np.ndarray] = None
     # The exclusion those rows come from; None when no row is left out.
     rows_left_out: Optional[UnnamedCropRowExclusion] = None
-    # Set when the crop pixel reader refused the crop run, so that its rows
-    # without a named format could not be told and every row is exported: the
-    # exclusion, whose ``not_judged_reason`` is the reader's text. None otherwise.
+    # Set when the crop pixel reader refused a crop run that cannot be named by
+    # row: it can have no row without a named format, its naming is "not judged"
+    # and every row is exported. The exclusion, whose ``not_judged_reason`` is the
+    # reader's text. None otherwise.
     pixel_naming_not_judged: Optional[UnnamedCropRowExclusion] = None
 
 
@@ -1872,9 +1873,11 @@ def export_merged_subject_mask_training_zarr_from_sources(
     # named format, so other exports are unchanged.
     if rows_left_out_records:
         training_export[ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY] = rows_left_out_records
-    # Written only when the crop pixel reader refused a source's crop run (a run
-    # that is not from a v4 seed: one that is, is refused), so other exports are
-    # unchanged. Such a source exports every row, as before the rule existed.
+    # Written only when the crop pixel reader refused the crop run of a source
+    # that is still exported: a crop run that cannot be named by row, so that it
+    # can hold no full-frame row (one that can is refused, and so is a run from a
+    # v4 seed). Other exports are unchanged. Such a source exports every row, as
+    # before the rule existed.
     if not_judged_records:
         training_export[CROP_PIXEL_NAMING_NOT_JUDGED_KEY] = not_judged_records
     # The 2026-12-23 options write their records only when asked for.

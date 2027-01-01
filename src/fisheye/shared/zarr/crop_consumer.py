@@ -686,6 +686,14 @@ def crop_run_can_be_named_by_row(
     such a run (per-row arrays of different lengths, an invalid manifest) to
     the consumers that need the run named: an export that excludes nothing
     is made as before.  ``reads``, when given, is told the attribute.
+
+    It is also what decides, for a consumer of reviewed masks, what a run the
+    row reader refuses means (maintainer decision 2026-12-31): a run that
+    can be named by row can hold rows cut from the full frame, so its masks
+    wait until it is repaired; any other refused run can have no such row
+    and its masks are used as before.  Nothing but the attribute is read, so
+    the question has an answer for a run whose manifest or row arrays the
+    row reader refuses.
     """
 
     attrs = crop_group.attrs

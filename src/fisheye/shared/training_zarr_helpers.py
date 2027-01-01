@@ -353,9 +353,10 @@ ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY = "rows_left_out_for_unnamed_pixels"
 
 
 # ``training_export`` key of a merged export with a source whose crop run the
-# crop pixel reader refused (``crop_consumer.CropRunDeclaredStateRefusal``): the
-# rows without a named pixel format could not be told, and nothing was left
-# out for that source.  One entry per such source
+# crop pixel reader refused (``crop_consumer.CropRunDeclaredStateRefusal``) and
+# that cannot be named by row: it can hold no row without a named pixel
+# format, and nothing was left out for that source (a refused crop run that
+# can be named by row stops the export).  One entry per such source
 # (:func:`crop_pixel_naming_not_judged_record`).  Absent when there is none.
 CROP_PIXEL_NAMING_NOT_JUDGED_KEY = "sources_whose_crop_pixel_naming_could_not_be_judged"
 

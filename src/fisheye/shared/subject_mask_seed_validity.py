@@ -543,12 +543,13 @@ class UnnamedCropRowExclusion:
     refused).
 
     ``not_judged_reason`` is a different outcome: the crop run was found and
-    read, and the crop pixel reader refused what the run declares about
-    itself (``crop_consumer.CropRunDeclaredStateRefusal``), so which of its
-    rows are named cannot be judged. The reason is the reader's own text.
-    Nothing is excluded then either, for the same runs only: a run from a
-    ``SEED_METHOD_NAMED_BY_ROW`` seed is refused. ``resolved`` is true and
-    ``not_resolved_reason`` is ``None`` in that case.
+    read, the crop pixel reader refused what the run declares about itself
+    (``crop_consumer.CropRunDeclaredStateRefusal``), and the crop run is of
+    a kind that cannot be named by row, so it can have no excluded row.
+    The reason is the reader's own text. Nothing is excluded then. A crop
+    run that can be named by row is refused instead, and so is a run from a
+    ``SEED_METHOD_NAMED_BY_ROW`` seed on any crop run. ``resolved`` is true
+    and ``not_resolved_reason`` is ``None`` in that case.
     """
 
     excluded_rows: np.ndarray
@@ -941,14 +942,24 @@ def rows_excluded_for_unnamed_crop_pixels(
     declares about itself (``crop_consumer.CropRunDeclaredStateRefusal``: a
     declared pixel contract that contradicts its source profile, a
     ``run_manifest`` of another schema, ...), its pixel naming cannot be
-    judged. The same two cases apply: a run that is a
-    ``SEED_METHOD_NAMED_BY_ROW`` seed or was made from one is refused
-    (``SeedValidityError``, naming the run and carrying the reader's text);
-    any other run excludes nothing and carries the reader's text in
-    ``not_judged_reason``, which is kept apart from ``not_resolved_reason``.
-    Crop runs written before pixel formats were named can be in that state,
-    and their labels are used as before. No other error of the reader is
-    caught.
+    judged. What follows depends on the crop run (maintainer decision
+    2026-12-31):
+
+    - a crop run that can be named by row
+      (``crop_consumer.crop_run_can_be_named_by_row``: an acquisition-hybrid
+      run, the only kind that can hold rows cut from the full frame): every
+      mask run on it is refused (``SeedValidityError``, naming the run, the
+      crop run and the reader's text), seeded or not, until the crop run's
+      metadata is repaired. The same when that question is itself refused;
+    - any other crop run, which can never have an excluded row: nothing is
+      excluded, and ``not_judged_reason`` carries the reader's text, kept
+      apart from ``not_resolved_reason``. Crop runs written before pixel
+      formats were named can be in that state, and their labels are used
+      as before.
+
+    A run that is a ``SEED_METHOD_NAMED_BY_ROW`` seed or was made from one is
+    refused on either kind of crop run, with its own message. No other
+    error of the reader is caught.
 
     When the crop run is judged, its answer is held to the seed's (review of
     PR #714, S2). A seed run that stores its reasons wrote
@@ -989,16 +1000,16 @@ def rows_excluded_for_unnamed_crop_pixels(
         from fisheye.shared.zarr.crop_consumer import (
             CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE,
             CropRunDeclaredStateRefusal,
+            crop_run_can_be_named_by_row,
             crop_run_rows_excluded_for_unnamed_pixels,
         )
 
         # The one read of the crop run. The helper notes what it reads itself, as it
         # reads it, in ``store_reads`` seen from the crop run.
+        crop_reads = store_reads.view(prefix=f"crop_runs/{crop_run}") if store_reads is not None else None
         try:
             found = crop_run_rows_excluded_for_unnamed_pixels(
-                crop_group, run_id=str(crop_run),
-                reads=store_reads.view(prefix=f"crop_runs/{crop_run}") if store_reads is not None else None,
-            )
+                crop_group, run_id=str(crop_run), reads=crop_reads)
         except CropRunDeclaredStateRefusal as refusal:
             # The reader refuses what the crop run declares about itself, so which of
             # its rows are named cannot be judged. Only this type is caught: a wrong
@@ -1008,6 +1019,25 @@ def rows_excluded_for_unnamed_crop_pixels(
                     f"{label} comes from a {SEED_METHOD_NAMED_BY_ROW} mask seed but the pixel naming of "
                     f"its crop run crop_runs/{crop_run} cannot be judged ({refusal}), so its rows without "
                     "named crop pixels cannot be told from the others"
+                ) from refusal
+            # Maintainer decision 2026-12-31 ("I agree with mask export waiting"). Only a
+            # crop run that can be named by row (an acquisition-hybrid run) can hold rows
+            # cut from the full frame. While the reader refuses such a run those rows
+            # cannot be told from the others, so every mask run on it is refused, seeded
+            # or not. A crop run of any other kind can never have an excluded row: its
+            # naming is "not judged" and its masks are used as before. When the question
+            # itself is refused the run is treated as one that can: never "not judged"
+            # on uncertainty.
+            try:
+                can_hold_fallback_rows = crop_run_can_be_named_by_row(crop_group, reads=crop_reads)
+            except CropRunDeclaredStateRefusal:
+                can_hold_fallback_rows = True
+            if can_hold_fallback_rows:
+                raise SeedValidityError(
+                    f"{label}: the pixel naming of its crop run crop_runs/{crop_run} cannot be judged "
+                    f"({refusal}). A crop run of this kind can hold rows cut from the full frame, and while "
+                    "the reader refuses the run they cannot be told from the others; the crop run's metadata "
+                    "must be repaired before its masks are exported"
                 ) from refusal
             return _nothing_excluded(
                 rows, crop_run=crop_run, crop_rule=CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE,
