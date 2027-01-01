@@ -42,11 +42,14 @@ from fisheye.shared.zarr_helpers import (
     archive_metadata_publication_lock,
     consolidate_metadata_capture_expected_warnings,
 )
+from fisheye.shared.roi_pixel_contract import CropRunDeclaredStateRefusal
 from fisheye.shared.subject_mask_seed_validity import (
     MARKED_ABSENT_RULE,
     SeedValidityError,
     marked_absent_matrix,
     refined_run_row_validity,
+    refined_run_rows_excluded_for_unnamed_crop_pixels,
+    validity_export_rule,
 )
 from fisheye.shared.zarr_run_completion import is_run_complete
 from fisheye.training.mask_tail_keypoints import (
@@ -196,10 +199,23 @@ def _seed_supervision_validity(mask, labels, n):
     (``fisheye.shared.subject_mask_seed_validity.refined_run_row_validity``,
     which also follows ``upstream_component_provenance``, so an assembled run
     whose validity was stripped is refused).
+
+    The same call refuses a run whose crop run the crop pixel reader refuses
+    (an acquisition-hybrid crop run, or the crop run of a v4 seed): the rows
+    cut from the full frame cannot be told from the others. That refusal is
+    about the crop run and is raised for a run that was never seeded too, so
+    it is reported as what it is and not as missing seed validity. It is
+    known by its cause, the reader's ``CropRunDeclaredStateRefusal``.
     """
     try:
         valid = refined_run_row_validity(mask, None, list(labels))
     except SeedValidityError as exc:
+        if isinstance(exc.__cause__, CropRunDeclaredStateRefusal):
+            raise ValueError(
+                "The pixel naming of the mask run's crop run cannot be judged, so the rows "
+                "whose crop pixels have no named format cannot be told from the others and "
+                f"no version is made from this run until the crop run's metadata is repaired ({exc})"
+            ) from exc
         raise ValueError(
             "The mask run was made from a mask seed but carries no valid seed "
             f"validity, so its empty seed rows cannot be told from reviewed ones ({exc})"
@@ -209,19 +225,39 @@ def _seed_supervision_validity(mask, labels, n):
     return valid
 
 
-def _refuse_incomplete_supervision(supervised, labels):
-    """Step 2: refuse a seeded run that leaves any row unsupervised."""
-    if not supervised.all():
-        missing = {
-            str(labels[c]): [int(r) for r in np.flatnonzero(~supervised[:, c])][:10]
-            for c in range(len(labels))
-            if not supervised[:, c].all()
-        }
-        raise ValueError(
-            "Partially supervised mask rows are not accepted: these seed rows were "
-            "left empty by the model and nobody drew and applied them "
-            f"(component: first rows) {missing}" + _PARTIAL_HINT
+def _refuse_incomplete_supervision(supervised, labels, excluded=None):
+    """Step 2: refuse a run that leaves any row unsupervised, saying why.
+
+    ``excluded`` is the run's ``UnnamedCropRowExclusion``. A row it excludes
+    is unsupervised because its crop pixels have no named format, whether or
+    not the run was ever seeded; any other unsupervised row is a seed row the
+    model left empty and nobody drew. Each kind is named for what it is.
+    """
+    if supervised.all():
+        return
+    reasons = []
+    unnamed = np.zeros(supervised.shape[0], dtype=bool)
+    if excluded is not None and excluded.excluded_row_count:
+        unnamed = np.asarray(excluded.excluded_rows, dtype=bool)
+        rows = [int(r) for r in np.flatnonzero(unnamed)]
+        by_reason = ", ".join(f"{name}: {count}" for name, count in sorted(excluded.excluded_row_reasons.items()))
+        reasons.append(
+            f"{len(rows)} of {supervised.shape[0]} rows (first rows {rows[:10]}) lie on crop rows whose "
+            f"pixels have no named format (crop run {excluded.crop_run}; {by_reason}), so nothing on them "
+            "is supervised, whatever was drawn"
         )
+    missing = {
+        str(labels[c]): [int(r) for r in np.flatnonzero(~supervised[:, c] & ~unnamed)][:10]
+        for c in range(len(labels))
+        if not (supervised[:, c] | unnamed).all()
+    }
+    if missing:
+        reasons.append(
+            "these seed rows were "
+            "left empty by the model and nobody drew and applied them "
+            f"(component: first rows) {missing}"
+        )
+    raise ValueError("Partially supervised mask rows are not accepted: " + "; ".join(reasons) + _PARTIAL_HINT)
 
 
 def _mask_supervision(mask, labels, n, *, keep_partial=False):
@@ -246,9 +282,19 @@ def _mask_supervision(mask, labels, n, *, keep_partial=False):
                     "Partially supervised mask rows are not accepted" + _PARTIAL_HINT
                 )
         return target_valid, None
+    # Rows the crop run excludes for unnamed pixels (refined_run_row_validity
+    # above already left them out). Recorded only where there are any, so a
+    # run without such rows keeps the record it always had.
+    excluded = refined_run_rows_excluded_for_unnamed_crop_pixels(mask, None)
     if not keep_partial:
-        _refuse_incomplete_supervision(supervised, labels)
+        _refuse_incomplete_supervision(supervised, labels, excluded)
     record = mask.attrs.get(SEED_VALIDITY_ATTR)
+    if record is None:
+        # No seed validity: the run is restricted by its crop rows alone.
+        return supervised, {
+            "rule": validity_export_rule(None, excluded, seed_validity=False),
+            "rows_excluded_for_unnamed_crop_pixels": excluded.record(),
+        }
     seed_valid = np.asarray(mask["seed_valid"][:], dtype=bool)
     edited = np.asarray(mask["edit_applied"][:], dtype=bool)
     supervision = {
@@ -267,6 +313,9 @@ def _mask_supervision(mask, labels, n, *, keep_partial=False):
     if marked is not None:
         supervision["rule"] = MARKED_ABSENT_RULE
         supervision["marked_absent_sha256"] = _bool_matrix_sha256(marked)
+    if excluded.excluded_row_count:
+        supervision["rule"] = validity_export_rule(marked, excluded)
+        supervision["rows_excluded_for_unnamed_crop_pixels"] = excluded.record()
     return supervised, supervision
 
 

@@ -14,8 +14,14 @@ exporter needs:
 - the attributes the source's dataset id was resolved from
   (:func:`note_dataset_id_lookup`).
 
-Every row of a source run is exported, so every array is recorded whole
-(``rows="all"``) and no part names ``selected_rows``.
+Every array is read whole and recorded whole (``rows="all"``), and no part
+names ``selected_rows``. Every row of a source run is exported, except the
+rows whose crop pixels have no named format in a crop run that names its rows
+one by one (``training_export["rows_left_out_for_unnamed_pixels"]``): those
+are read and digested with the rest and not written, so a later change to
+one of them shows as a change of what was read. What decided them (the crop
+run's attributes and per-row evidence, as the rule asked for them) is noted
+in both parts: it decides the label rows and the image rows.
 
 The masks are hashed as the copy reads them, block by block, through
 ``MaskStore.read_dense`` (``read="mask_store_dense"``: binarised uint8 in the

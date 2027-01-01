@@ -538,12 +538,68 @@ def test_assembly_refuses_the_new_components_and_writes_nothing(tmp_path, dry_ru
             refined_run="assembled_001", allow_unapproved_components=True, dry_run=dry_run,
         )
     assert "assembled_001" not in _open(store)["refined_subject_masks_runs"]
-    # The body alone is still assembled, as before.
-    summary = assemble_refined_subject_masks(
-        store, refined_component_runs={"subject_body": EDITABLE}, refined_run="assembled_body",
-        allow_unapproved_components=True, dry_run=True,
-    )
-    assert list(summary["source_subject_mask_runs"]) == ["subject_body"]
+    # The body alone of such a run is refused too (review of PR #704): it gave a
+    # body-only run and moved ``latest``.
+    with pytest.raises(ValueError, match="cannot assemble source run .*subject_v1_eyes_rostral_caudal"):
+        assemble_refined_subject_masks(
+            store, refined_component_runs={"subject_body": EDITABLE}, refined_run="assembled_body",
+            allow_unapproved_components=True, dry_run=dry_run,
+        )
+    assert "assembled_body" not in _open(store)["refined_subject_masks_runs"]
+
+
+def _tree(store: Path) -> dict[str, bytes]:
+    """Every file of the store with its bytes."""
+
+    return {str(path.relative_to(store)): path.read_bytes() for path in sorted(store.rglob("*")) if path.is_file()}
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("route", [
+    "body_refined_run", "eye_refined_run", "swim_refined_run", "subject_run", "body_run", "eye_run",
+    "swim_run", "refined_component_runs",
+])
+def test_assembly_refuses_a_source_run_of_the_new_schema_by_every_route(tmp_path, route, dry_run) -> None:
+    """Review of PR #704: ``--body-refined-run`` on such a run wrote a body-only run and moved ``latest``."""
+
+    from fisheye.refinement.assemble_refined_subject_masks import assemble_refined_subject_masks
+
+    store = _store(tmp_path)
+    _editable(store)
+    assert _open(store, "r")["refined_subject_masks_runs"].attrs["latest"] == EDITABLE
+    before = _tree(store)
+    source = {"refined_component_runs": {"subject_body": EDITABLE}}.get(
+        route, EDITABLE if "refined" in route else SEED)
+    with pytest.raises(ValueError, match="cannot assemble source run .* of label schema "
+                                         "'subject_v1_eyes_rostral_caudal'.*Nothing was written"):
+        assemble_refined_subject_masks(
+            store, refined_run="assembled_body", allow_unapproved_components=True, dry_run=dry_run,
+            **{route: source})
+    # Nothing was written and ``latest`` did not move.
+    assert _tree(store) == before
+    parent = _open(store, "r")["refined_subject_masks_runs"]
+    assert parent.attrs["latest"] == EDITABLE and sorted(parent.group_keys()) == [EDITABLE]
+
+
+def test_assembly_refuses_the_new_labels_under_another_schema_id_and_on_the_command_line(tmp_path) -> None:
+    from fisheye.refinement import assemble_refined_subject_masks as assembly
+
+    store = _store(tmp_path)
+    _editable(store)
+    before = _tree(store)
+    for extra in ([], ["--dry-run"]):
+        with pytest.raises(ValueError, match="cannot assemble source run"):
+            assembly.main([str(store), "--body-refined-run", EDITABLE, "--refined-run", "assembled_body",
+                           "--allow-unapproved-components", *extra])
+    assert _tree(store) == before
+    # A run that carries the new labels without declaring the schema id is refused by its labels.
+    run = _open(store)[f"refined_subject_masks_runs/{EDITABLE}"]
+    run.attrs["label_schema_id"] = "refined_subject_v1_custom"
+    before = _tree(store)
+    with pytest.raises(ValueError, match="cannot assemble source run .*eyes_both"):
+        assembly.assemble_refined_subject_masks(
+            store, body_refined_run=EDITABLE, refined_run="assembled_body", allow_unapproved_components=True)
+    assert _tree(store) == before
 
 
 def test_the_finalizer_refuses_new_component_names_under_another_schema_id(tmp_path) -> None:

@@ -9,12 +9,13 @@ they are never synthesized for strict runs.
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
 import numpy as np
 
 from fisheye.shared.orange_crop_compression import crop_run_source_compression
 from fisheye.shared.roi_pixel_contract import (
+    CropRunDeclaredStateRefusal,
     SOURCE_PIXELS_ACQUISITION_CROP_VIDEO,
     SOURCE_PIXELS_HYBRID_ACQUISITION_FULL_FRAME,
     SOURCE_PIXELS_RAW_CAMERA_VIDEO,
@@ -36,11 +37,16 @@ from fisheye.shared.zarr.crop_pixel_authority import (
     CROP_SOURCE_VIDEO_DECODE_PROFILE,
 )
 from fisheye.shared.zarr.manifest_digest import canonical_json_bytes
+from fisheye.shared.training_export_source_digest import ReadNotingGroup
 from fisheye.shared.zarr.training_crop_materialization import (
     ROW_EVIDENCE_CONFLICT,
+    SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER,
     sampled_acquisition_crop_named_rows,
     sampled_acquisition_crop_row_pixel_contract,
 )
+
+if TYPE_CHECKING:
+    from fisheye.shared.training_export_source_digest import SourceReadView
 
 
 CROP_RUN_REFERENCE_SCHEMA_ID = "palette.crop_geometry.run_reference"
@@ -67,13 +73,13 @@ def _strict_manifest(
     if manifest is None:
         return None
     if not isinstance(manifest, Mapping):
-        raise ValueError("Crop run_manifest must be an object when present.")
+        raise CropRunDeclaredStateRefusal("Crop run_manifest must be an object when present.")
     errors = validate_crop_run_manifest(manifest)
     if errors:
-        raise ValueError("Invalid crop run_manifest: " + "; ".join(errors))
+        raise CropRunDeclaredStateRefusal("Invalid crop run_manifest: " + "; ".join(errors))
     payload = manifest["payload"]
     if payload["run_id"] != run_id:
-        raise ValueError("Crop run group name differs from run_manifest run_id.")
+        raise CropRunDeclaredStateRefusal("Crop run group name differs from run_manifest run_id.")
     return manifest
 
 
@@ -304,14 +310,18 @@ def strict_crop_required_roi_pixel_contract(
         return None
     authority = manifest["payload"].get("source_pixel_authority")
     if not isinstance(authority, Mapping):
-        raise ValueError("Strict crop source_pixel_authority must be an object.")
+        raise CropRunDeclaredStateRefusal("Strict crop source_pixel_authority must be an object.")
     authority_id = str(authority.get("authority_id") or "")
     expected_suffix = f"#decode={CROP_SOURCE_VIDEO_DECODE_PROFILE}"
     if not authority_id.endswith(expected_suffix):
-        raise ValueError("Strict crop source pixel authority uses an unsupported decode profile.")
+        raise CropRunDeclaredStateRefusal(
+            "Strict crop source pixel authority uses an unsupported decode profile."
+        )
     live_authority = crop_group.attrs.get("source_pixel_authority")
     if not isinstance(live_authority, Mapping) or dict(live_authority) != dict(authority):
-        raise ValueError("Strict crop run source_pixel_authority attribute differs from its manifest.")
+        raise CropRunDeclaredStateRefusal(
+            "Strict crop run source_pixel_authority attribute differs from its manifest."
+        )
     return orange_mono_pynvvc_luma_pixel_contract(
         source_pixels=SOURCE_PIXELS_RAW_CAMERA_VIDEO,
     )
@@ -369,7 +379,7 @@ def _authoritative_contract_and_rows(
         expected = orange_mono_pynvvc_luma_hybrid_pixel_contract()
         declared = normalize_pixel_contract(crop_group.attrs.get("roi_pixel_contract"))
         if declared != expected:
-            raise ValueError(
+            raise CropRunDeclaredStateRefusal(
                 "Hybrid acquisition/full-frame crop run does not declare its "
                 "exact per-row pixel-source routing contract."
             )
@@ -395,7 +405,7 @@ def _authoritative_contract_and_rows(
     )
     declared = normalize_pixel_contract(crop_group.attrs.get("roi_pixel_contract"))
     if declared is not None and declared != expected:
-        raise ValueError(
+        raise CropRunDeclaredStateRefusal(
             "Acquisition crop-video run declares a pixel contract that differs "
             "from its authoritative PyNvVC luma source profile."
         )
@@ -459,6 +469,22 @@ _ROW_AXIS_ARRAYS = ("roi_images", "roi_coordinates_full", "pixel_source_codes")
 UNNAMED_REASON_NO_ROWS = "no_rows"
 
 
+def _note_row_axes(crop_group: Any) -> None:
+    """Tell a read-noting group the shapes of the run's row-axis arrays.
+
+    The row count decides the naming (every per-row array must have it, and a
+    run whose arrays disagree is refused), and only the shapes are read, so
+    nothing else would note it: an array that later gains or loses a row
+    would not show to a consumer that records its reads. Each of the three
+    arrays is noted by its shape when it is there and as absent when it is
+    not.
+    """
+
+    if isinstance(crop_group, ReadNotingGroup):
+        for name in _ROW_AXIS_ARRAYS:
+            crop_group.note_shape(name)
+
+
 def _stored_row_count(crop_group: Any, *, run_id: str) -> int:
     """The run's stored row count, refusing per-row arrays of different lengths.
 
@@ -469,26 +495,27 @@ def _stored_row_count(crop_group: Any, *, run_id: str) -> int:
     Only shapes are read.
     """
 
+    _note_row_axes(crop_group)
     lengths: dict[str, int] = {}
     for name in _ROW_AXIS_ARRAYS:
         if name not in crop_group:
             continue
         shape = getattr(crop_group[name], "shape", None)
         if shape is None or len(shape) < 1:
-            raise ValueError(
+            raise CropRunDeclaredStateRefusal(
                 f"Crop run {run_id!r} {name} is not an array with a row axis; "
                 "its rows cannot be counted."
             )
         lengths[name] = int(shape[0])
     row_axis = [name for name in ("roi_images", "roi_coordinates_full") if name in lengths]
     if not row_axis:
-        raise ValueError(
+        raise CropRunDeclaredStateRefusal(
             f"Crop run {run_id!r} stores neither roi_images nor roi_coordinates_full; "
             "its rows cannot be counted."
         )
     row_count = lengths[row_axis[0]]
     if any(length != row_count for length in lengths.values()):
-        raise ValueError(
+        raise CropRunDeclaredStateRefusal(
             f"Crop run {run_id!r} per-row arrays differ in length ({lengths}); "
             "its rows cannot be named."
         )
@@ -499,6 +526,7 @@ def crop_run_row_pixel_sources(
     crop_group: Any,
     *,
     run_id: str,
+    reads: "SourceReadView | None" = None,
 ) -> dict[str, Any]:
     """Which stored rows of a crop run have a named pixel format, and which do not.
 
@@ -554,8 +582,20 @@ def crop_run_row_pixel_sources(
     Whatever :func:`crop_run_pixel_source` refuses is refused here, and so is
     a run whose row-axis arrays (``roi_images``, ``roi_coordinates_full``,
     ``pixel_source_codes``) differ in length or have no row axis.
+
+    ``reads``, when given, is told everything this reader and the readers it
+    calls ask of the run, as they ask it (paths relative to the run): every
+    attribute asked for by name, present or not; every array looked for and
+    not there; the per-row arrays (``pixel_source_codes`` and the four
+    row-evidence arrays) as stored; and the shape of ``roi_images`` and
+    ``roi_coordinates_full`` (``@row_count``, ``@row_shape``), whose row
+    count the naming is decided on
+    (``fisheye.shared.training_export_source_digest.ReadNotingGroup``).
+    Nothing is read twice, and the result is the same with or without it.
     """
 
+    if reads is not None:
+        crop_group = ReadNotingGroup(crop_group, reads)
     # Counted first, so a run whose rows cannot be counted is refused by name.
     row_count = _stored_row_count(crop_group, run_id=run_id)
     run_source, by_row = _crop_run_pixel_source_and_rows(crop_group, run_id=run_id)
@@ -619,10 +659,56 @@ CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE = (
 )
 
 
+# The run attribute that says who wrote a training crop run's pixels.  Only a
+# run of the acquisition-hybrid provider is ever named row by row.
+CROP_RUN_PROVIDER_ATTR = "training_materialization_provider"
+
+
+def crop_run_can_be_named_by_row(
+    crop_group: Any,
+    *,
+    reads: "SourceReadView | None" = None,
+) -> bool:
+    """Whether :func:`crop_run_rows_excluded_for_unnamed_pixels` could exclude a row of this run.
+
+    Rows are named one by one only in a training crop run of the
+    acquisition-hybrid provider (:func:`crop_run_row_pixel_sources`); every
+    other run is named as a whole or not at all, and excludes nothing.  This
+    reads the one attribute that says so (``CROP_RUN_PROVIDER_ATTR``) and
+    nothing else.  ``True`` does not mean a row is excluded, only that the
+    run has to be asked.
+
+    For a consumer that records what it reads of its sources (a merged
+    training export): asking this first, it reads and records one attribute
+    of every other crop run instead of everything the row reader consults,
+    and a crop run that later becomes an acquisition-hybrid run shows as a
+    change of that attribute.  It also leaves what the row reader refuses of
+    such a run (per-row arrays of different lengths, an invalid manifest) to
+    the consumers that need the run named: an export that excludes nothing
+    is made as before.  ``reads``, when given, is told the attribute.
+
+    It is also what decides, for a consumer of reviewed masks, what a run the
+    row reader refuses means (maintainer decision 2026-12-31): a run that
+    can be named by row can hold rows cut from the full frame, so its masks
+    wait until it is repaired; any other refused run can have no such row
+    and its masks are used as before.  Nothing but the attribute is read, so
+    the question has an answer for a run whose manifest or row arrays the
+    row reader refuses.
+    """
+
+    attrs = crop_group.attrs
+    present = CROP_RUN_PROVIDER_ATTR in attrs
+    provider = attrs.get(CROP_RUN_PROVIDER_ATTR) if present else None
+    if reads is not None:
+        reads.note_attribute("", CROP_RUN_PROVIDER_ATTR, present, provider)
+    return provider == SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER
+
+
 def crop_run_rows_excluded_for_unnamed_pixels(
     crop_group: Any,
     *,
     run_id: str,
+    reads: "SourceReadView | None" = None,
 ) -> dict[str, Any]:
     """The stored rows of a crop run that label consumers leave out for their pixels.
 
@@ -651,10 +737,17 @@ def crop_run_rows_excluded_for_unnamed_pixels(
     Nothing is caught: whatever :func:`crop_run_row_pixel_sources` refuses
     (a run whose rows cannot be counted, a stamped record that disagrees, a
     whole-run declaration on a mixed run) is refused here with the same
-    error.
+    error.  Every such refusal of the run's declared state is a
+    ``CropRunDeclaredStateRefusal`` (a ``ValueError``), so a consumer that
+    has to go on when a run's naming cannot be judged can catch exactly
+    that; a wrong ``run_id`` stays a plain ``ValueError``.
+
+    ``reads``, when given, is told everything the decision reads of the run
+    (see :func:`crop_run_row_pixel_sources`); the result is the same with or
+    without it.
     """
 
-    sources = crop_run_row_pixel_sources(crop_group, run_id=run_id)
+    sources = crop_run_row_pixel_sources(crop_group, run_id=run_id, reads=reads)
     named_rows = np.asarray(sources["named_rows"], dtype=bool)
     if int(sources["named_row_count"]) == 0:
         excluded_rows = np.zeros(int(sources["row_count"]), dtype=bool)
@@ -679,6 +772,9 @@ def crop_run_rows_excluded_for_unnamed_pixels(
 __all__ = [
     "CROP_RUN_REFERENCE_LEGACY_PROFILE",
     "CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE",
+    "CROP_RUN_PROVIDER_ATTR",
+    "CropRunDeclaredStateRefusal",
+    "crop_run_can_be_named_by_row",
     "crop_run_pixel_source",
     "crop_run_row_pixel_sources",
     "crop_run_rows_excluded_for_unnamed_pixels",

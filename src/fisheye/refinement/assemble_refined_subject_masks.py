@@ -1099,6 +1099,26 @@ def _parse_refined_component_runs(values: Optional[Sequence[str]]) -> dict[str, 
     return result
 
 
+def _refuse_eyes_rostral_caudal_source(source: Any) -> None:
+    """Refuse a source run of schema ``subject_v1_eyes_rostral_caudal`` or with any of its own labels."""
+
+    from ..shared.zarr.subject_mask_schema import (
+        SUBJECT_V1_EYES_ROSTRAL_CAUDAL_COMPONENT_SCHEMA as schema,
+        SUBJECT_V1_LR_COMPONENT_SCHEMA,
+    )
+
+    attrs = source.group.attrs
+    labels = [str(item) for item in attrs.get("mask_labels") or []]
+    own = sorted(set(labels) & (set(schema.labels) - set(SUBJECT_V1_LR_COMPONENT_SCHEMA.labels)))
+    if str(attrs.get("label_schema_id") or "") == schema.schema_id or own:
+        raise ValueError(
+            f"assemble_refined_subject_masks writes only {list(CANONICAL_COMPONENT_ORDER)}; it cannot "
+            f"assemble source run {source.run_name!r} of label schema {schema.schema_id!r} "
+            f"(label_schema_id {attrs.get('label_schema_id')!r}, labels {labels}): its other components "
+            "would be dropped. Nothing was written."
+        )
+
+
 def assemble_refined_subject_run(
     root: zarr.Group,
     *,
@@ -1159,6 +1179,13 @@ def assemble_refined_subject_run(
             "At least one of subject_run, body_run, body_refined_run, eye_run, "
             "eye_refined_run, swim_run, swim_refined_run, or refined_component_runs is required."
         )
+
+    # Assembly writes subject_v1_lr components only. A source run of the
+    # eyes-both / rostral-caudal schema is refused whichever option named it,
+    # before anything is written and in a dry run too: taken as a body source
+    # it would otherwise give a body-only run and move ``latest``.
+    for source in provided_sources:
+        _refuse_eyes_rostral_caudal_source(source)
 
     reference_source = subject_source or body_source or eye_source or swim_source
     if reference_source is None:

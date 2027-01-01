@@ -223,6 +223,17 @@ m["label_valid"]   # (n, C) bool, or None: see below
 | `refused` | a model-started run that lost its record; Palette's export refuses it. Use none of its rows |
 | `error`, empty | not checked; do not assume |
 
+   Separately from the seed rule, rows whose crop pixels have no named
+   format are not labels (full-frame fallback rows of an acquisition crop
+   run that names its other rows). For a run with such rows
+   `mask_seed_validity_reason` starts with
+   `rows_excluded_for_unnamed_crop_pixels:` and gives their count and row
+   numbers, whatever the status: a never-seeded run with such rows is still
+   `not_from_a_seed`, and its `label_valid` from the reader below is still
+   `None`, so leave those rows out yourself. For a `from_a_seed` run
+   `mask_seed_label_rows` already leaves them out. The catalogue has no
+   column of its own for this yet.
+
 These are the checks that concern empty masks. Palette's training export
 applies further admission checks to a mask run, so ask before training on
 masks read this way. On 2026-12-23 no real store held a model-started mask
