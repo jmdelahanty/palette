@@ -1709,3 +1709,176 @@ def test_the_rule_name_of_a_never_seeded_run_with_and_without_excluded_rows(tmp_
     rule, detail, _column = _rule_name(seeded, RUN, "eye_left")
     assert rule == "supervised_where_seed_valid_or_edit_applied+crop_rows_with_unnamed_pixels_excluded"
     assert detail.written is not None
+
+
+# --- a seed that could not write the reason is not held to the rows its crop run leaves out -----
+
+
+def _v3_reviewed(tmp_path: Path, *, fallback_rows, reason_labels_of_the_v3_writer: bool = False) -> Path:
+    """An approved editable run made from a v3 seed, on a hybrid crop run with full-frame rows ``fallback_rows``.
+
+    The v3 writer never looked at how a crop run names its rows: it seeded a
+    full-frame row like any other and could not write
+    ``crop_pixels_not_named``. So the seed is written while the crop run
+    names every row (its reasons hold no such code), is given the shape of
+    the v3 runs in the November stores by the seed writer's own test helper
+    (``_as_v3_run``: the method, no ``seed_crop_source``), and the editable
+    run is made from it. The full-frame rows are marked once the seed has
+    that shape and the crop run is bound again: the crop run such a seed was
+    written on.
+
+    ``reason_labels_of_the_v3_writer`` also takes code 13 out of the seed's
+    recorded reason labels, as the v3 writer wrote them (698a24f95 added the
+    code); the helper leaves the v4 map in place.
+    """
+
+    from tests.unit.fisheye.test_seed_subject_masks_promptable import _as_v3_run
+
+    store = _hybrid_store(tmp_path / "rec_training.zarr", unnamed=[])
+    _seed(store, tmp_path, **_sealed(unnamed=[]))
+    _as_v3_run(store)
+    root = _open(store, "r+")
+    root.attrs.update({"dataset_id": "rec_seed", "session_uuid": "rec_seed"})
+    if "bbox_norm_coords" not in root[CROP]:
+        root[CROP].create_array("bbox_norm_coords", data=np.zeros((ROWS, 4), dtype=np.float32))
+    seed = root["subject_mask_runs/seed_001"]
+    if reason_labels_of_the_v3_writer:
+        contract = dict(seed.attrs["seed_validity_contract"])
+        contract["reason_labels"] = {code: name for code, name in contract["reason_labels"].items() if code != "13"}
+        seed.attrs["seed_validity_contract"] = contract
+    if fallback_rows:
+        fx.mark_fallback_rows(store, fallback_rows)
+    _distinct_rows(store)
+    _editable(store)
+    _approve_all(store)
+    root = _open(store)
+    seed = root["subject_mask_runs/seed_001"]
+    assert seed.attrs["method"] == "promptable_subject_mask_seed_v3" and "seed_crop_source" not in seed.attrs
+    assert not (np.asarray(seed["seed_reason_code"][:]) == 13).any()
+    assert root[REFINED].attrs["seed_validity"]["source_method"] == "promptable_subject_mask_seed_v3"
+    assert not sv._made_from_a_seed_named_by_row(root[REFINED], LABELS_LR)
+    return store
+
+
+def _seed_validity(store: Path) -> np.ndarray:
+    return sv.training_row_validity(
+        _open(store)["subject_mask_runs/seed_001"], stage_group="subject_mask_runs", mask_labels=LABELS_LR,
+        rows=ROWS, label="rec_training.zarr: subject_mask_runs/seed_001")
+
+
+@pytest.mark.parametrize("reason_labels_of_the_v3_writer", [False, True])
+def test_a_v3_seed_on_a_crop_run_with_fallback_rows_exports_the_rows_with_named_pixels(
+    tmp_path: Path, reason_labels_of_the_v3_writer: bool
+) -> None:
+    """A v3 seed holds no ``crop_pixels_not_named`` and never could, so there is nothing to hold the crop run to.
+
+    The crop run's exclusion applies as for a run that was never seeded: the
+    rows are left out and recorded. (Comparing the seed's empty set of
+    unnamed rows with the crop run's refused this run.)
+    """
+
+    store = _v3_reviewed(tmp_path, fallback_rows=UNNAMED,
+                         reason_labels_of_the_v3_writer=reason_labels_of_the_v3_writer)
+    written = sv.refined_run_row_validity_terms(store, RUN).valid
+    assert written[UNNAMED].any()  # the v3 seed seeded its full-frame rows like any other
+    exclusion = sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, RUN)
+    assert exclusion.resolved and np.flatnonzero(exclusion.excluded_rows).tolist() == UNNAMED
+    valid = sv.refined_run_row_validity(store, RUN)
+    assert not valid[UNNAMED].any()
+    np.testing.assert_array_equal(valid[NAMED], written[NAMED])
+    assert not _seed_validity(store)[UNNAMED].any()  # the seed run itself, the same
+    out = _mask_export(store, tmp_path / "out.zarr")
+    assert np.asarray(_open(out)["source_index/source_roi_idx"][:]).tolist() == NAMED
+    (left_out,) = _training_export(out)[ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY]
+    assert left_out["left_out_rows"] == UNNAMED
+    assert _statuses(out) == ["unchanged"]
+    # The same rows, and the same record of them, as a run on this crop run that was never seeded.
+    _unseeded_editable(store)
+    _approve_all(store, "refined_older")
+    older = _mask_export(store, tmp_path / "older.zarr", run="refined_older")
+    assert np.asarray(_open(older)["source_index/source_roi_idx"][:]).tolist() == NAMED
+    (older_left_out,) = _training_export(older)[ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY]
+    differing = {key for key in left_out if left_out[key] != older_left_out.get(key)}
+    assert differing <= {"source_run", "run", "mask_run", "rule"}, differing
+
+
+def test_a_v3_seed_on_a_crop_run_without_fallback_rows_is_as_it_was(tmp_path: Path) -> None:
+    store = _v3_reviewed(tmp_path, fallback_rows=[])
+    written = sv.refined_run_row_validity_terms(store, RUN).valid
+    np.testing.assert_array_equal(sv.refined_run_row_validity(store, RUN), written)
+    exclusion = sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, RUN)
+    assert exclusion.resolved and exclusion.excluded_row_count == 0 and exclusion.record() == {}
+    assert _seed_validity(store) is not None
+    out = _mask_export(store, tmp_path / "out.zarr")
+    assert np.asarray(_open(out)["source_index/source_roi_idx"][:]).tolist() == list(range(ROWS))
+    assert ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY not in _training_export(out)
+    assert _statuses(out) == ["unchanged"]
+
+
+def _v3_method_names_only(store: Path) -> None:
+    _make_v3(store)  # the seed keeps its seed_crop_source record, row naming included
+
+
+def _drop_the_crop_source_record(store: Path) -> None:
+    del _open(store, "r+")["subject_mask_runs/seed_001"].attrs["seed_crop_source"]
+
+
+SEEDS_THAT_CAN_HOLD_THE_REASON = {
+    "a v4 seed": lambda store: None,
+    "a seed that records its crop run's row naming, whatever its method": _v3_method_names_only,
+    "a v4 seed whose crop source record is gone": _drop_the_crop_source_record,
+}
+
+
+@pytest.mark.parametrize("name", sorted(SEEDS_THAT_CAN_HOLD_THE_REASON))
+def test_a_seed_that_can_hold_the_reason_and_holds_none_is_still_refused_when_its_crop_run_leaves_rows_out(
+    tmp_path: Path, name: str
+) -> None:
+    store = _reviewed_hybrid(tmp_path, unnamed=[])
+    SEEDS_THAT_CAN_HOLD_THE_REASON[name](store)
+    assert sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, RUN).excluded_row_count == 0
+    fx.mark_fallback_rows(store, [2], bind=False)
+    for refuse in (lambda: sv.refined_run_row_validity(store, RUN), lambda: _seed_validity(store),
+                   lambda: _mask_export(store, tmp_path / "out.zarr")):
+        with pytest.raises(ValueError, match=r"wrote rows \[\] \(0 of 5\).*now leaves out rows \[2\]"):
+            refuse()
+
+
+def test_a_seed_whose_reasons_hold_the_code_is_compared_whatever_it_records_of_itself(tmp_path: Path) -> None:
+    """A v3-shaped seed cannot hold the code (its validator refuses one that does); one that does is compared."""
+
+    store = _v3_reviewed(tmp_path, fallback_rows=[])
+    reasons = _open(store, "r+")["subject_mask_runs/seed_001/seed_reason_code"]
+    reasons[2, :] = 13
+    with pytest.raises(sv.SeedValidityError, match=r"wrote rows \[2\] \(1 of 5\).*now leaves out rows \[\]"):
+        sv.refined_run_row_validity(store, RUN)
+
+
+def test_the_layer_that_cannot_import_the_seed_module_uses_its_crop_source_record_and_method(
+    tmp_path: Path,
+) -> None:
+    from fisheye.segmentation import subject_mask_seed_crop_source as crop_source
+    from fisheye.segmentation import subject_mask_seed_validation as seed_validation
+
+    assert sv.SEED_CROP_SOURCE_ATTR == crop_source.SEED_CROP_SOURCE_ATTR
+    assert sv.SEED_METHOD_NAMED_BY_ROW == seed_validation.SEED_METHOD
+    assert sv.SEED_METHOD_NAMED_BY_ROW not in seed_validation.SEED_METHODS_WITHOUT_CROP_SOURCE
+    # What the current writer stores: the record, holding the row naming, under that name.
+    seed = _open(_hybrid_seeded(tmp_path))["subject_mask_runs/seed_001"]
+    assert isinstance(seed.attrs[sv.SEED_CROP_SOURCE_ATTR][sv.SEED_CROP_SOURCE_ROW_NAMING], dict)
+    assert seed.attrs[sv.SEED_CROP_SOURCE_ATTR][sv.SEED_CROP_SOURCE_ROW_NAMING]["unnamed_row_count"] == len(UNNAMED)
+
+
+def test_the_seed_facts_the_comparison_is_decided_on_are_in_the_exports_source_record(tmp_path: Path) -> None:
+    store = _reviewed_hybrid(tmp_path)
+    out = _mask_export(store, tmp_path / "out.zarr")
+    (record,) = _training_export(out)[sd.SOURCE_RUN_DIGESTS_KEY]["sources"]
+    facts = {("subject_mask_runs/seed_001", "seed_crop_source"), ("subject_mask_runs/seed_001", "method")}
+    # In both parts: the rows left out decide which labels and which images are exported.
+    for part in ("labels", "images"):
+        assert facts <= {(entry["path"], entry["name"]) for entry in record[part]["attributes"]}, part
+    assert _statuses(out) == ["unchanged"]
+    # A seed that stops recording how its crop run named its rows reads as changed.
+    _drop_the_crop_source_record(store)
+    assert _statuses(out) == ["labels_and_images_changed"]
+

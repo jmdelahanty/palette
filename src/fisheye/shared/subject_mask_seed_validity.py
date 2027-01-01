@@ -121,6 +121,16 @@ SEED_METHOD_NAMED_BY_ROW = f"{SEED_METHOD_PREFIX}v4"
 # this layer cannot import; a test holds the two equal.
 SEED_REASON_ARRAY = "seed_reason_code"
 SEED_REASON_CROP_PIXELS_NOT_NAMED = 13
+# The record a seed writes of the crop run it was seeded on, and the entry of
+# it that says how that crop run named its rows. A seed writes the code above
+# only when it looked at the row naming, and a seed that looked recorded it
+# here; a seed of an earlier method (``promptable_subject_mask_seed_v3``, the
+# seeds of the November 2026 stores) has no such record and could not write
+# the code. Owned by ``fisheye.segmentation.subject_mask_seed_crop_source``
+# (``SEED_CROP_SOURCE_ATTR``, ``seed_crop_source_record``); a test holds the
+# two equal.
+SEED_CROP_SOURCE_ATTR = "seed_crop_source"
+SEED_CROP_SOURCE_ROW_NAMING = "row_naming"
 SOURCE_CROP_RUN_ATTR = "source_crop_run"
 
 
@@ -720,6 +730,37 @@ def _seed_runs_of(
     return names
 
 
+def _seed_can_hold_the_reason(
+    seed: Any, reasons: np.ndarray, *, reads: Optional["SourceReadView"] = None, path: str = ""
+) -> bool:
+    """Whether a seed run could have written ``SEED_REASON_CROP_PIXELS_NOT_NAMED``.
+
+    Decided on what the seed itself stores, any one of:
+
+    - it records how its crop run named its rows (``SEED_CROP_SOURCE_ATTR``
+      holding ``SEED_CROP_SOURCE_ROW_NAMING``): the record of having looked,
+      which the seed validator requires of every seed that may write the code;
+    - its ``method`` is ``SEED_METHOD_NAMED_BY_ROW``, so a seed of that
+      method whose record was removed is still held to its rows;
+    - its reasons hold the code.
+
+    A seed for which none holds (a ``promptable_subject_mask_seed_v3`` seed)
+    seeded a row cut from the full frame like any other row: its reasons say
+    nothing about which rows had named crop pixels, and that they hold no
+    such code is not a statement that every row was named. ``reads``, when
+    given, is told the two attributes at ``path``.
+    """
+
+    attrs = seed.attrs
+    _note_attrs(reads, path, attrs, (SEED_CROP_SOURCE_ATTR, "method"))
+    record = attrs.get(SEED_CROP_SOURCE_ATTR)
+    if isinstance(record, Mapping) and isinstance(record.get(SEED_CROP_SOURCE_ROW_NAMING), Mapping):
+        return True
+    if str(attrs.get("method") or "") == SEED_METHOD_NAMED_BY_ROW:
+        return True
+    return bool((np.asarray(reasons) == SEED_REASON_CROP_PIXELS_NOT_NAMED).any())
+
+
 def _seed_rows_without_named_crop_pixels(
     group: Any, *, stage_group: str, rows: int, label: str,
     reads: Optional["SourceReadView"] = None,
@@ -727,21 +768,25 @@ def _seed_rows_without_named_crop_pixels(
 ) -> tuple[list[str], np.ndarray, list[str]]:
     """What the seed says: the rows it wrote as having no named crop pixels.
 
-    ``(seed runs read, (rows,) bool, what could not be read)``. The seeds are
-    the run itself when it is a mask seed storing its reasons
-    (``SEED_REASON_ARRAY``), else the seeds a refined run was made from
-    (:func:`_seed_runs_of`); a row is marked when a seed wrote
-    ``SEED_REASON_CROP_PIXELS_NOT_NAMED`` on it. The third value says, in
-    words, each thing that kept a seed's reasons from being read: a run
-    under ``subject_mask_runs`` that stores no reasons, a seed run that is
-    no longer in the store or stores none, a store root that cannot be
-    found from the group. A refined run without a ``seed_validity`` record
-    gives no seed and nothing unread: it was never seeded, as far as it
-    says. A seed whose reasons do not have one row per row of the run is
-    refused.
+    ``(seed runs the rows are taken from, (rows,) bool, what could not be
+    read)``. The seeds are the run itself when it is a mask seed storing its
+    reasons (``SEED_REASON_ARRAY``), else the seeds a refined run was made
+    from (:func:`_seed_runs_of`); a row is marked when a seed wrote
+    ``SEED_REASON_CROP_PIXELS_NOT_NAMED`` on any component of it. Only a seed
+    that could have written the code (:func:`_seed_can_hold_the_reason`) is
+    among the seeds the rows are taken from: a seed that could not says
+    nothing about them, and is neither named nor counted as unread. The
+    third value says, in words, each thing that kept a seed's reasons from
+    being read: a run under ``subject_mask_runs`` that stores no reasons, a
+    seed run that is no longer in the store or stores none, a store root
+    that cannot be found from the group. A refined run without a
+    ``seed_validity`` record gives no seed and nothing unread: it was never
+    seeded, as far as it says. A seed whose reasons do not have one row per
+    row of the run is refused.
 
     ``reads`` (the run) and ``store_reads`` (the store root) are told each
-    reason array as read, and each seed run or reason array that is not there.
+    reason array as read, what each seed stores of whether it could write
+    the code, and each seed run or reason array that is not there.
     """
 
     def marked(array: Any, seed_label: str) -> np.ndarray:
@@ -762,7 +807,10 @@ def _seed_rows_without_named_crop_pixels(
         stored = np.asarray(group[SEED_REASON_ARRAY][:])
         if reads is not None:
             reads.note_array(SEED_REASON_ARRAY, stored)
-        return [label], marked(stored, label), []
+        rows_marked = marked(stored, label)
+        if not _seed_can_hold_the_reason(group, stored, reads=reads):
+            return [], unnamed, []
+        return [label], rows_marked, []
     if stage_group != "refined_subject_masks_runs":
         return [], unnamed, []
     _note_attrs(reads, "", group.attrs, (EDITABLE_SEED_VALIDITY_ATTR,))
@@ -790,7 +838,10 @@ def _seed_rows_without_named_crop_pixels(
         stored = np.asarray(seed[SEED_REASON_ARRAY][:])
         if store_reads is not None:
             store_reads.note_array(f"{path}/{SEED_REASON_ARRAY}", stored)
-        unnamed |= marked(stored, path)
+        rows_marked = marked(stored, path)
+        if not _seed_can_hold_the_reason(seed, stored, reads=store_reads, path=path):
+            continue
+        unnamed |= rows_marked
         names.append(path)
     return names, unnamed, unread
 
@@ -803,13 +854,24 @@ def _refuse_rows_the_seed_left_unnamed_and_the_crop_run_does_not(
 ) -> "UnnamedCropRowExclusion":
     """``exclusion``, unless the run's seed says other rows have no named crop pixels.
 
-    A seed writes ``crop_pixels_not_named`` on exactly the rows its crop run
-    left unnamed when it was written (the seed validator holds the two
-    equal). The rows the crop run excludes now must be those rows. When they
-    are not, the crop run's pixel evidence changed after seeding: with a
-    piece of evidence lost the crop run names no row, excludes nothing, and a
-    mask drawn on a fallback row would be exported again. That is refused,
-    for the seed run and for every run made from it.
+    A seed that looks at how its crop run names its rows writes
+    ``crop_pixels_not_named`` on exactly the rows the crop run left unnamed
+    when it was written (the seed validator holds the two equal). The rows
+    the crop run excludes now must be those rows. When they are not, the crop
+    run's pixel evidence changed after seeding: with a piece of evidence lost
+    the crop run names no row, excludes nothing, and a mask drawn on a
+    fallback row would be exported again. That is refused, for the seed run
+    and for every run made from it.
+
+    Only a seed that could have written the reason is compared
+    (:func:`_seed_can_hold_the_reason`). A seed that could not (a
+    ``promptable_subject_mask_seed_v3`` seed) holds none on any row, whatever
+    its crop run: comparing its empty set with a crop run that leaves rows
+    out would refuse a run whose crop run is exactly as it was seeded. For
+    such a run the crop run's exclusion applies as for a run that was never
+    seeded: the rows are left out and recorded. A seed that could have
+    written the reason and holds none, on a crop run that leaves rows out,
+    is refused as before.
 
     When a seed's reasons cannot be read (the seed run was removed from the
     store, or stores no reason array), a run that is a
@@ -817,8 +879,8 @@ def _refuse_rows_the_seed_left_unnamed_and_the_crop_run_does_not(
     (:func:`_made_from_a_seed_named_by_row`, the predicate of the "crop run
     cannot be resolved" refusal): the seed held the only record of which
     rows were unnamed when it was written. Any other run is compared with
-    the seeds that can be read, and is not checked when there is none: a
-    seed that is not of that method never wrote the reason.
+    the seeds that can be read and could have written the reason, and is not
+    checked when there is none.
     """
 
     seed_runs, seed_rows, unread = _seed_rows_without_named_crop_pixels(
