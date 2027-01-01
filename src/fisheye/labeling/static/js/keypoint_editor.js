@@ -852,6 +852,15 @@
       return `Applied ${appliedCount} saved checkpoint${appliedCount === 1 ? "" : "s"} to canonical keypoints${replay}. ${remaining} pending Apply.`;
     }
 
+    // The sentence for an Apply that put an approved version back to needs
+    // review (``result.review_reopened``); empty for any other Apply.
+    function reviewReopenedNote(response) {
+      const reopened = response?.result?.review_reopened;
+      if (!reopened || reopened.state !== "needs_review") return "";
+      const rows = Number(reopened.changed_row_count) || 0;
+      return ` This keypoint version was approved; ${rows} edited row${rows === 1 ? "" : "s"} set its review back to needs_review. Approve it again when the edits are done.`;
+    }
+
     async function applyCheckpoints() {
       if (foregroundBusy || applyBusy) return;
       const attempt = chooseApplyAttempt();
@@ -886,7 +895,16 @@
           // checkpoint lifecycle fields may update a row edited since launch.
           mergeCheckpointState(response.state);
         }
-        setStatus(applyStatusText(response, payload?.state));
+        const reopenedNote = reviewReopenedNote(response);
+        if (reopenedNote && payload?.state && response.state) {
+          // The review control must show the stored state even when the row on
+          // screen was edited since the Apply started and is not replaced.
+          ["review_status", "task_review_scope"].forEach((name) => {
+            if (Object.prototype.hasOwnProperty.call(response.state, name)) payload.state[name] = response.state[name];
+          });
+          syncReviewControl();
+        }
+        setStatus(applyStatusText(response, payload?.state) + reopenedNote, Boolean(reopenedNote));
       } catch (error) {
         const failureData = error?.apiData;
         const freshSnapshotRequired = failureData?.apply_retry_disposition === "fresh_snapshot_required"

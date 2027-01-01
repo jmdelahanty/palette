@@ -36,6 +36,8 @@ from .web_keypoint_checkpoints import (
     validate_keypoint_checkpoint,
 )
 
+from .web_keypoint_review_reopen import changed_checkpoint_rows, reopen_keypoint_review_after_edit
+
 KEYPOINT_APPLY_INFLIGHT_SCHEMA = "palette.keypoint_checkpoint_apply_inflight.v2"
 
 
@@ -381,6 +383,15 @@ def apply_keypoint_checkpoints(
                 if owned_inflight
                 else _edit_revision(session)
             )
+            # Before the inflight marker and the rows: a failure here is still a
+            # clean pre-write rejection, and a failed write later may leave an
+            # unchanged run waiting for review, never changed rows under a
+            # standing approval.
+            review_reopened = reopen_keypoint_review_after_edit(
+                store, apply_runtime, backend_module,
+                changed_rows=changed_checkpoint_rows(checkpoints, intended),
+                source=f"apply {apply_id_value}",
+            )
             if not owned_inflight:
                 attrs[KEYPOINT_APPLY_INFLIGHT_ATTR] = {
                     "schema": KEYPOINT_APPLY_INFLIGHT_SCHEMA,
@@ -481,6 +492,7 @@ def apply_keypoint_checkpoints(
                 ),
                 "saved": True,
                 "applied": True,
+                "review_reopened": review_reopened,
             }
     except Exception:
         if write_started:
