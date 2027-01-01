@@ -21,8 +21,15 @@ from fisheye.registry.stage_catalog import canonical_stage_id, get_stage_spec
 ANALYSIS_WORKFLOW_SCHEMA_ID = "palette.analysis_workflow"
 ANALYSIS_WORKFLOW_LEGACY_SCHEMA_VERSION = 1
 ANALYSIS_WORKFLOW_SCHEMA_VERSION = 2
+# Version 3 adds ``stage_methods``.  Versions 1 and 2 keep their exact grammar
+# and serialization, and 2 stays the default for workflows built in code.
+ANALYSIS_WORKFLOW_STAGE_METHODS_SCHEMA_VERSION = 3
 ANALYSIS_WORKFLOW_SUPPORTED_SCHEMA_VERSIONS = frozenset(
-    {ANALYSIS_WORKFLOW_LEGACY_SCHEMA_VERSION, ANALYSIS_WORKFLOW_SCHEMA_VERSION}
+    {
+        ANALYSIS_WORKFLOW_LEGACY_SCHEMA_VERSION,
+        ANALYSIS_WORKFLOW_SCHEMA_VERSION,
+        ANALYSIS_WORKFLOW_STAGE_METHODS_SCHEMA_VERSION,
+    }
 )
 FRAMEWISE_RESOLUTION = "framewise"
 SAMPLED_RESOLUTION = "sampled"
@@ -35,6 +42,24 @@ TEMPORAL_PRODUCTS = frozenset(
 STAGE_RUN_SCOPE_VALUES: Mapping[str, frozenset[str]] = MappingProxyType(
     {"track_kinematics": frozenset({"provider"})}
 )
+# Scientific choices a profile may fix per stage: stage -> (required fields,
+# optional fields).  Accepted values are owned by the stage's own module.
+STAGE_METHOD_FIELDS: Mapping[str, tuple[frozenset[str], frozenset[str]]] = (
+    MappingProxyType(
+        {
+            "eye_angles": (
+                frozenset({"method_version"}),
+                frozenset({"mask_quality_gate"}),
+            ),
+            "eye_geometry": (frozenset({"recipe_id"}), frozenset()),
+            "subject_mask_quality": (
+                frozenset({"recipe_id", "recipe_version"}),
+                frozenset(),
+            ),
+        }
+    )
+)
+MASK_QUALITY_GATE_REQUIRED = "required"
 
 
 def _positive_finite(value: object, *, label: str) -> float:
@@ -56,6 +81,46 @@ def _string_tuple(value: object, *, label: str) -> tuple[str, ...]:
     if any(not item for item in out):
         raise ValueError(f"{label} cannot contain empty values")
     return out
+
+
+def _normalized_stage_methods(
+    raw: object,
+    *,
+    known_stages: frozenset[str],
+) -> dict[str, Mapping[str, str]]:
+    """Validate the closed ``stage_methods`` grammar, without judging values."""
+
+    if not isinstance(raw, Mapping):
+        raise ValueError("stage_methods must be a mapping")
+    normalized: dict[str, Mapping[str, str]] = {}
+    for raw_stage, raw_fields in raw.items():
+        stage_id = canonical_stage_id(str(raw_stage))
+        if stage_id not in known_stages:
+            raise ValueError(
+                f"stage_methods references stage {stage_id!r} outside the workflow"
+            )
+        if stage_id not in STAGE_METHOD_FIELDS:
+            raise ValueError(f"stage {stage_id!r} does not support stage_methods")
+        if not isinstance(raw_fields, Mapping):
+            raise ValueError(f"stage_methods.{stage_id} must be a mapping")
+        required, optional = STAGE_METHOD_FIELDS[stage_id]
+        unknown = sorted(set(raw_fields) - required - optional)
+        if unknown:
+            raise ValueError(
+                f"unknown stage_methods.{stage_id} field(s): {', '.join(unknown)}"
+            )
+        missing = sorted(required - set(raw_fields))
+        if missing:
+            raise ValueError(
+                f"stage_methods.{stage_id} omits field(s): {', '.join(missing)}"
+            )
+        for name, value in raw_fields.items():
+            if not isinstance(value, str) or not value or value != value.strip():
+                raise ValueError(
+                    f"stage_methods.{stage_id}.{name} must be one exact string"
+                )
+        normalized[stage_id] = MappingProxyType(dict(raw_fields))
+    return normalized
 
 
 @dataclass(frozen=True)
@@ -408,6 +473,7 @@ class AnalysisWorkflow:
     temporal_policy: TemporalPolicy = field(default_factory=TemporalPolicy)
     run_selection: Mapping[str, str] = field(default_factory=dict)
     run_scopes: Mapping[str, str] = field(default_factory=dict)
+    stage_methods: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
     schema_id: str = ANALYSIS_WORKFLOW_SCHEMA_ID
     schema_version: int = ANALYSIS_WORKFLOW_SCHEMA_VERSION
 
@@ -527,10 +593,182 @@ class AnalysisWorkflow:
             normalized_scopes[stage_id] = scope
         object.__setattr__(self, "run_scopes", MappingProxyType(normalized_scopes))
 
+        if (
+            schema_version < ANALYSIS_WORKFLOW_STAGE_METHODS_SCHEMA_VERSION
+            and self.stage_methods
+        ):
+            raise ValueError(
+                "stage_methods requires analysis workflow schema_version "
+                f"{ANALYSIS_WORKFLOW_STAGE_METHODS_SCHEMA_VERSION}"
+            )
+        object.__setattr__(
+            self,
+            "stage_methods",
+            MappingProxyType(
+                _normalized_stage_methods(
+                    self.stage_methods, known_stages=frozenset(known_stages)
+                )
+            ),
+        )
+        self._validate_eye_methods()
+
         # Import lazily to keep the contracts module independent of planner types.
         from .dag import topological_order
 
-        topological_order(self)
+        self._validate_subject_mask_quality(topological_order(self))
+
+    def _validate_eye_methods(self) -> None:
+        """Require the eye nodes and the declared eye methods to agree."""
+
+        node_by_stage = {node.stage_id: node for node in self.nodes}
+        geometry_node = node_by_stage.get("eye_geometry")
+        eye_node = node_by_stage.get("eye_angles")
+        eye_method = self.stage_methods.get("eye_angles", {})
+        geometry_method = self.stage_methods.get("eye_geometry", {})
+        if geometry_node is None and not eye_method:
+            return
+        if geometry_node is not None and (
+            geometry_node.kind != "prerequisite" or geometry_node.runnable
+        ):
+            raise ValueError(
+                "eye_geometry must be a non-runnable prerequisite: it is produced "
+                "by a separate GPU job, not by this workflow"
+            )
+
+        # Imported on use: only a profile that fixes an eye method needs the
+        # accepted values, which the eye-angle writer owns.
+        from fisheye.analysis.eye_angle_analysis import (
+            EYE_ANGLE_METHOD_VERSION_V7,
+            EYE_ANGLE_METHOD_VERSIONS,
+            EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS,
+            EYE_ANGLE_V7_ADMITTED_EYE_GEOMETRY_RECIPE_IDS,
+        )
+
+        version = eye_method.get("method_version")
+        if version is not None and version not in EYE_ANGLE_METHOD_VERSIONS:
+            raise ValueError(
+                f"unknown stage_methods.eye_angles.method_version {version!r}; "
+                f"expected one of {list(EYE_ANGLE_METHOD_VERSIONS)!r}"
+            )
+        gate = eye_method.get("mask_quality_gate")
+        if gate is not None and gate != MASK_QUALITY_GATE_REQUIRED:
+            raise ValueError(
+                "stage_methods.eye_angles.mask_quality_gate must be "
+                f"{MASK_QUALITY_GATE_REQUIRED!r} or omitted"
+            )
+        if (
+            version in EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS
+            and "refined_subject_masks" not in node_by_stage
+        ):
+            raise ValueError(
+                f"{version} requires a refined_subject_masks node, whose eye "
+                "assignment method is checked at planning time"
+            )
+        reads_geometry = (
+            eye_node is not None
+            and geometry_node is not None
+            and geometry_node.node_id in eye_node.depends_on
+        )
+        if version == EYE_ANGLE_METHOD_VERSION_V7:
+            if not reads_geometry:
+                raise ValueError(
+                    f"{version} requires eye_angles to depend on an eye_geometry node"
+                )
+            recipe_id = geometry_method.get("recipe_id")
+            if recipe_id not in EYE_ANGLE_V7_ADMITTED_EYE_GEOMETRY_RECIPE_IDS:
+                raise ValueError(
+                    f"{version} requires stage_methods.eye_geometry.recipe_id to be "
+                    f"one of {sorted(EYE_ANGLE_V7_ADMITTED_EYE_GEOMETRY_RECIPE_IDS)!r}; "
+                    f"got {recipe_id!r}"
+                )
+        elif geometry_node is not None:
+            raise ValueError(
+                "an eye_geometry node requires stage_methods.eye_angles."
+                f"method_version {EYE_ANGLE_METHOD_VERSION_V7!r}; got {version!r}"
+            )
+        if (
+            gate is not None
+            and version not in EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS
+        ):
+            raise ValueError(
+                "stage_methods.eye_angles.mask_quality_gate does not apply to "
+                f"{version!r}"
+            )
+
+    def _validate_subject_mask_quality(self, order: tuple[str, ...]) -> None:
+        """Require a runnable quality stage to be fully declared and to run first.
+
+        A profile that requires the eye-mask gate without this stage still loads;
+        planning refuses its eye angles
+        (:mod:`fisheye.analysis_workflows.stage_method_admission`).
+        """
+
+        node_by_stage = {node.stage_id: node for node in self.nodes}
+        quality_node = node_by_stage.get("subject_mask_quality")
+        if quality_node is None:
+            return
+        if quality_node.kind != "analysis" or not quality_node.runnable:
+            raise ValueError("subject_mask_quality must be a runnable analysis node")
+        masks_node = node_by_stage.get("refined_subject_masks")
+        if masks_node is None or quality_node.depends_on != (masks_node.node_id,):
+            raise ValueError(
+                "subject_mask_quality must depend on exactly the "
+                "refined_subject_masks node"
+            )
+        method = self.stage_methods.get("subject_mask_quality")
+        if method is None:
+            raise ValueError(
+                "a subject_mask_quality node requires "
+                "stage_methods.subject_mask_quality"
+            )
+        # Imported on use, like the eye methods: the registry owns the values.
+        from fisheye.shared.zarr.subject_mask_quality_recipes import (
+            SUBJECT_MASK_QUALITY_RECIPES,
+        )
+
+        recipe = next(
+            (
+                candidate
+                for candidate in SUBJECT_MASK_QUALITY_RECIPES.values()
+                if candidate.profile_id == method["recipe_id"]
+                and str(candidate.profile_version) == method["recipe_version"]
+            ),
+            None,
+        )
+        if recipe is None or recipe.required_extra_inputs:
+            raise ValueError(
+                "stage_methods.subject_mask_quality must name one registered recipe "
+                "that reads only the stored refined masks; got "
+                f"{method['recipe_id']!r} version {method['recipe_version']!r}"
+            )
+        # Importing the run rewrites the recording root.  The runner executes
+        # nodes one at a time in this order, so no other node reads the recording
+        # during the rewrite, and every later node reads the final root.
+        # ``depends_on`` cannot express this: it is a data dependency, and would
+        # make the motion and shape stages need a quality run they never read.
+        earlier = [
+            node_id
+            for node_id in order[: order.index(quality_node.node_id)]
+            if self.node_by_id[node_id].runnable
+        ]
+        if earlier:
+            raise ValueError(
+                "subject_mask_quality rewrites the recording root and must run "
+                "before every other runnable node; list it before "
+                + ", ".join(earlier)
+            )
+        eye_node = node_by_stage.get("eye_angles")
+        if (
+            eye_node is not None
+            and quality_node.node_id in eye_node.depends_on
+            and self.stage_methods.get("eye_angles", {}).get("mask_quality_gate")
+            is None
+        ):
+            raise ValueError(
+                "eye_angles depends on subject_mask_quality, so "
+                "stage_methods.eye_angles.mask_quality_gate must be "
+                f"{MASK_QUALITY_GATE_REQUIRED!r}"
+            )
 
     @property
     def node_by_id(self) -> Mapping[str, WorkflowNode]:
@@ -578,6 +816,7 @@ class AnalysisWorkflow:
         run_scopes = raw.get("run_scopes") or {}
         if not isinstance(run_scopes, Mapping):
             raise ValueError("run_scopes must be a mapping")
+        stage_methods = raw.get("stage_methods")
         return cls(
             schema_id=str(raw.get("schema_id") or ""),
             schema_version=int(raw.get("schema_version") or 0),
@@ -590,6 +829,7 @@ class AnalysisWorkflow:
                 str(key): str(value) for key, value in run_selection.items()
             },
             run_scopes={str(key): str(value) for key, value in run_scopes.items()},
+            stage_methods={} if stage_methods is None else stage_methods,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -605,6 +845,10 @@ class AnalysisWorkflow:
         }
         if self.schema_version >= ANALYSIS_WORKFLOW_SCHEMA_VERSION:
             payload["run_scopes"] = dict(self.run_scopes)
+        if self.schema_version >= ANALYSIS_WORKFLOW_STAGE_METHODS_SCHEMA_VERSION:
+            payload["stage_methods"] = {
+                stage_id: dict(fields) for stage_id, fields in self.stage_methods.items()
+            }
         return payload
 
 
@@ -622,6 +866,10 @@ def default_core_behavior_profile_path() -> Path:
     return Path(__file__).resolve().parent / "profiles" / "core_behavior_v1.yaml"
 
 
+def core_behavior_v2_profile_path() -> Path:
+    return Path(__file__).resolve().parent / "profiles" / "core_behavior_v2.yaml"
+
+
 def provider_motion_core_behavior_profile_path() -> Path:
     return (
         Path(__file__).resolve().parent
@@ -634,11 +882,13 @@ __all__ = [
     "ANALYSIS_WORKFLOW_SCHEMA_ID",
     "ANALYSIS_WORKFLOW_LEGACY_SCHEMA_VERSION",
     "ANALYSIS_WORKFLOW_SCHEMA_VERSION",
+    "ANALYSIS_WORKFLOW_STAGE_METHODS_SCHEMA_VERSION",
     "ANALYSIS_WORKFLOW_SUPPORTED_SCHEMA_VERSIONS",
     "AnalysisWorkflow",
     "FRAMEWISE_RESOLUTION",
     "TemporalPolicy",
     "WorkflowNode",
+    "core_behavior_v2_profile_path",
     "default_core_behavior_profile_path",
     "load_analysis_workflow",
     "provider_motion_core_behavior_profile_path",

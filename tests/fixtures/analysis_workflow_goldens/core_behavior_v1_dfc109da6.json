@@ -1,0 +1,3845 @@
+{
+ "canary_eye_and_tail": {
+  "error": null,
+  "execution_id": "golden_01",
+  "execution_plan": {
+   "commands": [
+    {
+     "admission": {
+      "argv": [
+       "/palette/python",
+       "-m",
+       "fisheye.analysis_workflows.materializers.eye_angles",
+       "/palette-golden/recording_analysis.zarr",
+       "--subject-shape-run",
+       "shape_a",
+       "--run-name",
+       "eye_angles_golden_01",
+       "--chunk-size",
+       "8192",
+       "--execution-backend",
+       "dask_worker_chunks",
+       "--scheduler",
+       "processes",
+       "--num-workers",
+       "24",
+       "--angle-chunk-rows",
+       "4096",
+       "--angle-chunk-columns",
+       "16",
+       "--output-shard-rows",
+       "131072",
+       "--angle-shard-columns",
+       "32",
+       "--shard-workers",
+       "16",
+       "--native-threads",
+       "1",
+       "--copy-backend",
+       "rsync",
+       "--write-admission-receipt",
+       "/palette-golden/operation/admission_receipts/eye_angles__eye_angles_golden_01.json",
+       "--json"
+      ],
+      "receipt_path": "/palette-golden/operation/admission_receipts/eye_angles__eye_angles_golden_01.json"
+     },
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.analysis_workflows.materializers.eye_angles",
+      "/palette-golden/recording_analysis.zarr",
+      "--subject-shape-run",
+      "shape_a",
+      "--run-name",
+      "eye_angles_golden_01",
+      "--chunk-size",
+      "8192",
+      "--execution-backend",
+      "dask_worker_chunks",
+      "--scheduler",
+      "processes",
+      "--num-workers",
+      "24",
+      "--angle-chunk-rows",
+      "4096",
+      "--angle-chunk-columns",
+      "16",
+      "--output-shard-rows",
+      "131072",
+      "--angle-shard-columns",
+      "32",
+      "--shard-workers",
+      "16",
+      "--native-threads",
+      "1",
+      "--copy-backend",
+      "rsync",
+      "--admission-receipt",
+      "/palette-golden/operation/admission_receipts/eye_angles__eye_angles_golden_01.json",
+      "--apply",
+      "--json"
+     ],
+     "dependency_runs": {
+      "subject_shape": "shape_a"
+     },
+     "node_id": "eye_angles",
+     "node_kind": "analysis",
+     "output_kind": "zarr_stage",
+     "output_root": "/palette-golden/recording_analysis.zarr",
+     "output_run": "eye_angles_golden_01",
+     "stage_id": "eye_angles"
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.analysis_workflows.materializers.tail_kinematics",
+      "/palette-golden/recording_analysis.zarr",
+      "--shape-run",
+      "shape_a",
+      "--run-name",
+      "tail_kinematics_golden_01",
+      "--block-rows",
+      "16384",
+      "--output-shard-rows",
+      "262144",
+      "--execution-backend",
+      "serial",
+      "--num-workers",
+      "1",
+      "--copy-backend",
+      "rsync",
+      "--apply",
+      "--json",
+      "--subject-shape-authority-profile",
+      "subject_shape_selector_ineligible_canary_v1",
+      "--storage-profile",
+      "published_http_v1"
+     ],
+     "dependency_runs": {
+      "subject_shape": "shape_a"
+     },
+     "node_id": "tail_kinematics",
+     "node_kind": "analysis",
+     "output_kind": "zarr_stage",
+     "output_root": "/palette-golden/recording_analysis.zarr",
+     "output_run": "tail_kinematics_golden_01",
+     "stage_id": "tail_kinematics"
+    }
+   ],
+   "execution_id": "golden_01",
+   "execution_profile_id": "selector_ineligible_canary_v1",
+   "export_runs": {},
+   "output_runs": {
+    "eye_angles": "eye_angles_golden_01",
+    "tail_kinematics": "tail_kinematics_golden_01"
+   },
+   "schema_id": "palette.analysis_workflow_execution",
+   "schema_version": 4,
+   "workflow_plan": {
+    "execution_order": [
+     "eye_angles",
+     "tail_kinematics"
+    ],
+    "nodes": [
+     {
+      "action": "reuse",
+      "artifact_path": null,
+      "depends_on": [],
+      "execution_policy": null,
+      "kind": "prerequisite",
+      "node_id": "refined_subject_masks",
+      "output_run_from": null,
+      "reason": "complete",
+      "selected_run": "masks_a",
+      "stage_id": "refined_subject_masks",
+      "temporal_policy": {}
+     },
+     {
+      "action": "reuse",
+      "artifact_path": null,
+      "depends_on": [
+       "refined_subject_masks"
+      ],
+      "execution_policy": "chunk_aligned_workers",
+      "kind": "analysis",
+      "node_id": "subject_shape",
+      "output_run_from": null,
+      "reason": "complete",
+      "selected_run": "shape_a",
+      "stage_id": "subject_shape",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "subject_shape"
+      ],
+      "execution_policy": "exact_source_subset_node_local_compute_shard_publish",
+      "kind": "analysis",
+      "node_id": "eye_angles",
+      "output_run_from": null,
+      "reason": "missing",
+      "selected_run": "latest",
+      "stage_id": "eye_angles",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "subject_shape"
+      ],
+      "execution_policy": "node_local_staged_process_shards",
+      "kind": "analysis",
+      "node_id": "tail_kinematics",
+      "output_run_from": null,
+      "reason": "missing",
+      "selected_run": "latest",
+      "stage_id": "tail_kinematics",
+      "temporal_policy": {}
+     }
+    ],
+    "ready": true,
+    "targets": [
+     "eye_angles",
+     "tail_kinematics"
+    ],
+    "temporal_policy": {
+     "activity_spatial": {
+      "bin_size_s": 5.0,
+      "resolution": "fixed_time_bins",
+      "source_authority": "framewise_zarr"
+     },
+     "eye_traces": {
+      "resolution": "framewise",
+      "source_authority": "framewise_zarr"
+     },
+     "kinematics": {
+      "resolution": "framewise",
+      "source_authority": "framewise_zarr"
+     },
+     "tail_traces": {
+      "resolution": "framewise",
+      "source_authority": "framewise_zarr"
+     }
+    },
+    "topological_order": [
+     "refined_subject_masks",
+     "subject_shape",
+     "eye_angles",
+     "tail_kinematics"
+    ],
+    "workflow_id": "core_behavior_v1"
+   }
+  },
+  "execution_profile_id": "selector_ineligible_canary_v1",
+  "mode": "dry_run",
+  "node_results": [
+   {
+    "artifact_path": null,
+    "node_id": "refined_subject_masks",
+    "run_name": "masks_a",
+    "stage_id": "refined_subject_masks",
+    "status": "reused"
+   },
+   {
+    "artifact_path": null,
+    "node_id": "subject_shape",
+    "run_name": "shape_a",
+    "stage_id": "subject_shape",
+    "status": "reused"
+   },
+   {
+    "node_id": "eye_angles",
+    "run_name": "eye_angles_golden_01",
+    "stage_id": "eye_angles",
+    "status": "planned"
+   },
+   {
+    "node_id": "tail_kinematics",
+    "run_name": "tail_kinematics_golden_01",
+    "stage_id": "tail_kinematics",
+    "status": "planned"
+   }
+  ],
+  "registry_write_mode": "disabled_selector_ineligible_canary",
+  "report_fields": [
+   "completed_at_utc",
+   "created_at_utc",
+   "error",
+   "execution_id",
+   "execution_plan",
+   "execution_profile_id",
+   "host",
+   "lsf_job_id",
+   "mode",
+   "node_results",
+   "palette_git",
+   "registry_write_mode",
+   "schema_id",
+   "schema_version",
+   "status",
+   "workflow",
+   "zarr_path"
+  ],
+  "schema_id": "palette.analysis_workflow_execution",
+  "schema_version": 4,
+  "status": "planned",
+  "workflow": {
+   "description": "Stimulus-independent core behavior workflow. Core motion, eye, and tail exports preserve every source frame; activity/spatial views use fixed time bins. Explicit downstream profiles may derive lower-rate motion views.",
+   "nodes": [
+    {
+     "depends_on": [],
+     "description": "Curated keypoint authority required downstream. This resolves either an active refined keypoint bundle or a selector-eligible canonical passthrough run produced by clipped inference.",
+     "execution_policy": null,
+     "id": "refined_keypoints",
+     "kind": "prerequisite",
+     "output_run_from": null,
+     "runnable": false,
+     "stage_id": "refined_keypoints",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [],
+     "description": "Active recording subject-mask bundle authority required by eyes and body shape, with legacy refined-run selection retained for compatibility.",
+     "execution_policy": null,
+     "id": "refined_subject_masks",
+     "kind": "prerequisite",
+     "output_run_from": null,
+     "runnable": false,
+     "stage_id": "refined_subject_masks",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "refined_keypoints"
+     ],
+     "description": "Lineage-matched subject identities, materialized from the exact keypoint source crop rowset for one-subject recordings when no track authority is already selected.",
+     "execution_policy": null,
+     "id": "tracks",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "tracks",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "refined_keypoints",
+      "tracks"
+     ],
+     "description": "Preserve smoothing, hysteresis, and derivatives across clip boundaries.",
+     "execution_policy": "whole_recording_temporal_state",
+     "id": "track_kinematics",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "track_kinematics",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics"
+     ],
+     "description": "Detect bouts on the continuous trace so events may cross clip boundaries.",
+     "execution_policy": "whole_recording_temporal_state",
+     "id": "swim_bouts",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "swim_bouts",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics",
+      "swim_bouts"
+     ],
+     "description": "Persist the bounded core-behavior PNG snapshot and interactive spec in the selected track-kinematics run for recording-explorer discovery.",
+     "execution_policy": "embedded_interactive_contract",
+     "id": "track_kinematics_visualization",
+     "kind": "visualization",
+     "output_run_from": "track_kinematics",
+     "runnable": true,
+     "stage_id": "track_kinematics_visualization",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics",
+      "swim_bouts",
+      "track_kinematics_visualization",
+      "eye_angles"
+     ],
+     "description": "Compute sparse per-bout movement, heading, and eye-gaze metrics from read-only authoritative inputs into node-local sharded output, validate it, and publish completion-last through the shared atomic run publisher.",
+     "execution_policy": "node_local_compute_atomic_publish",
+     "id": "bout_kinematics",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "bout_kinematics",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "subject_shape"
+     ],
+     "description": "Stage completed subject-shape eye geometry locally, derive the exact canonical base-keypoint authority from that sealed publication, compute framewise eye angles without downsampling, shard the completed output, and publish it atomically with source and algorithm provenance.",
+     "execution_policy": "exact_source_subset_node_local_compute_shard_publish",
+     "id": "eye_angles",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "eye_angles",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "refined_subject_masks"
+     ],
+     "description": "Compute framewise body geometry and sampled tail splines.",
+     "execution_policy": "chunk_aligned_workers",
+     "id": "subject_shape",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "subject_shape",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "subject_shape"
+     ],
+     "description": "Palette-native framewise tail angles, deflections, and curvature. The dedicated materializer stages required source shards to node-local storage, assigns workers complete non-overlapping output shards, and validates completion-last atomic publication.",
+     "execution_policy": "node_local_staged_process_shards",
+     "id": "tail_kinematics",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "tail_kinematics",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics"
+     ],
+     "description": "Source-rate position, speed, heading, and validity rows.",
+     "execution_policy": "immutable_parquet_export",
+     "id": "kinematics_samples",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "kinematics"
+    },
+    {
+     "depends_on": [
+      "track_kinematics",
+      "swim_bouts"
+     ],
+     "description": "Fixed-bin track coverage, physical-position distribution, distance, and bout summaries. Arena occupancy remains a separate geometry-bound authority.",
+     "execution_policy": "immutable_parquet_export",
+     "id": "activity_spatial_summaries",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "activity_spatial"
+    },
+    {
+     "depends_on": [
+      "eye_angles"
+     ],
+     "description": "Framewise eye-angle and convergence traces with validity.",
+     "execution_policy": "immutable_framewise_export",
+     "id": "eye_traces",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "eye_traces"
+    },
+    {
+     "depends_on": [
+      "subject_shape",
+      "tail_kinematics",
+      "track_kinematics"
+     ],
+     "description": "Framewise subject-shape spline points and Palette-native angle channels with validity.",
+     "execution_policy": "streaming_immutable_framewise_export",
+     "id": "tail_traces",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "tail_traces"
+    }
+   ],
+   "run_selection": {
+    "bout_kinematics": "latest",
+    "eye_angles": "latest",
+    "refined_keypoints": "latest",
+    "refined_subject_masks": "latest",
+    "subject_shape": "latest",
+    "swim_bouts": "latest",
+    "tail_kinematics": "latest",
+    "track_kinematics": "latest",
+    "tracks": "latest"
+   },
+   "schema_id": "palette.analysis_workflow",
+   "schema_version": 1,
+   "targets": [
+    "kinematics_samples",
+    "activity_spatial_summaries",
+    "bout_kinematics",
+    "eye_traces",
+    "tail_traces"
+   ],
+   "temporal_policy": {
+    "activity_spatial": {
+     "bin_size_s": 5.0,
+     "resolution": "fixed_time_bins",
+     "source_authority": "framewise_zarr"
+    },
+    "eye_traces": {
+     "resolution": "framewise",
+     "source_authority": "framewise_zarr"
+    },
+    "kinematics": {
+     "resolution": "framewise",
+     "source_authority": "framewise_zarr"
+    },
+    "tail_traces": {
+     "resolution": "framewise",
+     "source_authority": "framewise_zarr"
+    }
+   },
+   "workflow_id": "core_behavior_v1"
+  },
+  "zarr_path": "/palette-golden/recording_analysis.zarr"
+ },
+ "metadata_plan_accepts_v5_and_keypoint_assigned_masks": {
+  "availability": {
+   "bout_kinematics": {
+    "artifact_path": null,
+    "available": false,
+    "completion_status": null,
+    "reason": "workflow dependency inputs are unavailable: track_kinematics, swim_bouts, track_kinematics_visualization",
+    "run_name": null,
+    "stage_id": "bout_kinematics"
+   },
+   "eye_angles": {
+    "artifact_path": "analysis/eye_angle_runs/eyes_a",
+    "available": true,
+    "completion_status": "complete",
+    "reason": "persisted complete selector-eligible run is available",
+    "run_name": "eyes_a",
+    "stage_id": "eye_angles"
+   },
+   "refined_keypoints": {
+    "artifact_path": "refined_keypoints_runs/kp_a",
+    "available": true,
+    "completion_status": "complete",
+    "reason": "persisted refined keypoint authority is available",
+    "run_name": "refined/kp_a",
+    "stage_id": "refined_keypoints"
+   },
+   "refined_subject_masks": {
+    "artifact_path": "refined_subject_masks_runs/masks_a",
+    "available": true,
+    "completion_status": "complete",
+    "reason": "persisted complete selector-eligible run is available",
+    "run_name": "masks_a",
+    "stage_id": "refined_subject_masks"
+   },
+   "subject_shape": {
+    "artifact_path": "analysis/subject_shape_runs/shape_a",
+    "available": true,
+    "completion_status": "complete",
+    "reason": "persisted complete selector-eligible run is available",
+    "run_name": "shape_a",
+    "stage_id": "subject_shape"
+   },
+   "swim_bouts": {
+    "artifact_path": null,
+    "available": false,
+    "completion_status": null,
+    "reason": "workflow dependency inputs are unavailable: track_kinematics",
+    "run_name": null,
+    "stage_id": "swim_bouts"
+   },
+   "tail_kinematics": {
+    "artifact_path": null,
+    "available": false,
+    "completion_status": null,
+    "reason": "persisted run parent is missing",
+    "run_name": null,
+    "stage_id": "tail_kinematics"
+   },
+   "track_kinematics": {
+    "artifact_path": null,
+    "available": false,
+    "completion_status": null,
+    "reason": "workflow dependency inputs are unavailable: tracks",
+    "run_name": null,
+    "stage_id": "track_kinematics"
+   },
+   "track_kinematics_visualization": {
+    "artifact_path": null,
+    "available": false,
+    "completion_status": null,
+    "reason": "workflow dependency inputs are unavailable: track_kinematics, swim_bouts",
+    "run_name": null,
+    "stage_id": "track_kinematics_visualization"
+   },
+   "tracks": {
+    "artifact_path": null,
+    "available": false,
+    "completion_status": null,
+    "reason": "persisted run parent is missing",
+    "run_name": null,
+    "stage_id": "tracks"
+   }
+  },
+  "execution_profile_id": "selector_activated_production_v1",
+  "mode": "read_only_plan",
+  "plan": {
+   "execution_order": [
+    "tracks",
+    "track_kinematics",
+    "swim_bouts",
+    "track_kinematics_visualization",
+    "bout_kinematics",
+    "tail_kinematics",
+    "kinematics_samples",
+    "activity_spatial_summaries",
+    "eye_traces",
+    "tail_traces"
+   ],
+   "nodes": [
+    {
+     "action": "reuse",
+     "artifact_path": "refined_keypoints_runs/kp_a",
+     "depends_on": [],
+     "execution_policy": null,
+     "kind": "prerequisite",
+     "node_id": "refined_keypoints",
+     "output_run_from": null,
+     "reason": "persisted refined keypoint authority is available",
+     "selected_run": "refined/kp_a",
+     "stage_id": "refined_keypoints",
+     "temporal_policy": {}
+    },
+    {
+     "action": "reuse",
+     "artifact_path": "refined_subject_masks_runs/masks_a",
+     "depends_on": [],
+     "execution_policy": null,
+     "kind": "prerequisite",
+     "node_id": "refined_subject_masks",
+     "output_run_from": null,
+     "reason": "persisted complete selector-eligible run is available",
+     "selected_run": "masks_a",
+     "stage_id": "refined_subject_masks",
+     "temporal_policy": {}
+    },
+    {
+     "action": "run",
+     "artifact_path": null,
+     "depends_on": [
+      "refined_keypoints"
+     ],
+     "execution_policy": null,
+     "kind": "analysis",
+     "node_id": "tracks",
+     "output_run_from": null,
+     "reason": "persisted run parent is missing",
+     "selected_run": "latest",
+     "stage_id": "tracks",
+     "temporal_policy": {}
+    },
+    {
+     "action": "run",
+     "artifact_path": null,
+     "depends_on": [
+      "refined_keypoints",
+      "tracks"
+     ],
+     "execution_policy": "whole_recording_temporal_state",
+     "kind": "analysis",
+     "node_id": "track_kinematics",
+     "output_run_from": null,
+     "reason": "workflow dependency inputs are unavailable: tracks",
+     "selected_run": "latest",
+     "stage_id": "track_kinematics",
+     "temporal_policy": {}
+    },
+    {
+     "action": "run",
+     "artifact_path": null,
+     "depends_on": [
+      "track_kinematics"
+     ],
+     "execution_policy": "whole_recording_temporal_state",
+     "kind": "analysis",
+     "node_id": "swim_bouts",
+     "output_run_from": null,
+     "reason": "workflow dependency inputs are unavailable: track_kinematics",
+     "selected_run": "latest",
+     "stage_id": "swim_bouts",
+     "temporal_policy": {}
+    },
+    {
+     "action": "run",
+     "artifact_path": null,
+     "depends_on": [
+      "track_kinematics",
+      "swim_bouts"
+     ],
+     "execution_policy": "embedded_interactive_contract",
+     "kind": "visualization",
+     "node_id": "track_kinematics_visualization",
+     "output_run_from": "track_kinematics",
+     "reason": "workflow dependency inputs are unavailable: track_kinematics, swim_bouts",
+     "selected_run": null,
+     "stage_id": "track_kinematics_visualization",
+     "temporal_policy": {}
+    },
+    {
+     "action": "reuse",
+     "artifact_path": "analysis/subject_shape_runs/shape_a",
+     "depends_on": [
+      "refined_subject_masks"
+     ],
+     "execution_policy": "chunk_aligned_workers",
+     "kind": "analysis",
+     "node_id": "subject_shape",
+     "output_run_from": null,
+     "reason": "persisted complete selector-eligible run is available",
+     "selected_run": "shape_a",
+     "stage_id": "subject_shape",
+     "temporal_policy": {}
+    },
+    {
+     "action": "reuse",
+     "artifact_path": "analysis/eye_angle_runs/eyes_a",
+     "depends_on": [
+      "subject_shape"
+     ],
+     "execution_policy": "exact_source_subset_node_local_compute_shard_publish",
+     "kind": "analysis",
+     "node_id": "eye_angles",
+     "output_run_from": null,
+     "reason": "persisted complete selector-eligible run is available",
+     "selected_run": "eyes_a",
+     "stage_id": "eye_angles",
+     "temporal_policy": {}
+    },
+    {
+     "action": "run",
+     "artifact_path": null,
+     "depends_on": [
+      "track_kinematics",
+      "swim_bouts",
+      "track_kinematics_visualization",
+      "eye_angles"
+     ],
+     "execution_policy": "node_local_compute_atomic_publish",
+     "kind": "analysis",
+     "node_id": "bout_kinematics",
+     "output_run_from": null,
+     "reason": "workflow dependency inputs are unavailable: track_kinematics, swim_bouts, track_kinematics_visualization",
+     "selected_run": "latest",
+     "stage_id": "bout_kinematics",
+     "temporal_policy": {}
+    },
+    {
+     "action": "run",
+     "artifact_path": null,
+     "depends_on": [
+      "subject_shape"
+     ],
+     "execution_policy": "node_local_staged_process_shards",
+     "kind": "analysis",
+     "node_id": "tail_kinematics",
+     "output_run_from": null,
+     "reason": "persisted run parent is missing",
+     "selected_run": "latest",
+     "stage_id": "tail_kinematics",
+     "temporal_policy": {}
+    },
+    {
+     "action": "run",
+     "artifact_path": null,
+     "depends_on": [
+      "track_kinematics"
+     ],
+     "execution_policy": "immutable_parquet_export",
+     "kind": "export",
+     "node_id": "kinematics_samples",
+     "output_run_from": null,
+     "reason": "materialize configured export product",
+     "selected_run": null,
+     "stage_id": null,
+     "temporal_policy": {
+      "resolution": "framewise",
+      "source_authority": "framewise_zarr"
+     }
+    },
+    {
+     "action": "run",
+     "artifact_path": null,
+     "depends_on": [
+      "track_kinematics",
+      "swim_bouts"
+     ],
+     "execution_policy": "immutable_parquet_export",
+     "kind": "export",
+     "node_id": "activity_spatial_summaries",
+     "output_run_from": null,
+     "reason": "materialize configured export product",
+     "selected_run": null,
+     "stage_id": null,
+     "temporal_policy": {
+      "bin_size_s": 5.0,
+      "resolution": "fixed_time_bins",
+      "source_authority": "framewise_zarr"
+     }
+    },
+    {
+     "action": "run",
+     "artifact_path": null,
+     "depends_on": [
+      "eye_angles"
+     ],
+     "execution_policy": "immutable_framewise_export",
+     "kind": "export",
+     "node_id": "eye_traces",
+     "output_run_from": null,
+     "reason": "materialize configured export product",
+     "selected_run": null,
+     "stage_id": null,
+     "temporal_policy": {
+      "resolution": "framewise",
+      "source_authority": "framewise_zarr"
+     }
+    },
+    {
+     "action": "run",
+     "artifact_path": null,
+     "depends_on": [
+      "subject_shape",
+      "tail_kinematics",
+      "track_kinematics"
+     ],
+     "execution_policy": "streaming_immutable_framewise_export",
+     "kind": "export",
+     "node_id": "tail_traces",
+     "output_run_from": null,
+     "reason": "materialize configured export product",
+     "selected_run": null,
+     "stage_id": null,
+     "temporal_policy": {
+      "resolution": "framewise",
+      "source_authority": "framewise_zarr"
+     }
+    }
+   ],
+   "ready": true,
+   "targets": [
+    "kinematics_samples",
+    "activity_spatial_summaries",
+    "bout_kinematics",
+    "eye_traces",
+    "tail_traces"
+   ],
+   "temporal_policy": {
+    "activity_spatial": {
+     "bin_size_s": 5.0,
+     "resolution": "fixed_time_bins",
+     "source_authority": "framewise_zarr"
+    },
+    "eye_traces": {
+     "resolution": "framewise",
+     "source_authority": "framewise_zarr"
+    },
+    "kinematics": {
+     "resolution": "framewise",
+     "source_authority": "framewise_zarr"
+    },
+    "tail_traces": {
+     "resolution": "framewise",
+     "source_authority": "framewise_zarr"
+    }
+   },
+   "topological_order": [
+    "refined_keypoints",
+    "refined_subject_masks",
+    "tracks",
+    "track_kinematics",
+    "swim_bouts",
+    "track_kinematics_visualization",
+    "subject_shape",
+    "eye_angles",
+    "bout_kinematics",
+    "tail_kinematics",
+    "kinematics_samples",
+    "activity_spatial_summaries",
+    "eye_traces",
+    "tail_traces"
+   ],
+   "workflow_id": "core_behavior_v1"
+  },
+  "schema_id": "palette.analysis_workflow_plan",
+  "schema_version": 1,
+  "workflow": {
+   "description": "Stimulus-independent core behavior workflow. Core motion, eye, and tail exports preserve every source frame; activity/spatial views use fixed time bins. Explicit downstream profiles may derive lower-rate motion views.",
+   "nodes": [
+    {
+     "depends_on": [],
+     "description": "Curated keypoint authority required downstream. This resolves either an active refined keypoint bundle or a selector-eligible canonical passthrough run produced by clipped inference.",
+     "execution_policy": null,
+     "id": "refined_keypoints",
+     "kind": "prerequisite",
+     "output_run_from": null,
+     "runnable": false,
+     "stage_id": "refined_keypoints",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [],
+     "description": "Active recording subject-mask bundle authority required by eyes and body shape, with legacy refined-run selection retained for compatibility.",
+     "execution_policy": null,
+     "id": "refined_subject_masks",
+     "kind": "prerequisite",
+     "output_run_from": null,
+     "runnable": false,
+     "stage_id": "refined_subject_masks",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "refined_keypoints"
+     ],
+     "description": "Lineage-matched subject identities, materialized from the exact keypoint source crop rowset for one-subject recordings when no track authority is already selected.",
+     "execution_policy": null,
+     "id": "tracks",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "tracks",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "refined_keypoints",
+      "tracks"
+     ],
+     "description": "Preserve smoothing, hysteresis, and derivatives across clip boundaries.",
+     "execution_policy": "whole_recording_temporal_state",
+     "id": "track_kinematics",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "track_kinematics",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics"
+     ],
+     "description": "Detect bouts on the continuous trace so events may cross clip boundaries.",
+     "execution_policy": "whole_recording_temporal_state",
+     "id": "swim_bouts",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "swim_bouts",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics",
+      "swim_bouts"
+     ],
+     "description": "Persist the bounded core-behavior PNG snapshot and interactive spec in the selected track-kinematics run for recording-explorer discovery.",
+     "execution_policy": "embedded_interactive_contract",
+     "id": "track_kinematics_visualization",
+     "kind": "visualization",
+     "output_run_from": "track_kinematics",
+     "runnable": true,
+     "stage_id": "track_kinematics_visualization",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics",
+      "swim_bouts",
+      "track_kinematics_visualization",
+      "eye_angles"
+     ],
+     "description": "Compute sparse per-bout movement, heading, and eye-gaze metrics from read-only authoritative inputs into node-local sharded output, validate it, and publish completion-last through the shared atomic run publisher.",
+     "execution_policy": "node_local_compute_atomic_publish",
+     "id": "bout_kinematics",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "bout_kinematics",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "subject_shape"
+     ],
+     "description": "Stage completed subject-shape eye geometry locally, derive the exact canonical base-keypoint authority from that sealed publication, compute framewise eye angles without downsampling, shard the completed output, and publish it atomically with source and algorithm provenance.",
+     "execution_policy": "exact_source_subset_node_local_compute_shard_publish",
+     "id": "eye_angles",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "eye_angles",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "refined_subject_masks"
+     ],
+     "description": "Compute framewise body geometry and sampled tail splines.",
+     "execution_policy": "chunk_aligned_workers",
+     "id": "subject_shape",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "subject_shape",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "subject_shape"
+     ],
+     "description": "Palette-native framewise tail angles, deflections, and curvature. The dedicated materializer stages required source shards to node-local storage, assigns workers complete non-overlapping output shards, and validates completion-last atomic publication.",
+     "execution_policy": "node_local_staged_process_shards",
+     "id": "tail_kinematics",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "tail_kinematics",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics"
+     ],
+     "description": "Source-rate position, speed, heading, and validity rows.",
+     "execution_policy": "immutable_parquet_export",
+     "id": "kinematics_samples",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "kinematics"
+    },
+    {
+     "depends_on": [
+      "track_kinematics",
+      "swim_bouts"
+     ],
+     "description": "Fixed-bin track coverage, physical-position distribution, distance, and bout summaries. Arena occupancy remains a separate geometry-bound authority.",
+     "execution_policy": "immutable_parquet_export",
+     "id": "activity_spatial_summaries",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "activity_spatial"
+    },
+    {
+     "depends_on": [
+      "eye_angles"
+     ],
+     "description": "Framewise eye-angle and convergence traces with validity.",
+     "execution_policy": "immutable_framewise_export",
+     "id": "eye_traces",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "eye_traces"
+    },
+    {
+     "depends_on": [
+      "subject_shape",
+      "tail_kinematics",
+      "track_kinematics"
+     ],
+     "description": "Framewise subject-shape spline points and Palette-native angle channels with validity.",
+     "execution_policy": "streaming_immutable_framewise_export",
+     "id": "tail_traces",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "tail_traces"
+    }
+   ],
+   "run_selection": {
+    "bout_kinematics": "latest",
+    "eye_angles": "latest",
+    "refined_keypoints": "latest",
+    "refined_subject_masks": "latest",
+    "subject_shape": "latest",
+    "swim_bouts": "latest",
+    "tail_kinematics": "latest",
+    "track_kinematics": "latest",
+    "tracks": "latest"
+   },
+   "schema_id": "palette.analysis_workflow",
+   "schema_version": 1,
+   "targets": [
+    "kinematics_samples",
+    "activity_spatial_summaries",
+    "bout_kinematics",
+    "eye_traces",
+    "tail_traces"
+   ],
+   "temporal_policy": {
+    "activity_spatial": {
+     "bin_size_s": 5.0,
+     "resolution": "fixed_time_bins",
+     "source_authority": "framewise_zarr"
+    },
+    "eye_traces": {
+     "resolution": "framewise",
+     "source_authority": "framewise_zarr"
+    },
+    "kinematics": {
+     "resolution": "framewise",
+     "source_authority": "framewise_zarr"
+    },
+    "tail_traces": {
+     "resolution": "framewise",
+     "source_authority": "framewise_zarr"
+    }
+   },
+   "workflow_id": "core_behavior_v1"
+  },
+  "zarr_path": "/palette-golden/recording_analysis.zarr"
+ },
+ "production_legacy_refined_masks_run_everything": {
+  "error": null,
+  "execution_id": "golden_01",
+  "execution_plan": {
+   "commands": [
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.tracking.arena_assignment",
+      "/palette-golden/recording_analysis.zarr",
+      "--source-keypoint-run",
+      "refined/kp_a",
+      "--arena-run-name",
+      "arena_assignment_tracks_golden_01",
+      "--tracking-run-name",
+      "tracks_golden_01",
+      "--tracking-method",
+      "single_subject_per_arena"
+     ],
+     "dependency_runs": {
+      "refined_keypoints": "refined/kp_a"
+     },
+     "node_id": "tracks",
+     "node_kind": "analysis",
+     "output_kind": "zarr_stage",
+     "output_root": "/palette-golden/recording_analysis.zarr",
+     "output_run": "tracks_golden_01",
+     "stage_id": "tracks"
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.analysis_workflows.materializers.track_kinematics",
+      "/palette-golden/recording_analysis.zarr",
+      "--keypoint-run",
+      "refined/kp_a",
+      "--tracking-run",
+      "tracks_golden_01",
+      "--run-name",
+      "track_kinematics_golden_01",
+      "--output-shard-rows",
+      "262144",
+      "--shard-workers",
+      "24",
+      "--apply",
+      "--",
+      "--hysteresis-high-px",
+      "4.0",
+      "--hysteresis-low-px",
+      "2.0",
+      "--hysteresis-min-frames",
+      "3",
+      "--hysteresis-band-policy",
+      "latch",
+      "--hysteresis-gap-policy",
+      "reset",
+      "--transition-sample-validity-policy",
+      "require_linear_sample_valid",
+      "--smooth-seconds",
+      "0.05",
+      "--smoothing-alignment",
+      "causal"
+     ],
+     "dependency_runs": {
+      "refined_keypoints": "refined/kp_a",
+      "tracks": "tracks_golden_01"
+     },
+     "node_id": "track_kinematics",
+     "node_kind": "analysis",
+     "output_kind": "zarr_stage",
+     "output_root": "/palette-golden/recording_analysis.zarr",
+     "output_run": "track_kinematics_golden_01",
+     "stage_id": "track_kinematics"
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.analysis_workflows.materializers.swim_bouts",
+      "/palette-golden/recording_analysis.zarr",
+      "--run-name",
+      "swim_bouts_golden_01",
+      "--copy-backend",
+      "rsync",
+      "--apply",
+      "--json",
+      "--",
+      "--track-kinematics-run",
+      "track_kinematics_golden_01",
+      "--track-id",
+      "0",
+      "--method",
+      "peak_event",
+      "--layout",
+      "compact_v2",
+      "--default-level",
+      "exponential",
+      "--exponential-source-level",
+      "filtered",
+      "--exponential-tau-s",
+      "0.025",
+      "--min-peak-prominence-mm-s",
+      "4.0",
+      "--min-peak-distance-s",
+      "0.10",
+      "--peak-width-rel-height",
+      "0.98",
+      "--peak-event-boundary-mode",
+      "relative_prominence_width",
+      "--shape-split-policy",
+      "none",
+      "--min-bout-duration",
+      "0.05"
+     ],
+     "dependency_runs": {
+      "track_kinematics": "track_kinematics_golden_01"
+     },
+     "node_id": "swim_bouts",
+     "node_kind": "analysis",
+     "output_kind": "zarr_stage",
+     "output_root": "/palette-golden/recording_analysis.zarr",
+     "output_run": "swim_bouts_golden_01",
+     "stage_id": "swim_bouts"
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.analysis.plot_track_kinematics",
+      "/palette-golden/recording_analysis.zarr",
+      "--track-kinematics-run",
+      "track_kinematics_golden_01",
+      "--track-id",
+      "0",
+      "--offline-only",
+      "--write-zarr-artifacts",
+      "--swim-bout-run",
+      "swim_bouts_golden_01",
+      "--speed-level",
+      "exponential"
+     ],
+     "dependency_runs": {
+      "swim_bouts": "swim_bouts_golden_01",
+      "track_kinematics": "track_kinematics_golden_01"
+     },
+     "node_id": "track_kinematics_visualization",
+     "node_kind": "visualization",
+     "output_kind": "zarr_stage",
+     "output_root": "/palette-golden/recording_analysis.zarr",
+     "output_run": "track_kinematics_golden_01",
+     "stage_id": "track_kinematics_visualization"
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.analysis_workflows.materializers.subject_shape",
+      "/palette-golden/recording_analysis.zarr",
+      "--refined-run",
+      "masks_a",
+      "--storage-profile",
+      "legacy_explicit_chunks",
+      "--run-name",
+      "subject_shape_golden_01",
+      "--block-rows",
+      "1024",
+      "--output-shard-rows",
+      "131072",
+      "--execution-backend",
+      "dask_worker_chunks",
+      "--scheduler",
+      "processes",
+      "--num-workers",
+      "24",
+      "--shard-copy-workers",
+      "16",
+      "--native-threads",
+      "1",
+      "--copy-backend",
+      "rsync",
+      "--apply",
+      "--json"
+     ],
+     "dependency_runs": {
+      "refined_subject_masks": "masks_a"
+     },
+     "node_id": "subject_shape",
+     "node_kind": "analysis",
+     "output_kind": "zarr_stage",
+     "output_root": "/palette-golden/recording_analysis.zarr",
+     "output_run": "subject_shape_golden_01",
+     "stage_id": "subject_shape"
+    },
+    {
+     "admission": {
+      "argv": [
+       "/palette/python",
+       "-m",
+       "fisheye.analysis_workflows.materializers.eye_angles",
+       "/palette-golden/recording_analysis.zarr",
+       "--subject-shape-run",
+       "subject_shape_golden_01",
+       "--run-name",
+       "eye_angles_golden_01",
+       "--chunk-size",
+       "8192",
+       "--execution-backend",
+       "dask_worker_chunks",
+       "--scheduler",
+       "processes",
+       "--num-workers",
+       "24",
+       "--angle-chunk-rows",
+       "4096",
+       "--angle-chunk-columns",
+       "16",
+       "--output-shard-rows",
+       "131072",
+       "--angle-shard-columns",
+       "32",
+       "--shard-workers",
+       "16",
+       "--native-threads",
+       "1",
+       "--copy-backend",
+       "rsync",
+       "--write-admission-receipt",
+       "/palette-golden/operation/admission_receipts/eye_angles__eye_angles_golden_01.json",
+       "--json"
+      ],
+      "receipt_path": "/palette-golden/operation/admission_receipts/eye_angles__eye_angles_golden_01.json"
+     },
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.analysis_workflows.materializers.eye_angles",
+      "/palette-golden/recording_analysis.zarr",
+      "--subject-shape-run",
+      "subject_shape_golden_01",
+      "--run-name",
+      "eye_angles_golden_01",
+      "--chunk-size",
+      "8192",
+      "--execution-backend",
+      "dask_worker_chunks",
+      "--scheduler",
+      "processes",
+      "--num-workers",
+      "24",
+      "--angle-chunk-rows",
+      "4096",
+      "--angle-chunk-columns",
+      "16",
+      "--output-shard-rows",
+      "131072",
+      "--angle-shard-columns",
+      "32",
+      "--shard-workers",
+      "16",
+      "--native-threads",
+      "1",
+      "--copy-backend",
+      "rsync",
+      "--admission-receipt",
+      "/palette-golden/operation/admission_receipts/eye_angles__eye_angles_golden_01.json",
+      "--apply",
+      "--json"
+     ],
+     "dependency_runs": {
+      "subject_shape": "subject_shape_golden_01"
+     },
+     "node_id": "eye_angles",
+     "node_kind": "analysis",
+     "output_kind": "zarr_stage",
+     "output_root": "/palette-golden/recording_analysis.zarr",
+     "output_run": "eye_angles_golden_01",
+     "stage_id": "eye_angles"
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.analysis_workflows.materializers.bout_kinematics",
+      "/palette-golden/recording_analysis.zarr",
+      "--compute",
+      "--run-name",
+      "bout_kinematics_golden_01",
+      "--output-shard-rows",
+      "262144",
+      "--copy-backend",
+      "rsync",
+      "--apply",
+      "--json",
+      "--",
+      "--track-kinematics-run",
+      "track_kinematics_golden_01",
+      "--track-scope",
+      "offline",
+      "--track-id",
+      "0",
+      "--swim-bout-run",
+      "swim_bouts_golden_01",
+      "--speed-level",
+      "exponential",
+      "--include-eye-gaze",
+      "--eye-angle-run",
+      "eye_angles_golden_01",
+      "--eye-angle-family",
+      "gaze",
+      "--pre-post-mode",
+      "interbout_epoch",
+      "--pre-window-s",
+      "0.05",
+      "--post-window-s",
+      "0.05",
+      "--within-window",
+      "bout_start_end",
+      "--physical-active-signal-level",
+      "filtered",
+      "--physical-active-threshold-mm-s",
+      "0.01",
+      "--physical-active-boundary-constraint",
+      "search_with_margin",
+      "--physical-active-boundary-margin-s",
+      "0.05",
+      "--layout",
+      "compact_tabular_v2",
+      "--write-zarr-artifacts"
+     ],
+     "dependency_runs": {
+      "eye_angles": "eye_angles_golden_01",
+      "swim_bouts": "swim_bouts_golden_01",
+      "track_kinematics": "track_kinematics_golden_01",
+      "track_kinematics_visualization": "track_kinematics_golden_01"
+     },
+     "node_id": "bout_kinematics",
+     "node_kind": "analysis",
+     "output_kind": "zarr_stage",
+     "output_root": "/palette-golden/recording_analysis.zarr",
+     "output_run": "bout_kinematics_golden_01",
+     "stage_id": "bout_kinematics"
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.analysis_workflows.materializers.tail_kinematics",
+      "/palette-golden/recording_analysis.zarr",
+      "--shape-run",
+      "subject_shape_golden_01",
+      "--run-name",
+      "tail_kinematics_golden_01",
+      "--block-rows",
+      "16384",
+      "--output-shard-rows",
+      "262144",
+      "--execution-backend",
+      "process_shards",
+      "--num-workers",
+      "24",
+      "--copy-backend",
+      "rsync",
+      "--apply",
+      "--json"
+     ],
+     "dependency_runs": {
+      "subject_shape": "subject_shape_golden_01"
+     },
+     "node_id": "tail_kinematics",
+     "node_kind": "analysis",
+     "output_kind": "zarr_stage",
+     "output_root": "/palette-golden/recording_analysis.zarr",
+     "output_run": "tail_kinematics_golden_01",
+     "stage_id": "tail_kinematics"
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.utils.export_kinematics_samples",
+      "/palette-golden/recording_analysis.zarr",
+      "--track-kinematics-run",
+      "track_kinematics_golden_01",
+      "--track-scope",
+      "offline",
+      "--output-root",
+      "/palette-golden/exports",
+      "--export-run-id",
+      "kinematics_samples_golden_01",
+      "--scratch-root",
+      "/palette-golden/scratch",
+      "--source-window-rows",
+      "131072",
+      "--row-group-rows",
+      "65536",
+      "--json"
+     ],
+     "dependency_runs": {
+      "track_kinematics": "track_kinematics_golden_01"
+     },
+     "node_id": "kinematics_samples",
+     "node_kind": "export",
+     "output_kind": "parquet_export",
+     "output_root": "/palette-golden/exports",
+     "output_run": "kinematics_samples_golden_01",
+     "stage_id": null
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.utils.export_activity_spatial_time_bins",
+      "/palette-golden/recording_analysis.zarr",
+      "--track-kinematics-run",
+      "track_kinematics_golden_01",
+      "--track-scope",
+      "offline",
+      "--single-track-swim-bout-run",
+      "swim_bouts_golden_01",
+      "--bin-size-s",
+      "5",
+      "--output-root",
+      "/palette-golden/exports",
+      "--export-run-id",
+      "activity_spatial_summaries_golden_01",
+      "--scratch-root",
+      "/palette-golden/scratch",
+      "--row-group-rows",
+      "65536",
+      "--json"
+     ],
+     "dependency_runs": {
+      "swim_bouts": "swim_bouts_golden_01",
+      "track_kinematics": "track_kinematics_golden_01"
+     },
+     "node_id": "activity_spatial_summaries",
+     "node_kind": "export",
+     "output_kind": "parquet_export",
+     "output_root": "/palette-golden/exports",
+     "output_run": "activity_spatial_summaries_golden_01",
+     "stage_id": null
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.utils.export_eye_trace_samples",
+      "/palette-golden/recording_analysis.zarr",
+      "--eye-angle-run",
+      "eye_angles_golden_01",
+      "--output-root",
+      "/palette-golden/exports",
+      "--export-run-id",
+      "eye_traces_golden_01",
+      "--scratch-root",
+      "/palette-golden/scratch",
+      "--row-group-rows",
+      "65536",
+      "--json"
+     ],
+     "dependency_runs": {
+      "eye_angles": "eye_angles_golden_01"
+     },
+     "node_id": "eye_traces",
+     "node_kind": "export",
+     "output_kind": "parquet_export",
+     "output_root": "/palette-golden/exports",
+     "output_run": "eye_traces_golden_01",
+     "stage_id": null
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.utils.export_tail_trace_samples",
+      "/palette-golden/recording_analysis.zarr",
+      "--tail-kinematics-run",
+      "tail_kinematics_golden_01",
+      "--subject-shape-run",
+      "subject_shape_golden_01",
+      "--track-kinematics-run",
+      "track_kinematics_golden_01",
+      "--track-scope",
+      "offline",
+      "--output-root",
+      "/palette-golden/exports",
+      "--export-run-id",
+      "tail_traces_golden_01",
+      "--scratch-root",
+      "/palette-golden/scratch",
+      "--source-window-rows",
+      "16384",
+      "--source-rows-per-part",
+      "131072",
+      "--row-group-rows",
+      "65536",
+      "--json"
+     ],
+     "dependency_runs": {
+      "subject_shape": "subject_shape_golden_01",
+      "tail_kinematics": "tail_kinematics_golden_01",
+      "track_kinematics": "track_kinematics_golden_01"
+     },
+     "node_id": "tail_traces",
+     "node_kind": "export",
+     "output_kind": "parquet_export",
+     "output_root": "/palette-golden/exports",
+     "output_run": "tail_traces_golden_01",
+     "stage_id": null
+    }
+   ],
+   "execution_id": "golden_01",
+   "execution_profile_id": "selector_activated_production_v1",
+   "export_runs": {
+    "activity_spatial_summaries": "activity_spatial_summaries_golden_01",
+    "eye_traces": "eye_traces_golden_01",
+    "kinematics_samples": "kinematics_samples_golden_01",
+    "tail_traces": "tail_traces_golden_01"
+   },
+   "output_runs": {
+    "bout_kinematics": "bout_kinematics_golden_01",
+    "eye_angles": "eye_angles_golden_01",
+    "subject_shape": "subject_shape_golden_01",
+    "swim_bouts": "swim_bouts_golden_01",
+    "tail_kinematics": "tail_kinematics_golden_01",
+    "track_kinematics": "track_kinematics_golden_01",
+    "track_kinematics_visualization": "track_kinematics_golden_01",
+    "tracks": "tracks_golden_01"
+   },
+   "schema_id": "palette.analysis_workflow_execution",
+   "schema_version": 4,
+   "workflow_plan": {
+    "execution_order": [
+     "tracks",
+     "track_kinematics",
+     "swim_bouts",
+     "track_kinematics_visualization",
+     "subject_shape",
+     "eye_angles",
+     "bout_kinematics",
+     "tail_kinematics",
+     "kinematics_samples",
+     "activity_spatial_summaries",
+     "eye_traces",
+     "tail_traces"
+    ],
+    "nodes": [
+     {
+      "action": "reuse",
+      "artifact_path": null,
+      "depends_on": [],
+      "execution_policy": null,
+      "kind": "prerequisite",
+      "node_id": "refined_keypoints",
+      "output_run_from": null,
+      "reason": "complete",
+      "selected_run": "refined/kp_a",
+      "stage_id": "refined_keypoints",
+      "temporal_policy": {}
+     },
+     {
+      "action": "reuse",
+      "artifact_path": null,
+      "depends_on": [],
+      "execution_policy": null,
+      "kind": "prerequisite",
+      "node_id": "refined_subject_masks",
+      "output_run_from": null,
+      "reason": "complete",
+      "selected_run": "masks_a",
+      "stage_id": "refined_subject_masks",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "refined_keypoints"
+      ],
+      "execution_policy": null,
+      "kind": "analysis",
+      "node_id": "tracks",
+      "output_run_from": null,
+      "reason": "missing",
+      "selected_run": "latest",
+      "stage_id": "tracks",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "refined_keypoints",
+       "tracks"
+      ],
+      "execution_policy": "whole_recording_temporal_state",
+      "kind": "analysis",
+      "node_id": "track_kinematics",
+      "output_run_from": null,
+      "reason": "missing",
+      "selected_run": "latest",
+      "stage_id": "track_kinematics",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "track_kinematics"
+      ],
+      "execution_policy": "whole_recording_temporal_state",
+      "kind": "analysis",
+      "node_id": "swim_bouts",
+      "output_run_from": null,
+      "reason": "missing",
+      "selected_run": "latest",
+      "stage_id": "swim_bouts",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "track_kinematics",
+       "swim_bouts"
+      ],
+      "execution_policy": "embedded_interactive_contract",
+      "kind": "visualization",
+      "node_id": "track_kinematics_visualization",
+      "output_run_from": "track_kinematics",
+      "reason": "missing",
+      "selected_run": null,
+      "stage_id": "track_kinematics_visualization",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "refined_subject_masks"
+      ],
+      "execution_policy": "chunk_aligned_workers",
+      "kind": "analysis",
+      "node_id": "subject_shape",
+      "output_run_from": null,
+      "reason": "missing",
+      "selected_run": "latest",
+      "stage_id": "subject_shape",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "subject_shape"
+      ],
+      "execution_policy": "exact_source_subset_node_local_compute_shard_publish",
+      "kind": "analysis",
+      "node_id": "eye_angles",
+      "output_run_from": null,
+      "reason": "missing",
+      "selected_run": "latest",
+      "stage_id": "eye_angles",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "track_kinematics",
+       "swim_bouts",
+       "track_kinematics_visualization",
+       "eye_angles"
+      ],
+      "execution_policy": "node_local_compute_atomic_publish",
+      "kind": "analysis",
+      "node_id": "bout_kinematics",
+      "output_run_from": null,
+      "reason": "missing",
+      "selected_run": "latest",
+      "stage_id": "bout_kinematics",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "subject_shape"
+      ],
+      "execution_policy": "node_local_staged_process_shards",
+      "kind": "analysis",
+      "node_id": "tail_kinematics",
+      "output_run_from": null,
+      "reason": "missing",
+      "selected_run": "latest",
+      "stage_id": "tail_kinematics",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "track_kinematics"
+      ],
+      "execution_policy": "immutable_parquet_export",
+      "kind": "export",
+      "node_id": "kinematics_samples",
+      "output_run_from": null,
+      "reason": "materialize configured export product",
+      "selected_run": null,
+      "stage_id": null,
+      "temporal_policy": {
+       "resolution": "framewise",
+       "source_authority": "framewise_zarr"
+      }
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "track_kinematics",
+       "swim_bouts"
+      ],
+      "execution_policy": "immutable_parquet_export",
+      "kind": "export",
+      "node_id": "activity_spatial_summaries",
+      "output_run_from": null,
+      "reason": "materialize configured export product",
+      "selected_run": null,
+      "stage_id": null,
+      "temporal_policy": {
+       "bin_size_s": 5.0,
+       "resolution": "fixed_time_bins",
+       "source_authority": "framewise_zarr"
+      }
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "eye_angles"
+      ],
+      "execution_policy": "immutable_framewise_export",
+      "kind": "export",
+      "node_id": "eye_traces",
+      "output_run_from": null,
+      "reason": "materialize configured export product",
+      "selected_run": null,
+      "stage_id": null,
+      "temporal_policy": {
+       "resolution": "framewise",
+       "source_authority": "framewise_zarr"
+      }
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "subject_shape",
+       "tail_kinematics",
+       "track_kinematics"
+      ],
+      "execution_policy": "streaming_immutable_framewise_export",
+      "kind": "export",
+      "node_id": "tail_traces",
+      "output_run_from": null,
+      "reason": "materialize configured export product",
+      "selected_run": null,
+      "stage_id": null,
+      "temporal_policy": {
+       "resolution": "framewise",
+       "source_authority": "framewise_zarr"
+      }
+     }
+    ],
+    "ready": true,
+    "targets": [
+     "kinematics_samples",
+     "activity_spatial_summaries",
+     "bout_kinematics",
+     "eye_traces",
+     "tail_traces"
+    ],
+    "temporal_policy": {
+     "activity_spatial": {
+      "bin_size_s": 5.0,
+      "resolution": "fixed_time_bins",
+      "source_authority": "framewise_zarr"
+     },
+     "eye_traces": {
+      "resolution": "framewise",
+      "source_authority": "framewise_zarr"
+     },
+     "kinematics": {
+      "resolution": "framewise",
+      "source_authority": "framewise_zarr"
+     },
+     "tail_traces": {
+      "resolution": "framewise",
+      "source_authority": "framewise_zarr"
+     }
+    },
+    "topological_order": [
+     "refined_keypoints",
+     "refined_subject_masks",
+     "tracks",
+     "track_kinematics",
+     "swim_bouts",
+     "track_kinematics_visualization",
+     "subject_shape",
+     "eye_angles",
+     "bout_kinematics",
+     "tail_kinematics",
+     "kinematics_samples",
+     "activity_spatial_summaries",
+     "eye_traces",
+     "tail_traces"
+    ],
+    "workflow_id": "core_behavior_v1"
+   }
+  },
+  "execution_profile_id": "selector_activated_production_v1",
+  "mode": "dry_run",
+  "node_results": [
+   {
+    "artifact_path": null,
+    "node_id": "refined_keypoints",
+    "run_name": "refined/kp_a",
+    "stage_id": "refined_keypoints",
+    "status": "reused"
+   },
+   {
+    "artifact_path": null,
+    "node_id": "refined_subject_masks",
+    "run_name": "masks_a",
+    "stage_id": "refined_subject_masks",
+    "status": "reused"
+   },
+   {
+    "node_id": "tracks",
+    "run_name": "tracks_golden_01",
+    "stage_id": "tracks",
+    "status": "planned"
+   },
+   {
+    "node_id": "track_kinematics",
+    "run_name": "track_kinematics_golden_01",
+    "stage_id": "track_kinematics",
+    "status": "planned"
+   },
+   {
+    "node_id": "swim_bouts",
+    "run_name": "swim_bouts_golden_01",
+    "stage_id": "swim_bouts",
+    "status": "planned"
+   },
+   {
+    "node_id": "track_kinematics_visualization",
+    "run_name": "track_kinematics_golden_01",
+    "stage_id": "track_kinematics_visualization",
+    "status": "planned"
+   },
+   {
+    "node_id": "subject_shape",
+    "run_name": "subject_shape_golden_01",
+    "stage_id": "subject_shape",
+    "status": "planned"
+   },
+   {
+    "node_id": "eye_angles",
+    "run_name": "eye_angles_golden_01",
+    "stage_id": "eye_angles",
+    "status": "planned"
+   },
+   {
+    "node_id": "bout_kinematics",
+    "run_name": "bout_kinematics_golden_01",
+    "stage_id": "bout_kinematics",
+    "status": "planned"
+   },
+   {
+    "node_id": "tail_kinematics",
+    "run_name": "tail_kinematics_golden_01",
+    "stage_id": "tail_kinematics",
+    "status": "planned"
+   },
+   {
+    "node_id": "kinematics_samples",
+    "run_name": "kinematics_samples_golden_01",
+    "stage_id": null,
+    "status": "planned"
+   },
+   {
+    "node_id": "activity_spatial_summaries",
+    "run_name": "activity_spatial_summaries_golden_01",
+    "stage_id": null,
+    "status": "planned"
+   },
+   {
+    "node_id": "eye_traces",
+    "run_name": "eye_traces_golden_01",
+    "stage_id": null,
+    "status": "planned"
+   },
+   {
+    "node_id": "tail_traces",
+    "run_name": "tail_traces_golden_01",
+    "stage_id": null,
+    "status": "planned"
+   }
+  ],
+  "registry_write_mode": "deferred_to_serial_finalizer",
+  "report_fields": [
+   "completed_at_utc",
+   "created_at_utc",
+   "error",
+   "execution_id",
+   "execution_plan",
+   "execution_profile_id",
+   "host",
+   "lsf_job_id",
+   "mode",
+   "node_results",
+   "palette_git",
+   "registry_write_mode",
+   "schema_id",
+   "schema_version",
+   "status",
+   "workflow",
+   "zarr_path"
+  ],
+  "schema_id": "palette.analysis_workflow_execution",
+  "schema_version": 4,
+  "status": "planned",
+  "workflow": {
+   "description": "Stimulus-independent core behavior workflow. Core motion, eye, and tail exports preserve every source frame; activity/spatial views use fixed time bins. Explicit downstream profiles may derive lower-rate motion views.",
+   "nodes": [
+    {
+     "depends_on": [],
+     "description": "Curated keypoint authority required downstream. This resolves either an active refined keypoint bundle or a selector-eligible canonical passthrough run produced by clipped inference.",
+     "execution_policy": null,
+     "id": "refined_keypoints",
+     "kind": "prerequisite",
+     "output_run_from": null,
+     "runnable": false,
+     "stage_id": "refined_keypoints",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [],
+     "description": "Active recording subject-mask bundle authority required by eyes and body shape, with legacy refined-run selection retained for compatibility.",
+     "execution_policy": null,
+     "id": "refined_subject_masks",
+     "kind": "prerequisite",
+     "output_run_from": null,
+     "runnable": false,
+     "stage_id": "refined_subject_masks",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "refined_keypoints"
+     ],
+     "description": "Lineage-matched subject identities, materialized from the exact keypoint source crop rowset for one-subject recordings when no track authority is already selected.",
+     "execution_policy": null,
+     "id": "tracks",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "tracks",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "refined_keypoints",
+      "tracks"
+     ],
+     "description": "Preserve smoothing, hysteresis, and derivatives across clip boundaries.",
+     "execution_policy": "whole_recording_temporal_state",
+     "id": "track_kinematics",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "track_kinematics",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics"
+     ],
+     "description": "Detect bouts on the continuous trace so events may cross clip boundaries.",
+     "execution_policy": "whole_recording_temporal_state",
+     "id": "swim_bouts",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "swim_bouts",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics",
+      "swim_bouts"
+     ],
+     "description": "Persist the bounded core-behavior PNG snapshot and interactive spec in the selected track-kinematics run for recording-explorer discovery.",
+     "execution_policy": "embedded_interactive_contract",
+     "id": "track_kinematics_visualization",
+     "kind": "visualization",
+     "output_run_from": "track_kinematics",
+     "runnable": true,
+     "stage_id": "track_kinematics_visualization",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics",
+      "swim_bouts",
+      "track_kinematics_visualization",
+      "eye_angles"
+     ],
+     "description": "Compute sparse per-bout movement, heading, and eye-gaze metrics from read-only authoritative inputs into node-local sharded output, validate it, and publish completion-last through the shared atomic run publisher.",
+     "execution_policy": "node_local_compute_atomic_publish",
+     "id": "bout_kinematics",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "bout_kinematics",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "subject_shape"
+     ],
+     "description": "Stage completed subject-shape eye geometry locally, derive the exact canonical base-keypoint authority from that sealed publication, compute framewise eye angles without downsampling, shard the completed output, and publish it atomically with source and algorithm provenance.",
+     "execution_policy": "exact_source_subset_node_local_compute_shard_publish",
+     "id": "eye_angles",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "eye_angles",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "refined_subject_masks"
+     ],
+     "description": "Compute framewise body geometry and sampled tail splines.",
+     "execution_policy": "chunk_aligned_workers",
+     "id": "subject_shape",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "subject_shape",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "subject_shape"
+     ],
+     "description": "Palette-native framewise tail angles, deflections, and curvature. The dedicated materializer stages required source shards to node-local storage, assigns workers complete non-overlapping output shards, and validates completion-last atomic publication.",
+     "execution_policy": "node_local_staged_process_shards",
+     "id": "tail_kinematics",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "tail_kinematics",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics"
+     ],
+     "description": "Source-rate position, speed, heading, and validity rows.",
+     "execution_policy": "immutable_parquet_export",
+     "id": "kinematics_samples",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "kinematics"
+    },
+    {
+     "depends_on": [
+      "track_kinematics",
+      "swim_bouts"
+     ],
+     "description": "Fixed-bin track coverage, physical-position distribution, distance, and bout summaries. Arena occupancy remains a separate geometry-bound authority.",
+     "execution_policy": "immutable_parquet_export",
+     "id": "activity_spatial_summaries",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "activity_spatial"
+    },
+    {
+     "depends_on": [
+      "eye_angles"
+     ],
+     "description": "Framewise eye-angle and convergence traces with validity.",
+     "execution_policy": "immutable_framewise_export",
+     "id": "eye_traces",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "eye_traces"
+    },
+    {
+     "depends_on": [
+      "subject_shape",
+      "tail_kinematics",
+      "track_kinematics"
+     ],
+     "description": "Framewise subject-shape spline points and Palette-native angle channels with validity.",
+     "execution_policy": "streaming_immutable_framewise_export",
+     "id": "tail_traces",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "tail_traces"
+    }
+   ],
+   "run_selection": {
+    "bout_kinematics": "latest",
+    "eye_angles": "latest",
+    "refined_keypoints": "latest",
+    "refined_subject_masks": "latest",
+    "subject_shape": "latest",
+    "swim_bouts": "latest",
+    "tail_kinematics": "latest",
+    "track_kinematics": "latest",
+    "tracks": "latest"
+   },
+   "schema_id": "palette.analysis_workflow",
+   "schema_version": 1,
+   "targets": [
+    "kinematics_samples",
+    "activity_spatial_summaries",
+    "bout_kinematics",
+    "eye_traces",
+    "tail_traces"
+   ],
+   "temporal_policy": {
+    "activity_spatial": {
+     "bin_size_s": 5.0,
+     "resolution": "fixed_time_bins",
+     "source_authority": "framewise_zarr"
+    },
+    "eye_traces": {
+     "resolution": "framewise",
+     "source_authority": "framewise_zarr"
+    },
+    "kinematics": {
+     "resolution": "framewise",
+     "source_authority": "framewise_zarr"
+    },
+    "tail_traces": {
+     "resolution": "framewise",
+     "source_authority": "framewise_zarr"
+    }
+   },
+   "workflow_id": "core_behavior_v1"
+  },
+  "zarr_path": "/palette-golden/recording_analysis.zarr"
+ },
+ "production_mask_bundle_reuse_motion": {
+  "error": null,
+  "execution_id": "golden_01",
+  "execution_plan": {
+   "commands": [
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.analysis_workflows.materializers.swim_bouts",
+      "/palette-golden/recording_analysis.zarr",
+      "--run-name",
+      "swim_bouts_golden_01",
+      "--copy-backend",
+      "rsync",
+      "--apply",
+      "--json",
+      "--",
+      "--track-kinematics-run",
+      "motion_a",
+      "--track-id",
+      "0",
+      "--method",
+      "peak_event",
+      "--layout",
+      "compact_v2",
+      "--default-level",
+      "exponential",
+      "--exponential-source-level",
+      "filtered",
+      "--exponential-tau-s",
+      "0.025",
+      "--min-peak-prominence-mm-s",
+      "4.0",
+      "--min-peak-distance-s",
+      "0.10",
+      "--peak-width-rel-height",
+      "0.98",
+      "--peak-event-boundary-mode",
+      "relative_prominence_width",
+      "--shape-split-policy",
+      "none",
+      "--min-bout-duration",
+      "0.05"
+     ],
+     "dependency_runs": {
+      "track_kinematics": "motion_a"
+     },
+     "node_id": "swim_bouts",
+     "node_kind": "analysis",
+     "output_kind": "zarr_stage",
+     "output_root": "/palette-golden/recording_analysis.zarr",
+     "output_run": "swim_bouts_golden_01",
+     "stage_id": "swim_bouts"
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.analysis.plot_track_kinematics",
+      "/palette-golden/recording_analysis.zarr",
+      "--track-kinematics-run",
+      "motion_a",
+      "--track-id",
+      "0",
+      "--offline-only",
+      "--write-zarr-artifacts",
+      "--swim-bout-run",
+      "swim_bouts_golden_01",
+      "--speed-level",
+      "exponential"
+     ],
+     "dependency_runs": {
+      "swim_bouts": "swim_bouts_golden_01",
+      "track_kinematics": "motion_a"
+     },
+     "node_id": "track_kinematics_visualization",
+     "node_kind": "visualization",
+     "output_kind": "zarr_stage",
+     "output_root": "/palette-golden/recording_analysis.zarr",
+     "output_run": "motion_a",
+     "stage_id": "track_kinematics_visualization"
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.analysis_workflows.materializers.subject_shape",
+      "/palette-golden/recording_analysis.zarr",
+      "--subject-mask-bundle-id",
+      "bundle_a",
+      "--storage-profile",
+      "subject_shape_access_aware_v1",
+      "--run-name",
+      "subject_shape_golden_01",
+      "--block-rows",
+      "1024",
+      "--output-shard-rows",
+      "131072",
+      "--execution-backend",
+      "dask_worker_chunks",
+      "--scheduler",
+      "processes",
+      "--num-workers",
+      "24",
+      "--shard-copy-workers",
+      "16",
+      "--native-threads",
+      "1",
+      "--copy-backend",
+      "rsync",
+      "--apply",
+      "--json"
+     ],
+     "dependency_runs": {
+      "refined_subject_masks": "bundle/bundle_a"
+     },
+     "node_id": "subject_shape",
+     "node_kind": "analysis",
+     "output_kind": "zarr_stage",
+     "output_root": "/palette-golden/recording_analysis.zarr",
+     "output_run": "subject_shape_golden_01",
+     "stage_id": "subject_shape"
+    },
+    {
+     "admission": {
+      "argv": [
+       "/palette/python",
+       "-m",
+       "fisheye.analysis_workflows.materializers.eye_angles",
+       "/palette-golden/recording_analysis.zarr",
+       "--subject-shape-run",
+       "subject_shape_golden_01",
+       "--run-name",
+       "eye_angles_golden_01",
+       "--chunk-size",
+       "8192",
+       "--execution-backend",
+       "dask_worker_chunks",
+       "--scheduler",
+       "processes",
+       "--num-workers",
+       "24",
+       "--angle-chunk-rows",
+       "4096",
+       "--angle-chunk-columns",
+       "16",
+       "--output-shard-rows",
+       "131072",
+       "--angle-shard-columns",
+       "32",
+       "--shard-workers",
+       "16",
+       "--native-threads",
+       "1",
+       "--copy-backend",
+       "rsync",
+       "--write-admission-receipt",
+       "/palette-golden/operation/admission_receipts/eye_angles__eye_angles_golden_01.json",
+       "--json"
+      ],
+      "receipt_path": "/palette-golden/operation/admission_receipts/eye_angles__eye_angles_golden_01.json"
+     },
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.analysis_workflows.materializers.eye_angles",
+      "/palette-golden/recording_analysis.zarr",
+      "--subject-shape-run",
+      "subject_shape_golden_01",
+      "--run-name",
+      "eye_angles_golden_01",
+      "--chunk-size",
+      "8192",
+      "--execution-backend",
+      "dask_worker_chunks",
+      "--scheduler",
+      "processes",
+      "--num-workers",
+      "24",
+      "--angle-chunk-rows",
+      "4096",
+      "--angle-chunk-columns",
+      "16",
+      "--output-shard-rows",
+      "131072",
+      "--angle-shard-columns",
+      "32",
+      "--shard-workers",
+      "16",
+      "--native-threads",
+      "1",
+      "--copy-backend",
+      "rsync",
+      "--admission-receipt",
+      "/palette-golden/operation/admission_receipts/eye_angles__eye_angles_golden_01.json",
+      "--apply",
+      "--json"
+     ],
+     "dependency_runs": {
+      "subject_shape": "subject_shape_golden_01"
+     },
+     "node_id": "eye_angles",
+     "node_kind": "analysis",
+     "output_kind": "zarr_stage",
+     "output_root": "/palette-golden/recording_analysis.zarr",
+     "output_run": "eye_angles_golden_01",
+     "stage_id": "eye_angles"
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.analysis_workflows.materializers.bout_kinematics",
+      "/palette-golden/recording_analysis.zarr",
+      "--compute",
+      "--run-name",
+      "bout_kinematics_golden_01",
+      "--output-shard-rows",
+      "262144",
+      "--copy-backend",
+      "rsync",
+      "--apply",
+      "--json",
+      "--",
+      "--track-kinematics-run",
+      "motion_a",
+      "--track-scope",
+      "offline",
+      "--track-id",
+      "0",
+      "--swim-bout-run",
+      "swim_bouts_golden_01",
+      "--speed-level",
+      "exponential",
+      "--include-eye-gaze",
+      "--eye-angle-run",
+      "eye_angles_golden_01",
+      "--eye-angle-family",
+      "gaze",
+      "--pre-post-mode",
+      "interbout_epoch",
+      "--pre-window-s",
+      "0.05",
+      "--post-window-s",
+      "0.05",
+      "--within-window",
+      "bout_start_end",
+      "--physical-active-signal-level",
+      "filtered",
+      "--physical-active-threshold-mm-s",
+      "0.01",
+      "--physical-active-boundary-constraint",
+      "search_with_margin",
+      "--physical-active-boundary-margin-s",
+      "0.05",
+      "--layout",
+      "compact_tabular_v2",
+      "--write-zarr-artifacts"
+     ],
+     "dependency_runs": {
+      "eye_angles": "eye_angles_golden_01",
+      "swim_bouts": "swim_bouts_golden_01",
+      "track_kinematics": "motion_a",
+      "track_kinematics_visualization": "motion_a"
+     },
+     "node_id": "bout_kinematics",
+     "node_kind": "analysis",
+     "output_kind": "zarr_stage",
+     "output_root": "/palette-golden/recording_analysis.zarr",
+     "output_run": "bout_kinematics_golden_01",
+     "stage_id": "bout_kinematics"
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.analysis_workflows.materializers.tail_kinematics",
+      "/palette-golden/recording_analysis.zarr",
+      "--shape-run",
+      "subject_shape_golden_01",
+      "--run-name",
+      "tail_kinematics_golden_01",
+      "--block-rows",
+      "16384",
+      "--output-shard-rows",
+      "262144",
+      "--execution-backend",
+      "process_shards",
+      "--num-workers",
+      "24",
+      "--copy-backend",
+      "rsync",
+      "--apply",
+      "--json"
+     ],
+     "dependency_runs": {
+      "subject_shape": "subject_shape_golden_01"
+     },
+     "node_id": "tail_kinematics",
+     "node_kind": "analysis",
+     "output_kind": "zarr_stage",
+     "output_root": "/palette-golden/recording_analysis.zarr",
+     "output_run": "tail_kinematics_golden_01",
+     "stage_id": "tail_kinematics"
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.utils.export_kinematics_samples",
+      "/palette-golden/recording_analysis.zarr",
+      "--track-kinematics-run",
+      "motion_a",
+      "--track-scope",
+      "offline",
+      "--output-root",
+      "/palette-golden/exports",
+      "--export-run-id",
+      "kinematics_samples_golden_01",
+      "--scratch-root",
+      "/palette-golden/scratch",
+      "--source-window-rows",
+      "131072",
+      "--row-group-rows",
+      "65536",
+      "--json"
+     ],
+     "dependency_runs": {
+      "track_kinematics": "motion_a"
+     },
+     "node_id": "kinematics_samples",
+     "node_kind": "export",
+     "output_kind": "parquet_export",
+     "output_root": "/palette-golden/exports",
+     "output_run": "kinematics_samples_golden_01",
+     "stage_id": null
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.utils.export_activity_spatial_time_bins",
+      "/palette-golden/recording_analysis.zarr",
+      "--track-kinematics-run",
+      "motion_a",
+      "--track-scope",
+      "offline",
+      "--single-track-swim-bout-run",
+      "swim_bouts_golden_01",
+      "--bin-size-s",
+      "5",
+      "--output-root",
+      "/palette-golden/exports",
+      "--export-run-id",
+      "activity_spatial_summaries_golden_01",
+      "--scratch-root",
+      "/palette-golden/scratch",
+      "--row-group-rows",
+      "65536",
+      "--json"
+     ],
+     "dependency_runs": {
+      "swim_bouts": "swim_bouts_golden_01",
+      "track_kinematics": "motion_a"
+     },
+     "node_id": "activity_spatial_summaries",
+     "node_kind": "export",
+     "output_kind": "parquet_export",
+     "output_root": "/palette-golden/exports",
+     "output_run": "activity_spatial_summaries_golden_01",
+     "stage_id": null
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.utils.export_eye_trace_samples",
+      "/palette-golden/recording_analysis.zarr",
+      "--eye-angle-run",
+      "eye_angles_golden_01",
+      "--output-root",
+      "/palette-golden/exports",
+      "--export-run-id",
+      "eye_traces_golden_01",
+      "--scratch-root",
+      "/palette-golden/scratch",
+      "--row-group-rows",
+      "65536",
+      "--json"
+     ],
+     "dependency_runs": {
+      "eye_angles": "eye_angles_golden_01"
+     },
+     "node_id": "eye_traces",
+     "node_kind": "export",
+     "output_kind": "parquet_export",
+     "output_root": "/palette-golden/exports",
+     "output_run": "eye_traces_golden_01",
+     "stage_id": null
+    },
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.utils.export_tail_trace_samples",
+      "/palette-golden/recording_analysis.zarr",
+      "--tail-kinematics-run",
+      "tail_kinematics_golden_01",
+      "--subject-shape-run",
+      "subject_shape_golden_01",
+      "--track-kinematics-run",
+      "motion_a",
+      "--track-scope",
+      "offline",
+      "--output-root",
+      "/palette-golden/exports",
+      "--export-run-id",
+      "tail_traces_golden_01",
+      "--scratch-root",
+      "/palette-golden/scratch",
+      "--source-window-rows",
+      "16384",
+      "--source-rows-per-part",
+      "131072",
+      "--row-group-rows",
+      "65536",
+      "--json"
+     ],
+     "dependency_runs": {
+      "subject_shape": "subject_shape_golden_01",
+      "tail_kinematics": "tail_kinematics_golden_01",
+      "track_kinematics": "motion_a"
+     },
+     "node_id": "tail_traces",
+     "node_kind": "export",
+     "output_kind": "parquet_export",
+     "output_root": "/palette-golden/exports",
+     "output_run": "tail_traces_golden_01",
+     "stage_id": null
+    }
+   ],
+   "execution_id": "golden_01",
+   "execution_profile_id": "selector_activated_production_v1",
+   "export_runs": {
+    "activity_spatial_summaries": "activity_spatial_summaries_golden_01",
+    "eye_traces": "eye_traces_golden_01",
+    "kinematics_samples": "kinematics_samples_golden_01",
+    "tail_traces": "tail_traces_golden_01"
+   },
+   "output_runs": {
+    "bout_kinematics": "bout_kinematics_golden_01",
+    "eye_angles": "eye_angles_golden_01",
+    "subject_shape": "subject_shape_golden_01",
+    "swim_bouts": "swim_bouts_golden_01",
+    "tail_kinematics": "tail_kinematics_golden_01",
+    "track_kinematics_visualization": "motion_a"
+   },
+   "schema_id": "palette.analysis_workflow_execution",
+   "schema_version": 4,
+   "workflow_plan": {
+    "execution_order": [
+     "swim_bouts",
+     "track_kinematics_visualization",
+     "subject_shape",
+     "eye_angles",
+     "bout_kinematics",
+     "tail_kinematics",
+     "kinematics_samples",
+     "activity_spatial_summaries",
+     "eye_traces",
+     "tail_traces"
+    ],
+    "nodes": [
+     {
+      "action": "reuse",
+      "artifact_path": null,
+      "depends_on": [],
+      "execution_policy": null,
+      "kind": "prerequisite",
+      "node_id": "refined_keypoints",
+      "output_run_from": null,
+      "reason": "complete",
+      "selected_run": "refined/kp_a",
+      "stage_id": "refined_keypoints",
+      "temporal_policy": {}
+     },
+     {
+      "action": "reuse",
+      "artifact_path": null,
+      "depends_on": [],
+      "execution_policy": null,
+      "kind": "prerequisite",
+      "node_id": "refined_subject_masks",
+      "output_run_from": null,
+      "reason": "complete",
+      "selected_run": "bundle/bundle_a",
+      "stage_id": "refined_subject_masks",
+      "temporal_policy": {}
+     },
+     {
+      "action": "reuse",
+      "artifact_path": null,
+      "depends_on": [
+       "refined_keypoints"
+      ],
+      "execution_policy": null,
+      "kind": "analysis",
+      "node_id": "tracks",
+      "output_run_from": null,
+      "reason": "complete",
+      "selected_run": "tracks_a",
+      "stage_id": "tracks",
+      "temporal_policy": {}
+     },
+     {
+      "action": "reuse",
+      "artifact_path": null,
+      "depends_on": [
+       "refined_keypoints",
+       "tracks"
+      ],
+      "execution_policy": "whole_recording_temporal_state",
+      "kind": "analysis",
+      "node_id": "track_kinematics",
+      "output_run_from": null,
+      "reason": "complete",
+      "selected_run": "motion_a",
+      "stage_id": "track_kinematics",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "track_kinematics"
+      ],
+      "execution_policy": "whole_recording_temporal_state",
+      "kind": "analysis",
+      "node_id": "swim_bouts",
+      "output_run_from": null,
+      "reason": "missing",
+      "selected_run": "latest",
+      "stage_id": "swim_bouts",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "track_kinematics",
+       "swim_bouts"
+      ],
+      "execution_policy": "embedded_interactive_contract",
+      "kind": "visualization",
+      "node_id": "track_kinematics_visualization",
+      "output_run_from": "track_kinematics",
+      "reason": "missing",
+      "selected_run": null,
+      "stage_id": "track_kinematics_visualization",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "refined_subject_masks"
+      ],
+      "execution_policy": "chunk_aligned_workers",
+      "kind": "analysis",
+      "node_id": "subject_shape",
+      "output_run_from": null,
+      "reason": "missing",
+      "selected_run": "latest",
+      "stage_id": "subject_shape",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "subject_shape"
+      ],
+      "execution_policy": "exact_source_subset_node_local_compute_shard_publish",
+      "kind": "analysis",
+      "node_id": "eye_angles",
+      "output_run_from": null,
+      "reason": "missing",
+      "selected_run": "latest",
+      "stage_id": "eye_angles",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "track_kinematics",
+       "swim_bouts",
+       "track_kinematics_visualization",
+       "eye_angles"
+      ],
+      "execution_policy": "node_local_compute_atomic_publish",
+      "kind": "analysis",
+      "node_id": "bout_kinematics",
+      "output_run_from": null,
+      "reason": "missing",
+      "selected_run": "latest",
+      "stage_id": "bout_kinematics",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "subject_shape"
+      ],
+      "execution_policy": "node_local_staged_process_shards",
+      "kind": "analysis",
+      "node_id": "tail_kinematics",
+      "output_run_from": null,
+      "reason": "missing",
+      "selected_run": "latest",
+      "stage_id": "tail_kinematics",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "track_kinematics"
+      ],
+      "execution_policy": "immutable_parquet_export",
+      "kind": "export",
+      "node_id": "kinematics_samples",
+      "output_run_from": null,
+      "reason": "materialize configured export product",
+      "selected_run": null,
+      "stage_id": null,
+      "temporal_policy": {
+       "resolution": "framewise",
+       "source_authority": "framewise_zarr"
+      }
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "track_kinematics",
+       "swim_bouts"
+      ],
+      "execution_policy": "immutable_parquet_export",
+      "kind": "export",
+      "node_id": "activity_spatial_summaries",
+      "output_run_from": null,
+      "reason": "materialize configured export product",
+      "selected_run": null,
+      "stage_id": null,
+      "temporal_policy": {
+       "bin_size_s": 5.0,
+       "resolution": "fixed_time_bins",
+       "source_authority": "framewise_zarr"
+      }
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "eye_angles"
+      ],
+      "execution_policy": "immutable_framewise_export",
+      "kind": "export",
+      "node_id": "eye_traces",
+      "output_run_from": null,
+      "reason": "materialize configured export product",
+      "selected_run": null,
+      "stage_id": null,
+      "temporal_policy": {
+       "resolution": "framewise",
+       "source_authority": "framewise_zarr"
+      }
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "subject_shape",
+       "tail_kinematics",
+       "track_kinematics"
+      ],
+      "execution_policy": "streaming_immutable_framewise_export",
+      "kind": "export",
+      "node_id": "tail_traces",
+      "output_run_from": null,
+      "reason": "materialize configured export product",
+      "selected_run": null,
+      "stage_id": null,
+      "temporal_policy": {
+       "resolution": "framewise",
+       "source_authority": "framewise_zarr"
+      }
+     }
+    ],
+    "ready": true,
+    "targets": [
+     "kinematics_samples",
+     "activity_spatial_summaries",
+     "bout_kinematics",
+     "eye_traces",
+     "tail_traces"
+    ],
+    "temporal_policy": {
+     "activity_spatial": {
+      "bin_size_s": 5.0,
+      "resolution": "fixed_time_bins",
+      "source_authority": "framewise_zarr"
+     },
+     "eye_traces": {
+      "resolution": "framewise",
+      "source_authority": "framewise_zarr"
+     },
+     "kinematics": {
+      "resolution": "framewise",
+      "source_authority": "framewise_zarr"
+     },
+     "tail_traces": {
+      "resolution": "framewise",
+      "source_authority": "framewise_zarr"
+     }
+    },
+    "topological_order": [
+     "refined_keypoints",
+     "refined_subject_masks",
+     "tracks",
+     "track_kinematics",
+     "swim_bouts",
+     "track_kinematics_visualization",
+     "subject_shape",
+     "eye_angles",
+     "bout_kinematics",
+     "tail_kinematics",
+     "kinematics_samples",
+     "activity_spatial_summaries",
+     "eye_traces",
+     "tail_traces"
+    ],
+    "workflow_id": "core_behavior_v1"
+   }
+  },
+  "execution_profile_id": "selector_activated_production_v1",
+  "mode": "dry_run",
+  "node_results": [
+   {
+    "artifact_path": null,
+    "node_id": "refined_keypoints",
+    "run_name": "refined/kp_a",
+    "stage_id": "refined_keypoints",
+    "status": "reused"
+   },
+   {
+    "artifact_path": null,
+    "node_id": "refined_subject_masks",
+    "run_name": "bundle/bundle_a",
+    "stage_id": "refined_subject_masks",
+    "status": "reused"
+   },
+   {
+    "artifact_path": null,
+    "node_id": "tracks",
+    "run_name": "tracks_a",
+    "stage_id": "tracks",
+    "status": "reused"
+   },
+   {
+    "artifact_path": null,
+    "node_id": "track_kinematics",
+    "run_name": "motion_a",
+    "stage_id": "track_kinematics",
+    "status": "reused"
+   },
+   {
+    "node_id": "swim_bouts",
+    "run_name": "swim_bouts_golden_01",
+    "stage_id": "swim_bouts",
+    "status": "planned"
+   },
+   {
+    "node_id": "track_kinematics_visualization",
+    "run_name": "motion_a",
+    "stage_id": "track_kinematics_visualization",
+    "status": "planned"
+   },
+   {
+    "node_id": "subject_shape",
+    "run_name": "subject_shape_golden_01",
+    "stage_id": "subject_shape",
+    "status": "planned"
+   },
+   {
+    "node_id": "eye_angles",
+    "run_name": "eye_angles_golden_01",
+    "stage_id": "eye_angles",
+    "status": "planned"
+   },
+   {
+    "node_id": "bout_kinematics",
+    "run_name": "bout_kinematics_golden_01",
+    "stage_id": "bout_kinematics",
+    "status": "planned"
+   },
+   {
+    "node_id": "tail_kinematics",
+    "run_name": "tail_kinematics_golden_01",
+    "stage_id": "tail_kinematics",
+    "status": "planned"
+   },
+   {
+    "node_id": "kinematics_samples",
+    "run_name": "kinematics_samples_golden_01",
+    "stage_id": null,
+    "status": "planned"
+   },
+   {
+    "node_id": "activity_spatial_summaries",
+    "run_name": "activity_spatial_summaries_golden_01",
+    "stage_id": null,
+    "status": "planned"
+   },
+   {
+    "node_id": "eye_traces",
+    "run_name": "eye_traces_golden_01",
+    "stage_id": null,
+    "status": "planned"
+   },
+   {
+    "node_id": "tail_traces",
+    "run_name": "tail_traces_golden_01",
+    "stage_id": null,
+    "status": "planned"
+   }
+  ],
+  "registry_write_mode": "deferred_to_serial_finalizer",
+  "report_fields": [
+   "completed_at_utc",
+   "created_at_utc",
+   "error",
+   "execution_id",
+   "execution_plan",
+   "execution_profile_id",
+   "host",
+   "lsf_job_id",
+   "mode",
+   "node_results",
+   "palette_git",
+   "registry_write_mode",
+   "schema_id",
+   "schema_version",
+   "status",
+   "workflow",
+   "zarr_path"
+  ],
+  "schema_id": "palette.analysis_workflow_execution",
+  "schema_version": 4,
+  "status": "planned",
+  "workflow": {
+   "description": "Stimulus-independent core behavior workflow. Core motion, eye, and tail exports preserve every source frame; activity/spatial views use fixed time bins. Explicit downstream profiles may derive lower-rate motion views.",
+   "nodes": [
+    {
+     "depends_on": [],
+     "description": "Curated keypoint authority required downstream. This resolves either an active refined keypoint bundle or a selector-eligible canonical passthrough run produced by clipped inference.",
+     "execution_policy": null,
+     "id": "refined_keypoints",
+     "kind": "prerequisite",
+     "output_run_from": null,
+     "runnable": false,
+     "stage_id": "refined_keypoints",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [],
+     "description": "Active recording subject-mask bundle authority required by eyes and body shape, with legacy refined-run selection retained for compatibility.",
+     "execution_policy": null,
+     "id": "refined_subject_masks",
+     "kind": "prerequisite",
+     "output_run_from": null,
+     "runnable": false,
+     "stage_id": "refined_subject_masks",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "refined_keypoints"
+     ],
+     "description": "Lineage-matched subject identities, materialized from the exact keypoint source crop rowset for one-subject recordings when no track authority is already selected.",
+     "execution_policy": null,
+     "id": "tracks",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "tracks",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "refined_keypoints",
+      "tracks"
+     ],
+     "description": "Preserve smoothing, hysteresis, and derivatives across clip boundaries.",
+     "execution_policy": "whole_recording_temporal_state",
+     "id": "track_kinematics",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "track_kinematics",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics"
+     ],
+     "description": "Detect bouts on the continuous trace so events may cross clip boundaries.",
+     "execution_policy": "whole_recording_temporal_state",
+     "id": "swim_bouts",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "swim_bouts",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics",
+      "swim_bouts"
+     ],
+     "description": "Persist the bounded core-behavior PNG snapshot and interactive spec in the selected track-kinematics run for recording-explorer discovery.",
+     "execution_policy": "embedded_interactive_contract",
+     "id": "track_kinematics_visualization",
+     "kind": "visualization",
+     "output_run_from": "track_kinematics",
+     "runnable": true,
+     "stage_id": "track_kinematics_visualization",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics",
+      "swim_bouts",
+      "track_kinematics_visualization",
+      "eye_angles"
+     ],
+     "description": "Compute sparse per-bout movement, heading, and eye-gaze metrics from read-only authoritative inputs into node-local sharded output, validate it, and publish completion-last through the shared atomic run publisher.",
+     "execution_policy": "node_local_compute_atomic_publish",
+     "id": "bout_kinematics",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "bout_kinematics",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "subject_shape"
+     ],
+     "description": "Stage completed subject-shape eye geometry locally, derive the exact canonical base-keypoint authority from that sealed publication, compute framewise eye angles without downsampling, shard the completed output, and publish it atomically with source and algorithm provenance.",
+     "execution_policy": "exact_source_subset_node_local_compute_shard_publish",
+     "id": "eye_angles",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "eye_angles",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "refined_subject_masks"
+     ],
+     "description": "Compute framewise body geometry and sampled tail splines.",
+     "execution_policy": "chunk_aligned_workers",
+     "id": "subject_shape",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "subject_shape",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "subject_shape"
+     ],
+     "description": "Palette-native framewise tail angles, deflections, and curvature. The dedicated materializer stages required source shards to node-local storage, assigns workers complete non-overlapping output shards, and validates completion-last atomic publication.",
+     "execution_policy": "node_local_staged_process_shards",
+     "id": "tail_kinematics",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "tail_kinematics",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics"
+     ],
+     "description": "Source-rate position, speed, heading, and validity rows.",
+     "execution_policy": "immutable_parquet_export",
+     "id": "kinematics_samples",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "kinematics"
+    },
+    {
+     "depends_on": [
+      "track_kinematics",
+      "swim_bouts"
+     ],
+     "description": "Fixed-bin track coverage, physical-position distribution, distance, and bout summaries. Arena occupancy remains a separate geometry-bound authority.",
+     "execution_policy": "immutable_parquet_export",
+     "id": "activity_spatial_summaries",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "activity_spatial"
+    },
+    {
+     "depends_on": [
+      "eye_angles"
+     ],
+     "description": "Framewise eye-angle and convergence traces with validity.",
+     "execution_policy": "immutable_framewise_export",
+     "id": "eye_traces",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "eye_traces"
+    },
+    {
+     "depends_on": [
+      "subject_shape",
+      "tail_kinematics",
+      "track_kinematics"
+     ],
+     "description": "Framewise subject-shape spline points and Palette-native angle channels with validity.",
+     "execution_policy": "streaming_immutable_framewise_export",
+     "id": "tail_traces",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "tail_traces"
+    }
+   ],
+   "run_selection": {
+    "bout_kinematics": "latest",
+    "eye_angles": "latest",
+    "refined_keypoints": "latest",
+    "refined_subject_masks": "latest",
+    "subject_shape": "latest",
+    "swim_bouts": "latest",
+    "tail_kinematics": "latest",
+    "track_kinematics": "latest",
+    "tracks": "latest"
+   },
+   "schema_id": "palette.analysis_workflow",
+   "schema_version": 1,
+   "targets": [
+    "kinematics_samples",
+    "activity_spatial_summaries",
+    "bout_kinematics",
+    "eye_traces",
+    "tail_traces"
+   ],
+   "temporal_policy": {
+    "activity_spatial": {
+     "bin_size_s": 5.0,
+     "resolution": "fixed_time_bins",
+     "source_authority": "framewise_zarr"
+    },
+    "eye_traces": {
+     "resolution": "framewise",
+     "source_authority": "framewise_zarr"
+    },
+    "kinematics": {
+     "resolution": "framewise",
+     "source_authority": "framewise_zarr"
+    },
+    "tail_traces": {
+     "resolution": "framewise",
+     "source_authority": "framewise_zarr"
+    }
+   },
+   "workflow_id": "core_behavior_v1"
+  },
+  "zarr_path": "/palette-golden/recording_analysis.zarr"
+ },
+ "production_reuse_eye_angles": {
+  "error": null,
+  "execution_id": "golden_01",
+  "execution_plan": {
+   "commands": [
+    {
+     "admission": null,
+     "argv": [
+      "/palette/python",
+      "-m",
+      "fisheye.utils.export_eye_trace_samples",
+      "/palette-golden/recording_analysis.zarr",
+      "--eye-angle-run",
+      "eyes_a",
+      "--output-root",
+      "/palette-golden/exports",
+      "--export-run-id",
+      "eye_traces_golden_01",
+      "--scratch-root",
+      "/palette-golden/scratch",
+      "--row-group-rows",
+      "65536",
+      "--json"
+     ],
+     "dependency_runs": {
+      "eye_angles": "eyes_a"
+     },
+     "node_id": "eye_traces",
+     "node_kind": "export",
+     "output_kind": "parquet_export",
+     "output_root": "/palette-golden/exports",
+     "output_run": "eye_traces_golden_01",
+     "stage_id": null
+    }
+   ],
+   "execution_id": "golden_01",
+   "execution_profile_id": "selector_activated_production_v1",
+   "export_runs": {
+    "eye_traces": "eye_traces_golden_01"
+   },
+   "output_runs": {},
+   "schema_id": "palette.analysis_workflow_execution",
+   "schema_version": 4,
+   "workflow_plan": {
+    "execution_order": [
+     "eye_traces"
+    ],
+    "nodes": [
+     {
+      "action": "reuse",
+      "artifact_path": null,
+      "depends_on": [],
+      "execution_policy": null,
+      "kind": "prerequisite",
+      "node_id": "refined_subject_masks",
+      "output_run_from": null,
+      "reason": "complete",
+      "selected_run": "bundle/bundle_a",
+      "stage_id": "refined_subject_masks",
+      "temporal_policy": {}
+     },
+     {
+      "action": "reuse",
+      "artifact_path": null,
+      "depends_on": [
+       "refined_subject_masks"
+      ],
+      "execution_policy": "chunk_aligned_workers",
+      "kind": "analysis",
+      "node_id": "subject_shape",
+      "output_run_from": null,
+      "reason": "complete",
+      "selected_run": "shape_a",
+      "stage_id": "subject_shape",
+      "temporal_policy": {}
+     },
+     {
+      "action": "reuse",
+      "artifact_path": null,
+      "depends_on": [
+       "subject_shape"
+      ],
+      "execution_policy": "exact_source_subset_node_local_compute_shard_publish",
+      "kind": "analysis",
+      "node_id": "eye_angles",
+      "output_run_from": null,
+      "reason": "complete",
+      "selected_run": "eyes_a",
+      "stage_id": "eye_angles",
+      "temporal_policy": {}
+     },
+     {
+      "action": "run",
+      "artifact_path": null,
+      "depends_on": [
+       "eye_angles"
+      ],
+      "execution_policy": "immutable_framewise_export",
+      "kind": "export",
+      "node_id": "eye_traces",
+      "output_run_from": null,
+      "reason": "materialize configured export product",
+      "selected_run": null,
+      "stage_id": null,
+      "temporal_policy": {
+       "resolution": "framewise",
+       "source_authority": "framewise_zarr"
+      }
+     }
+    ],
+    "ready": true,
+    "targets": [
+     "eye_traces"
+    ],
+    "temporal_policy": {
+     "activity_spatial": {
+      "bin_size_s": 5.0,
+      "resolution": "fixed_time_bins",
+      "source_authority": "framewise_zarr"
+     },
+     "eye_traces": {
+      "resolution": "framewise",
+      "source_authority": "framewise_zarr"
+     },
+     "kinematics": {
+      "resolution": "framewise",
+      "source_authority": "framewise_zarr"
+     },
+     "tail_traces": {
+      "resolution": "framewise",
+      "source_authority": "framewise_zarr"
+     }
+    },
+    "topological_order": [
+     "refined_subject_masks",
+     "subject_shape",
+     "eye_angles",
+     "eye_traces"
+    ],
+    "workflow_id": "core_behavior_v1"
+   }
+  },
+  "execution_profile_id": "selector_activated_production_v1",
+  "mode": "dry_run",
+  "node_results": [
+   {
+    "artifact_path": null,
+    "node_id": "refined_subject_masks",
+    "run_name": "bundle/bundle_a",
+    "stage_id": "refined_subject_masks",
+    "status": "reused"
+   },
+   {
+    "artifact_path": null,
+    "node_id": "subject_shape",
+    "run_name": "shape_a",
+    "stage_id": "subject_shape",
+    "status": "reused"
+   },
+   {
+    "artifact_path": null,
+    "node_id": "eye_angles",
+    "run_name": "eyes_a",
+    "stage_id": "eye_angles",
+    "status": "reused"
+   },
+   {
+    "node_id": "eye_traces",
+    "run_name": "eye_traces_golden_01",
+    "stage_id": null,
+    "status": "planned"
+   }
+  ],
+  "registry_write_mode": "deferred_to_serial_finalizer",
+  "report_fields": [
+   "completed_at_utc",
+   "created_at_utc",
+   "error",
+   "execution_id",
+   "execution_plan",
+   "execution_profile_id",
+   "host",
+   "lsf_job_id",
+   "mode",
+   "node_results",
+   "palette_git",
+   "registry_write_mode",
+   "schema_id",
+   "schema_version",
+   "status",
+   "workflow",
+   "zarr_path"
+  ],
+  "schema_id": "palette.analysis_workflow_execution",
+  "schema_version": 4,
+  "status": "planned",
+  "workflow": {
+   "description": "Stimulus-independent core behavior workflow. Core motion, eye, and tail exports preserve every source frame; activity/spatial views use fixed time bins. Explicit downstream profiles may derive lower-rate motion views.",
+   "nodes": [
+    {
+     "depends_on": [],
+     "description": "Curated keypoint authority required downstream. This resolves either an active refined keypoint bundle or a selector-eligible canonical passthrough run produced by clipped inference.",
+     "execution_policy": null,
+     "id": "refined_keypoints",
+     "kind": "prerequisite",
+     "output_run_from": null,
+     "runnable": false,
+     "stage_id": "refined_keypoints",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [],
+     "description": "Active recording subject-mask bundle authority required by eyes and body shape, with legacy refined-run selection retained for compatibility.",
+     "execution_policy": null,
+     "id": "refined_subject_masks",
+     "kind": "prerequisite",
+     "output_run_from": null,
+     "runnable": false,
+     "stage_id": "refined_subject_masks",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "refined_keypoints"
+     ],
+     "description": "Lineage-matched subject identities, materialized from the exact keypoint source crop rowset for one-subject recordings when no track authority is already selected.",
+     "execution_policy": null,
+     "id": "tracks",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "tracks",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "refined_keypoints",
+      "tracks"
+     ],
+     "description": "Preserve smoothing, hysteresis, and derivatives across clip boundaries.",
+     "execution_policy": "whole_recording_temporal_state",
+     "id": "track_kinematics",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "track_kinematics",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics"
+     ],
+     "description": "Detect bouts on the continuous trace so events may cross clip boundaries.",
+     "execution_policy": "whole_recording_temporal_state",
+     "id": "swim_bouts",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "swim_bouts",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics",
+      "swim_bouts"
+     ],
+     "description": "Persist the bounded core-behavior PNG snapshot and interactive spec in the selected track-kinematics run for recording-explorer discovery.",
+     "execution_policy": "embedded_interactive_contract",
+     "id": "track_kinematics_visualization",
+     "kind": "visualization",
+     "output_run_from": "track_kinematics",
+     "runnable": true,
+     "stage_id": "track_kinematics_visualization",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics",
+      "swim_bouts",
+      "track_kinematics_visualization",
+      "eye_angles"
+     ],
+     "description": "Compute sparse per-bout movement, heading, and eye-gaze metrics from read-only authoritative inputs into node-local sharded output, validate it, and publish completion-last through the shared atomic run publisher.",
+     "execution_policy": "node_local_compute_atomic_publish",
+     "id": "bout_kinematics",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "bout_kinematics",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "subject_shape"
+     ],
+     "description": "Stage completed subject-shape eye geometry locally, derive the exact canonical base-keypoint authority from that sealed publication, compute framewise eye angles without downsampling, shard the completed output, and publish it atomically with source and algorithm provenance.",
+     "execution_policy": "exact_source_subset_node_local_compute_shard_publish",
+     "id": "eye_angles",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "eye_angles",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "refined_subject_masks"
+     ],
+     "description": "Compute framewise body geometry and sampled tail splines.",
+     "execution_policy": "chunk_aligned_workers",
+     "id": "subject_shape",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "subject_shape",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "subject_shape"
+     ],
+     "description": "Palette-native framewise tail angles, deflections, and curvature. The dedicated materializer stages required source shards to node-local storage, assigns workers complete non-overlapping output shards, and validates completion-last atomic publication.",
+     "execution_policy": "node_local_staged_process_shards",
+     "id": "tail_kinematics",
+     "kind": "analysis",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": "tail_kinematics",
+     "temporal_product": null
+    },
+    {
+     "depends_on": [
+      "track_kinematics"
+     ],
+     "description": "Source-rate position, speed, heading, and validity rows.",
+     "execution_policy": "immutable_parquet_export",
+     "id": "kinematics_samples",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "kinematics"
+    },
+    {
+     "depends_on": [
+      "track_kinematics",
+      "swim_bouts"
+     ],
+     "description": "Fixed-bin track coverage, physical-position distribution, distance, and bout summaries. Arena occupancy remains a separate geometry-bound authority.",
+     "execution_policy": "immutable_parquet_export",
+     "id": "activity_spatial_summaries",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "activity_spatial"
+    },
+    {
+     "depends_on": [
+      "eye_angles"
+     ],
+     "description": "Framewise eye-angle and convergence traces with validity.",
+     "execution_policy": "immutable_framewise_export",
+     "id": "eye_traces",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "eye_traces"
+    },
+    {
+     "depends_on": [
+      "subject_shape",
+      "tail_kinematics",
+      "track_kinematics"
+     ],
+     "description": "Framewise subject-shape spline points and Palette-native angle channels with validity.",
+     "execution_policy": "streaming_immutable_framewise_export",
+     "id": "tail_traces",
+     "kind": "export",
+     "output_run_from": null,
+     "runnable": true,
+     "stage_id": null,
+     "temporal_product": "tail_traces"
+    }
+   ],
+   "run_selection": {
+    "bout_kinematics": "latest",
+    "eye_angles": "latest",
+    "refined_keypoints": "latest",
+    "refined_subject_masks": "latest",
+    "subject_shape": "latest",
+    "swim_bouts": "latest",
+    "tail_kinematics": "latest",
+    "track_kinematics": "latest",
+    "tracks": "latest"
+   },
+   "schema_id": "palette.analysis_workflow",
+   "schema_version": 1,
+   "targets": [
+    "kinematics_samples",
+    "activity_spatial_summaries",
+    "bout_kinematics",
+    "eye_traces",
+    "tail_traces"
+   ],
+   "temporal_policy": {
+    "activity_spatial": {
+     "bin_size_s": 5.0,
+     "resolution": "fixed_time_bins",
+     "source_authority": "framewise_zarr"
+    },
+    "eye_traces": {
+     "resolution": "framewise",
+     "source_authority": "framewise_zarr"
+    },
+    "kinematics": {
+     "resolution": "framewise",
+     "source_authority": "framewise_zarr"
+    },
+    "tail_traces": {
+     "resolution": "framewise",
+     "source_authority": "framewise_zarr"
+    }
+   },
+   "workflow_id": "core_behavior_v1"
+  },
+  "zarr_path": "/palette-golden/recording_analysis.zarr"
+ }
+}

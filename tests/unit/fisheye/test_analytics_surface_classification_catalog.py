@@ -32,7 +32,7 @@ def test_catalog_has_unique_closed_machine_readable_records() -> None:
     assert len(ANALYTICS_SURFACE_CLASSIFICATIONS) == len(
         ANALYTICS_SURFACE_CLASSIFICATION_BY_ID
     )
-    assert len(ANALYTICS_SURFACE_CLASSIFICATIONS) == 18
+    assert len(ANALYTICS_SURFACE_CLASSIFICATIONS) == 19
     assert json.loads(json.dumps(classified_surface_records()))
     assert {entry.classification for entry in ANALYTICS_SURFACE_CLASSIFICATIONS} == set(
         AnalyticsSurfaceClass
@@ -46,10 +46,19 @@ def test_catalog_has_unique_closed_machine_readable_records() -> None:
     )
     assert {
         entry.lifecycle_context for entry in ANALYTICS_SURFACE_CLASSIFICATIONS
-    } == set(AnalyticsLifecycleContext) - {AnalyticsLifecycleContext.TOP_LEVEL_RUN}
-    assert {entry.consumer_scope for entry in ANALYTICS_SURFACE_CLASSIFICATIONS} == (
-        set(AnalyticsConsumerScope) - {AnalyticsConsumerScope.RECORDING_ANALYSIS}
+    } == set(AnalyticsLifecycleContext)
+    assert {entry.consumer_scope for entry in ANALYTICS_SURFACE_CLASSIFICATIONS} == set(
+        AnalyticsConsumerScope
     )
+    # Top-level recording-analysis runs belong to the central storage catalog.
+    # eye_geometry is the one exception: a candidate-only family cannot carry the
+    # selection and registry facts that catalog requires.
+    assert {
+        entry.surface_id
+        for entry in ANALYTICS_SURFACE_CLASSIFICATIONS
+        if entry.lifecycle_context is AnalyticsLifecycleContext.TOP_LEVEL_RUN
+        or entry.consumer_scope is AnalyticsConsumerScope.RECORDING_ANALYSIS
+    } == {"eye_geometry"}
 
 
 def test_every_classification_resolves_its_current_code_owner() -> None:

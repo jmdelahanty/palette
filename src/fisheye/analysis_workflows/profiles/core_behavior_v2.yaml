@@ -1,0 +1,198 @@
+schema_id: palette.analysis_workflow
+schema_version: 3
+workflow_id: core_behavior_v2
+description: >-
+  Stimulus-independent core behavior workflow with eye_angle_analysis.v7 eye
+  angles (moment-equivalent ellipses from an eye-geometry run), gated by an
+  eye-mask quality run that this workflow computes. Every other stage and
+  export matches core_behavior_v1. Core motion, eye, and tail
+  exports preserve every source frame; activity/spatial views use fixed time
+  bins. Explicit downstream profiles may derive lower-rate motion views.
+
+temporal_policy:
+  kinematics:
+    resolution: framewise
+  activity_spatial:
+    bin_size_s: 5
+  eye_traces:
+    resolution: framewise
+  tail_traces:
+    resolution: framewise
+
+# Scientific choices fixed by this profile, not by a materializer default.
+# mask_quality_gate: eye angles are gated by the exact run of this workflow's
+# subject_mask_quality stage; v7 never runs ungated under this profile.
+stage_methods:
+  eye_angles:
+    method_version: eye_angle_analysis.v7
+    mask_quality_gate: required
+  eye_geometry:
+    recipe_id: darkness_weighted_second_moments_in_refined_mask_v2
+  subject_mask_quality:
+    recipe_id: subject_v1_lr_eye_pair_connectivity_observation_local
+    recipe_version: "1"
+
+run_selection:
+  refined_keypoints: latest
+  refined_subject_masks: latest
+  subject_mask_quality: latest
+  tracks: latest
+  track_kinematics: latest
+  swim_bouts: latest
+  bout_kinematics: latest
+  eye_geometry: latest
+  eye_angles: latest
+  subject_shape: latest
+  tail_kinematics: latest
+
+targets:
+  - kinematics_samples
+  - activity_spatial_summaries
+  - bout_kinematics
+  - eye_traces
+  - tail_traces
+
+nodes:
+  - id: refined_keypoints
+    kind: prerequisite
+    stage_id: refined_keypoints
+    runnable: false
+    description: >-
+      Curated keypoint authority required downstream. This resolves either an
+      active refined keypoint bundle or a selector-eligible canonical
+      passthrough run produced by clipped inference.
+
+  - id: refined_subject_masks
+    kind: prerequisite
+    stage_id: refined_subject_masks
+    runnable: false
+    description: >-
+      Active recording subject-mask bundle authority required by eyes and body
+      shape. Eye angles also require its eye masks to have been assigned by
+      subject_eyes_union_component_assignment_v1; planning refuses them otherwise.
+
+  # Listed before every other runnable node: importing the run rewrites the
+  # recording root, and the runner executes nodes one at a time in this order.
+  - id: subject_mask_quality
+    kind: analysis
+    stage_id: subject_mask_quality
+    depends_on: [refined_subject_masks]
+    execution_policy: node_local_compute_validate_import_first
+    description: >-
+      Compute, validate and import one selector-ineligible mask-quality run of
+      the exact selected refined masks, as one CPU job per recording. An
+      existing run is reused only when it is named exactly.
+
+  - id: eye_geometry
+    kind: prerequisite
+    stage_id: eye_geometry
+    runnable: false
+    depends_on: [refined_subject_masks]
+    description: >-
+      One analysis/eye_geometry_runs run measured from the selected refined eye
+      masks and crop pixels by a separate GPU job, so this CPU workflow never
+      holds a GPU. The family has no selection contract yet, so only an exact
+      named candidate under the selector-ineligible canary lifecycle resolves.
+
+  - id: tracks
+    kind: analysis
+    stage_id: tracks
+    depends_on: [refined_keypoints]
+    description: >-
+      Lineage-matched subject identities, materialized from the exact keypoint
+      source crop rowset for one-subject recordings when no track authority is
+      already selected.
+
+  - id: track_kinematics
+    kind: analysis
+    stage_id: track_kinematics
+    depends_on: [refined_keypoints, tracks]
+    execution_policy: whole_recording_temporal_state
+    description: Preserve smoothing, hysteresis, and derivatives across clip boundaries.
+
+  - id: swim_bouts
+    kind: analysis
+    stage_id: swim_bouts
+    depends_on: [track_kinematics]
+    execution_policy: whole_recording_temporal_state
+    description: Detect bouts on the continuous trace so events may cross clip boundaries.
+
+  - id: track_kinematics_visualization
+    kind: visualization
+    stage_id: track_kinematics_visualization
+    depends_on: [track_kinematics, swim_bouts]
+    output_run_from: track_kinematics
+    execution_policy: embedded_interactive_contract
+    description: >-
+      Persist the bounded core-behavior PNG snapshot and interactive spec in
+      the selected track-kinematics run for recording-explorer discovery.
+
+  - id: bout_kinematics
+    kind: analysis
+    stage_id: bout_kinematics
+    depends_on: [track_kinematics, swim_bouts, track_kinematics_visualization, eye_angles]
+    execution_policy: node_local_compute_atomic_publish
+    description: >-
+      Compute sparse per-bout movement, heading, and eye-gaze metrics from
+      read-only authoritative inputs into node-local sharded output, validate
+      it, and publish completion-last through the shared atomic run publisher.
+
+  - id: eye_angles
+    kind: analysis
+    stage_id: eye_angles
+    depends_on: [subject_shape, eye_geometry, subject_mask_quality]
+    execution_policy: exact_source_subset_node_local_compute_shard_publish
+    description: >-
+      Stage the exact eye-geometry ellipses, the subject-shape body frame and
+      the gating eye-mask verdicts locally, compute framewise eye angles without downsampling plus their
+      stored median, shard the completed output, and publish it atomically with
+      source and algorithm provenance.
+
+  - id: subject_shape
+    kind: analysis
+    stage_id: subject_shape
+    depends_on: [refined_subject_masks]
+    execution_policy: chunk_aligned_workers
+    description: Compute framewise body geometry and sampled tail splines.
+
+  - id: tail_kinematics
+    kind: analysis
+    stage_id: tail_kinematics
+    depends_on: [subject_shape]
+    execution_policy: node_local_staged_process_shards
+    description: >-
+      Palette-native framewise tail angles, deflections, and curvature. The
+      dedicated materializer stages required source shards to node-local
+      storage, assigns workers complete non-overlapping output shards, and
+      validates completion-last atomic publication.
+
+  - id: kinematics_samples
+    kind: export
+    depends_on: [track_kinematics]
+    temporal_product: kinematics
+    execution_policy: immutable_parquet_export
+    description: Source-rate position, speed, heading, and validity rows.
+
+  - id: activity_spatial_summaries
+    kind: export
+    depends_on: [track_kinematics, swim_bouts]
+    temporal_product: activity_spatial
+    execution_policy: immutable_parquet_export
+    description: >-
+      Fixed-bin track coverage, physical-position distribution, distance, and
+      bout summaries. Arena occupancy remains a separate geometry-bound
+      authority.
+
+  - id: eye_traces
+    kind: export
+    depends_on: [eye_angles]
+    temporal_product: eye_traces
+    execution_policy: immutable_framewise_export
+    description: Framewise eye-angle and convergence traces with validity.
+
+  - id: tail_traces
+    kind: export
+    depends_on: [subject_shape, tail_kinematics, track_kinematics]
+    temporal_product: tail_traces
+    execution_policy: streaming_immutable_framewise_export
+    description: Framewise subject-shape spline points and Palette-native angle channels with validity.
