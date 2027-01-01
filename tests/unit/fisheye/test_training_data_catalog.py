@@ -471,6 +471,11 @@ def test_crop_compression_disagreement_is_recorded_not_raised():
     columns = catalog.crop_compression_columns(attrs)
     assert columns["crop_source_compression_status"] == "error"
     assert "disagrees" in columns["crop_source_compression_reason"]
+    # The column is "<exception type name>: <message>", cut at 300 characters, so
+    # the type's name is recorded text: a change of it changes this column.
+    assert columns["crop_source_compression_reason"].startswith(
+        "CropRunDeclaredStateRefusal: source_crop_compression disagrees with acquisition_encoder_contract: ")
+    assert len(columns["crop_source_compression_reason"]) == 300
     assert "crop_source_compression_kind" not in columns
     assert columns["declared_roi_pixel_contract_name"] == "orange_mono_pynvvc_luma_hybrid_uint8_v1"
     # The same encoder record on its own is a recorded constant-QP source.
