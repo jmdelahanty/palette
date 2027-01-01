@@ -314,9 +314,7 @@ def test_a_second_registration_of_the_same_recording_under_another_class_aborts(
             RecordingIdentityProjectionConflict,
             match="is registered with intake class 'external_unsealed_v1'.*None means a sealed",
         ):
-            _preflight_intake_class(
-                registry.conn, stored, recording_id=recording_id, intake_class=None
-            )
+            _preflight_intake_class(stored, recording_id=recording_id, intake_class=None)
         # The trigger of migration 088 is still behind the lookup.
         with pytest.raises(sqlite3.IntegrityError, match="intake_class"):
             registry.conn.execute(
@@ -329,11 +327,12 @@ def test_a_second_registration_of_the_same_recording_under_another_class_aborts(
         registry.close()
 
 
-def test_a_row_without_class_and_without_identity_gains_the_class_at_registration(
-    tmp_path,
-) -> None:
-    """Another store may name the recording before it is registered; that row
-    has no identity yet, so the registration can still write the class."""
+def test_an_external_import_is_refused_when_its_recording_already_has_a_row(tmp_path) -> None:
+    """The class is written only when the row is created.
+
+    A row that exists under the recording id before its import is registered
+    was made by another store, and is never given the class.
+    """
 
     recording = _imported(tmp_path)
     registry = Registry(tmp_path / "registry.sqlite")
@@ -343,8 +342,92 @@ def test_a_row_without_class_and_without_identity_gains_the_class_at_registratio
             (recording["recording_id"], recording["session_uuid"]),
         )
         registry.conn.commit()
-        _sync(registry, recording)
-        assert _row(registry, recording["recording_id"])["intake_class"] == INTAKE_CLASS_EXTERNAL
+        before = _everything_but(registry)
+        with pytest.raises(
+            RecordingIdentityProjectionConflict,
+            match="already has a registry row without an intake class",
+        ):
+            _sync(registry, recording)
+        assert _everything_but(registry) == before
+        assert _row(registry, recording["recording_id"])["intake_class"] is None
+    finally:
+        registry.close()
+
+
+def _training_store_beside(recording: dict) -> Path:
+    """A training Zarr in the recording's own Zarr folder that names it and
+    states a protocol, a rig, camera settings and a subject, and no class."""
+
+    folder = Path(recording["zarr_path"]).parent
+    name = Path(recording["recording_dir"]).name
+    path = folder / f"{name}_training.zarr"
+    mode = folder.stat().st_mode & 0o777
+    folder.chmod(mode | 0o200)
+    try:
+        root = zarr.open_group(str(path), mode="w", zarr_format=3)
+        root.attrs.update(
+            {
+                "recording_id": recording["recording_id"],
+                "session_uuid": recording["session_uuid"],
+                "recording_name": name,
+                "recording_type": "behavior",
+                "zarr_use": "training",
+                "camera_id": SERIAL,
+                **PLANTED_ROOT_ATTRS,
+            }
+        )
+        root.require_group("analysis_metadata").attrs.update(
+            {
+                "session_context": json.dumps(PLANTED_ROOT_ATTRS),
+                "camera_metadata": json.dumps(PLANTED_CAMERA),
+                "zebrobot_snapshot": json.dumps(PLANTED_SUBJECT),
+            }
+        )
+    finally:
+        folder.chmod(mode)
+    return path
+
+
+def test_a_store_scanned_before_the_registration_cannot_give_an_external_recording_a_subject(
+    tmp_path,
+) -> None:
+    """Found in review: the scan made the row, with a subject, and the
+    registration then gave that row the external class and kept the subject."""
+
+    recording = _imported(tmp_path)
+    recording_id = recording["recording_id"]
+    derived = _training_store_beside(recording)
+    registry_path = _registry_file(tmp_path)
+    registry = Registry(registry_path)
+    try:
+        assert registry.scan_zarr(derived) is not None
+        registry.conn.commit()
+        # The scan is what the lab route does for a store without a class:
+        # it made the row and projected what the store states.
+        planted = _view(registry, "recording_discovery", recording_id)
+        assert planted["subject_id"] == "planted-fish-7"
+        assert planted["intake_class_label"] == "not_recorded"
+        before = _everything_but(registry)
+    finally:
+        registry.close()
+
+    bytes_before = registry_path.read_bytes()
+    with pytest.raises(
+        IntakeRefused, match="already has a registry row without an intake class"
+    ) as caught:
+        register_external([recording["zarr_path"]], writer=_writer(tmp_path, registry_path))
+    assert caught.value.code == "external_registration_refused"
+    assert registry_path.read_bytes() == bytes_before
+
+    registry = Registry(registry_path)
+    try:
+        assert _everything_but(registry) == before
+        # Nothing under this id reads as an external recording.
+        after = _view(registry, "recording_discovery", recording_id)
+        assert after["intake_class_label"] == "not_recorded"
+        assert registry.conn.execute(
+            "SELECT COUNT(*) FROM recordings WHERE intake_class IS NOT NULL;"
+        ).fetchone()[0] == 0
     finally:
         registry.close()
 
@@ -362,12 +445,13 @@ def test_a_sealed_recording_with_an_identity_never_gains_a_class(tmp_path, monke
         assert stored["intake_class"] is None
         with pytest.raises(
             RecordingIdentityProjectionConflict,
-            match="was registered without an intake class and has an identity",
+            match="already has a registry row without an intake class",
         ):
             _preflight_intake_class(
-                registry.conn, stored, recording_id="recording-a",
-                intake_class=INTAKE_CLASS_EXTERNAL,
+                stored, recording_id="recording-a", intake_class=INTAKE_CLASS_EXTERNAL
             )
+        # The same row and a sealed import: nothing to refuse.
+        _preflight_intake_class(stored, recording_id="recording-a", intake_class=None)
     finally:
         registry.close()
 
@@ -896,6 +980,50 @@ def test_a_sealed_store_whose_root_claims_the_external_class_is_not_registered_a
         registry.close()
 
 
+@pytest.mark.parametrize("stated", [INTAKE_CLASS_SEALED, "garbage"])
+def test_a_sealed_store_whose_root_states_any_class_is_not_registered(
+    tmp_path, monkeypatch, stated
+) -> None:
+    """The sealed route writes no class: not to the root, not to the row.
+
+    So a sealed store whose root states one, even the sealed route's own
+    name, disagrees with its row and is refused, at its first registration
+    and at a later sync. No store in the lab's recording store carried the
+    attribute when this was written (696 roots read, 2027-01-01). If the
+    sealed importer ever writes the label to the root, the registration must
+    write it to the row in the same change, or every sealed import stops here.
+    """
+
+    plan, receipt = _publish_current_import(tmp_path, monkeypatch)
+    root = zarr.open_group(str(plan.zarr_path), mode="r+", use_consolidated=False)
+    root.attrs["intake_class"] = stated
+    registry = Registry(tmp_path / "registry.sqlite")
+    try:
+        with pytest.raises(RecordingIdentityAuthorityError, match="intake_class"):
+            registry.synchronize_recording_import(
+                zarr_path=plan.zarr_path, receipt=receipt, decided_by="pytest"
+            )
+        assert registry.conn.execute(
+            "SELECT COUNT(*) FROM recordings WHERE intake_class IS NOT NULL;"
+        ).fetchone()[0] == 0
+
+        # Registered without the attribute, then the root gains it: the sync
+        # stops and the rows stay as they were.
+        del root.attrs["intake_class"]
+        registry.synchronize_recording_import(
+            zarr_path=plan.zarr_path, receipt=receipt, decided_by="pytest"
+        )
+        before = _everything_but(registry)
+        root.attrs["intake_class"] = stated
+        with pytest.raises(RecordingIdentityAuthorityError, match="intake_class"):
+            registry.synchronize_recording_import(
+                zarr_path=plan.zarr_path, receipt=None, decided_by="pytest"
+            )
+        assert _everything_but(registry) == before
+    finally:
+        registry.close()
+
+
 def test_the_replay_verifier_rebuilds_an_external_clock_from_the_stored_frame_table(
     tmp_path,
 ) -> None:
@@ -939,6 +1067,77 @@ def test_an_external_store_with_a_writable_file_gets_no_registry_row(tmp_path) -
         with pytest.raises(RecordingIdentityAuthorityError, match="not a read-only regular file"):
             _sync(registry, recording)
         assert registry.conn.execute("SELECT COUNT(*) FROM recordings;").fetchone()[0] == 0
+    finally:
+        registry.close()
+
+
+def test_an_external_store_whose_file_changed_size_gets_no_registry_row(tmp_path) -> None:
+    """Size alone: the modification time and the mode are put back."""
+
+    recording = _imported(tmp_path)
+    video = Path(recording["recording_dir"]) / "cams" / f"Cam{SERIAL}.mp4"
+    before = video.lstat()
+    video.chmod(0o644)
+    with open(video, "ab") as handle:
+        handle.write(b"\0")
+    os.utime(video, ns=(before.st_atime_ns, before.st_mtime_ns))
+    video.chmod(before.st_mode & 0o777)
+    registry = Registry(tmp_path / "registry.sqlite")
+    try:
+        with pytest.raises(RecordingIdentityAuthorityError, match="another size than recorded"):
+            _sync(registry, recording)
+        assert registry.conn.execute("SELECT COUNT(*) FROM recordings;").fetchone()[0] == 0
+    finally:
+        registry.close()
+
+
+def test_a_manifest_whose_full_stream_names_another_file_gets_no_registry_row(tmp_path) -> None:
+    """The manifest is not bound by the receipt; its stream must still be the
+    video the ``external_intake`` record names."""
+
+    recording = _imported(tmp_path)
+    manifest_path = Path(recording["recording_dir"]) / "recording_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    # Another file that exists in the store, so only the comparison can refuse.
+    manifest["video_streams"]["streams"]["full"]["video"] = f"cams/Cam{SERIAL}_meta.csv"
+    mode = manifest_path.stat().st_mode & 0o777
+    manifest_path.chmod(mode | 0o200)
+    manifest_path.write_text(json.dumps(manifest))
+    manifest_path.chmod(mode)
+    registry = Registry(tmp_path / "registry.sqlite")
+    try:
+        with pytest.raises(RecordingIdentityAuthorityError):
+            _sync(registry, recording)
+        assert registry.conn.execute("SELECT COUNT(*) FROM recordings;").fetchone()[0] == 0
+    finally:
+        registry.close()
+
+
+def test_a_protocol_planted_in_a_stimulus_run_reads_as_null_for_an_external_recording(
+    tmp_path,
+) -> None:
+    """The registry reads a protocol from the latest stimulus run's
+    ``protocol_json``, not from a root attribute; an external recording has
+    none, whatever a stimulus run in its store states."""
+
+    recording = _imported(tmp_path)
+    registry = Registry(tmp_path / "registry.sqlite")
+    try:
+        _sync(registry, recording)
+        root = zarr.open_group(recording["zarr_path"], mode="r+", use_consolidated=False)
+        runs = root.require_group("analysis").require_group("stimulus_runs")
+        runs.attrs["latest"] = "planted"
+        runs.require_group("planted").attrs["protocol_json"] = json.dumps(
+            {"protocol_name": "phototaxis_v2"}
+        )
+        zarr.consolidate_metadata(recording["zarr_path"])
+        _sync(registry, recording, first=False)
+        _assert_unknown_facts_are_null(registry, recording["recording_id"])
+        for table in ("recordings", "provenance"):
+            values = [
+                row[0] for row in registry.conn.execute(f"SELECT protocol_name FROM {table};")
+            ]
+            assert values == [None], table
     finally:
         registry.close()
 
@@ -1271,6 +1470,33 @@ def test_register_external_refuses_the_canonical_registry_for_a_recording_outsid
     with pytest.raises(IntakeRefused) as caught:
         register_external(
             [recording["zarr_path"]], writer=_writer(tmp_path, canonical_registry_under_tmp)
+        )
+    assert caught.value.code == "external_recording_outside_the_lab_store"
+    assert canonical_registry_under_tmp.read_bytes() == bytes_before
+
+
+def test_a_path_through_a_symbolic_link_inside_the_lab_store_is_outside_it(
+    tmp_path, monkeypatch, canonical_registry_under_tmp
+) -> None:
+    """Found in review: the check compared path text, while the registry
+    stores the resolved path, so a link inside the lab's store registered a
+    recording kept elsewhere into the canonical registry."""
+
+    recording = _imported(tmp_path)
+    lab = tmp_path / "labstore" / "recordings"
+    lab.mkdir(parents=True)
+    monkeypatch.setattr(registration, "DEFAULT_DESTINATION_ROOT", lab)
+    name = Path(recording["recording_dir"]).name
+    os.symlink(recording["recording_dir"], lab / name)
+    through_the_link = lab / name / "zarr" / Path(recording["zarr_path"]).name
+    assert through_the_link.exists()
+
+    canonical_registry_under_tmp.parent.mkdir()
+    Registry(canonical_registry_under_tmp).close()
+    bytes_before = canonical_registry_under_tmp.read_bytes()
+    with pytest.raises(IntakeRefused) as caught:
+        register_external(
+            [through_the_link], writer=_writer(tmp_path, canonical_registry_under_tmp)
         )
     assert caught.value.code == "external_recording_outside_the_lab_store"
     assert canonical_registry_under_tmp.read_bytes() == bytes_before

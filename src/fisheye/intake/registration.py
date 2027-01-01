@@ -276,8 +276,11 @@ def _refuse_external_outside_the_lab_store(recording_dir: Path, registry: Path) 
 
     if not same_file(Path(registry), CANONICAL_REGISTRY):
         return
-    live = Path(os.path.abspath(DEFAULT_DESTINATION_ROOT))
-    if live not in Path(os.path.abspath(recording_dir)).parents:
+    # Resolved paths on both sides: the registry stores the resolved
+    # recording path, so a name that reaches a recording kept elsewhere
+    # through a symbolic link inside the lab's store is outside it.
+    live = Path(os.path.realpath(DEFAULT_DESTINATION_ROOT))
+    if live not in Path(os.path.realpath(recording_dir)).parents:
         raise IntakeRefused(
             f"external recording {recording_dir} is not in the lab's recording store "
             f"{live}; the canonical registry {CANONICAL_REGISTRY} registers recordings "

@@ -132,8 +132,8 @@ databases:
           comes from protocol_assay_assignments ('unclassified' = protocol not yet
           assigned). Unified recordings have no single video file: use
           full_clip_index_path, which lists the clip videos. intake_class_label
-          names the intake route on every row ('not_recorded' = admitted before
-          the label existed); nothing is filtered by it.
+          names the intake route on every row ('not_recorded' = a lab recording:
+          the lab's sealed route writes no label); nothing is filtered by it.
         sql: |-
           SELECT recording_name, recording_date, species, dpf_at_acquisition,
                  line_strain, protocol_name, assay_family, assay_role, rig_id,
@@ -200,10 +200,11 @@ databases:
           stimulus/chaser evidence from the latest stimulus run, and zarr, video
           or clip-index paths. genotype and line_strain hold the same line name
           today. Rows with source_available = 0 have no live source dataset.
-          intake_class is the route that admitted the recording
-          (sealed_transfer_v2 or external_unsealed_v1), NULL for a recording
-          admitted before the label existed; intake_class_label is never NULL
-          and reads 'not_recorded' for those, so filter on the label. An
+          intake_class is the route that admitted the recording. Only
+          external_unsealed_v1 is written today; it is NULL for every lab
+          recording, old or new, because the lab's sealed route writes no
+          label (sealed_transfer_v2 is reserved and unused). intake_class_label
+          is never NULL and reads 'not_recorded' for NULL, so filter on the label. An
           external_unsealed_v1 row shows rig, arena, camera, canvas, dish and
           protocol from its recordings row only, and subject fields only when
           subject_identity_status is 'explicit' or 'partial': a blank there
@@ -240,9 +241,11 @@ databases:
       recordings:
         title: Recordings
         description: >-
-          intake_class is the route that admitted the recording
-          (sealed_transfer_v2 or external_unsealed_v1). It is written once and
-          cannot change; NULL = admitted before the label existed.
+          intake_class is the route that admitted the recording. Only
+          external_unsealed_v1 is written today; NULL = a lab recording, old or
+          new (the lab's sealed route writes no label; sealed_transfer_v2 is
+          reserved and unused). It is written once, when the row is created,
+          and cannot change.
         facets: [recording_type, recording_subtype, behavior_mode, rig_id, arena_id, camera_id, intake_class]
         label_column: recording_name
 
@@ -254,8 +257,8 @@ databases:
           dataset. full_* and crop_* settings are read from
           acquisition_video_stream_encoders; a field is NULL when its streams
           disagree (*_encoder_conflict = 1) or no summary was read.
-          intake_class is the recordings column (NULL = admitted before the
-          label existed) and intake_class_label its never-NULL form
+          intake_class is the recordings column (NULL = a lab recording, old or
+          new) and intake_class_label its never-NULL form
           ('not_recorded' for NULL). An external_unsealed_v1 row shows rig,
           arena, camera, canvas, dish and protocol from its recordings row
           only, with no fallback to provenance.
