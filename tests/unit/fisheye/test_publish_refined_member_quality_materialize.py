@@ -429,6 +429,7 @@ FAILURE_REPORT_KEYS = [
     "failed_step",
     "recording_state",
     "recording_state_evidence",
+    "recording_tombstone",
     "run_name_in_recording",
     "schema_id",
     "schema_version",
@@ -442,6 +443,7 @@ NAME_IN_RECORDING = {
     "run_name_already_present": True,
     "run_name_spent": True,
     "run_published": True,
+    "run_name_taken_by_another_writer": True,
     "unknown": None,
 }
 
@@ -453,9 +455,15 @@ def _assert_failure(
     step: str,
     state: str,
     staging_exists: bool,
+    tombstone: str | None = None,
 ) -> dict[str, Any]:
     assert err is not None
     assert sorted(err) == FAILURE_REPORT_KEYS
+    assert err["recording_tombstone"] == tombstone
+    # A refusal (exit 2) is reported only before anything was computed.
+    assert (err["status"] == "refused") == (
+        step == "plan" and status == "refused"
+    )
     assert err["schema_id"] == driver.REPORT_SCHEMA_ID
     assert (err["command"], err["status"]) == ("materialize", status)
     assert err["failed_step"] == step
@@ -477,11 +485,12 @@ def _assert_failure(
 def test_read_only_form_creates_nothing(
     plain: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    plain["staging"].mkdir()
+    # The staging root does not exist: a read-only write would create it.
+    assert not plain["staging"].exists()
     root_before = (plain["recording"] / "zarr.json").read_bytes()
     recording_before = _tree(plain["recording"])
     siblings_before = sorted(p.name for p in plain["recording"].parent.iterdir())
-    staging_before = _tree(plain["staging"])
+    base_before = _tree(plain["base"])
 
     code, report, err = _run(_materialize_argv(plain), capsys)
 
@@ -489,7 +498,8 @@ def test_read_only_form_creates_nothing(
     assert (plain["recording"] / "zarr.json").read_bytes() == root_before
     assert _tree(plain["recording"]) == recording_before
     assert sorted(p.name for p in plain["recording"].parent.iterdir()) == siblings_before
-    assert _tree(plain["staging"]) == staging_before == {}
+    assert not plain["staging"].exists()
+    assert _tree(plain["base"]) == base_before
     assert (report["command"], report["status"]) == ("materialize", "planned")
     assert report["mutates_recording"] is False
     assert report["staging_store"] == str((plain["staging"] / f"{RUN}.zarr").resolve())
@@ -944,6 +954,7 @@ def test_failure_in_import_after_the_rename(
         step="import",
         state="run_name_spent",
         staging_exists=True,
+        tombstone="import_failed_publication",
     )
     assert "injected visibility failure" in failed["error"]
     assert any("directory" in item for item in failed["recording_state_evidence"])
@@ -961,11 +972,15 @@ def test_failure_in_import_after_the_rename(
         _valid_in_both_views(plain)
 
 
-def test_failure_in_in_recording_validation(
+def test_read_error_in_the_final_validation_tombstones_the_run(
     plain: dict[str, Any],
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The final in-recording validation runs inside the import's guarded
+    activation, so any failure there, a read error included, goes through
+    the publisher's tombstone path: the run is not left marked complete."""
+
     real = driver.validate_refined_member_quality
 
     def failing(**kwargs: Any) -> Any:
@@ -980,10 +995,124 @@ def test_failure_in_in_recording_validation(
         err,
         status="failed",
         step="validate_in_recording",
-        state="run_published",
+        state="run_name_spent",
         staging_exists=True,
+        tombstone="final_validation_failed",
     )
     assert "injected in-recording read failure" in failed["error"]
+    monkeypatch.undo()
+    _pin_identity(monkeypatch)
+    _assert_tombstoned_in_both_views(plain)
+
+
+def _assert_tombstoned_in_both_views(case: dict[str, Any], run: str = RUN) -> None:
+    for consolidated in (False, True):
+        view = zarr.open_group(
+            str(case["recording"]), mode="r", use_consolidated=consolidated
+        )
+        attrs = view[f"{FAMILY}/{run}"].attrs
+        assert attrs["palette_run_completion_status"] == "failed"
+        assert attrs["stage_selector_eligible"] is False
+        assert publisher.ATOMIC_PUBLICATION_TOMBSTONE_ATTR in attrs
+        assert "palette_run_completed_at_utc" not in attrs
+    with pytest.raises(driver.RefinedMemberQualityRefusal, match="does not validate"):
+        driver.validate_refined_member_quality(
+            analysis_zarr=case["recording"],
+            refined_run=case["refined_run"],
+            output_run=run,
+            output_root=None,
+        )
+
+
+def test_corrupted_chunk_before_the_final_validation_is_tombstoned(
+    plain: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reviewer's V4: one byte of an imported chunk flips after the import's
+    own in-place validation and before the final in-recording validation."""
+
+    real = driver.validate_refined_member_quality
+    flipped: list[Path] = []
+
+    def flip_then_validate(**kwargs: Any) -> Any:
+        if kwargs.get("output_root") is None and not flipped:
+            run_dir = plain["recording"] / FAMILY / RUN
+            victim = next(
+                path
+                for path in sorted(run_dir.rglob("*"))
+                if path.is_file() and path.name != "zarr.json"
+            )
+            payload = bytearray(victim.read_bytes())
+            payload[-1] ^= 0xFF
+            victim.write_bytes(bytes(payload))
+            flipped.append(victim)
+        return real(**kwargs)
+
+    monkeypatch.setattr(driver, "validate_refined_member_quality", flip_then_validate)
+    code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
+    assert flipped
+    assert code == 1 and out is None
+    failed = _assert_failure(
+        err,
+        status="failed",
+        step="validate_in_recording",
+        state="run_name_spent",
+        staging_exists=True,
+        tombstone="final_validation_failed",
+    )
+    assert failed["error"].startswith(
+        "RefinedMemberQualityFinalValidationFailure: RefinedMemberQualityRefusal:"
+    )
+    monkeypatch.undo()
+    _pin_identity(monkeypatch)
+    _assert_tombstoned_in_both_views(plain)
+    tombstone = _run_attrs(plain["recording"])[
+        publisher.ATOMIC_PUBLICATION_TOMBSTONE_ATTR
+    ]
+    assert tombstone["failure_type"] == "RefinedMemberQualityFinalValidationFailure"
+    # A retry under the same name (fresh staging root) is refused at plan.
+    retry = dict(plain, staging=plain["base"] / "staging_retry")
+    code, out, err = _run(_materialize_argv(retry, "--apply"), capsys)
+    assert code == 2 and out is None
+    _assert_failure(
+        err,
+        status="refused",
+        step="plan",
+        state="run_name_already_present",
+        staging_exists=False,
+    )
+
+
+def test_failure_after_a_validated_publication_reports_run_published(
+    plain: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The import's last check runs after the publisher returned (outside the
+    guarded flow): a failure there leaves this job's valid run in place."""
+
+    real_publish = driver.atomic_publish_run_group
+    real_check = driver._transport_only_copy_check  # noqa: SLF001
+    returned: list[bool] = []
+
+    def publish(*args: Any, **kwargs: Any) -> Any:
+        result = real_publish(*args, **kwargs)
+        returned.append(True)
+        return result
+
+    def check(*args: Any, **kwargs: Any) -> Any:
+        if returned:
+            raise RuntimeError("injected failure after the publisher returned")
+        return real_check(*args, **kwargs)
+
+    monkeypatch.setattr(driver, "atomic_publish_run_group", publish)
+    monkeypatch.setattr(driver, "_transport_only_copy_check", check)
+    code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
+    assert code == 1 and out is None
+    _assert_failure(
+        err, status="failed", step="import", state="run_published", staging_exists=True
+    )
     monkeypatch.undo()
     _pin_identity(monkeypatch)
     _valid_in_both_views(plain)
@@ -1250,6 +1379,7 @@ def test_unreadable_pre_check_leaves_the_state_to_the_post_failure_inspection(
         step="import",
         state="run_name_spent",
         staging_exists=True,
+        tombstone="import_failed_publication",
     )
     assert "injected visibility failure" in failed["error"]
     assert len(calls) > 1
@@ -1275,3 +1405,183 @@ def test_unreadable_recording_reports_unknown(
         "presence check failed: injected unreadable recording"
     ]
     assert _tree(plain["recording"]) == before
+
+
+# --- a name taken by another writer during the job ------------------------------
+
+
+def _staging_digest(staging_root: Path, run: str = RUN) -> str:
+    return _document(staging_root / f"{run}.zarr" / FAMILY / run / "zarr.json")[
+        "attributes"
+    ]["run_manifest"]["payload_digest"]
+
+
+@pytest.mark.parametrize("other_dirty", [False, True])
+def test_name_taken_by_another_writer_between_compute_and_import(
+    plain: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    other_dirty: bool,
+) -> None:
+    real = driver._import_refined_member_quality  # noqa: SLF001
+    other_staging = plain["base"] / "other_staging"
+    other_scratch = plain["base"] / "other_scratch"
+    other_scratch.mkdir()
+    snapshot: dict[str, Any] = {}
+
+    def other_writer_first(**kwargs: Any) -> Any:
+        # materialize's import passes its final check; the other writer's
+        # plain import (below) passes None and goes straight through.
+        if kwargs["in_recording_check"] is not None and not snapshot:
+            with pytest.MonkeyPatch.context() as patch:
+                if other_dirty:
+                    _pin_identity(patch, dirty=True)
+                driver.apply_refined_member_quality(
+                    analysis_zarr=plain["recording"],
+                    refined_run=plain["refined_run"],
+                    quality_recipe=CONN_ID,
+                    quality_recipe_version=None,
+                    output_run=RUN,
+                    output_root=other_staging,
+                    scratch_root=other_scratch,
+                    compute_workers=1,
+                    source_compute_block_bytes=SMALL_BLOCK,
+                    allow_dirty_producer=other_dirty,
+                )
+                driver.import_refined_member_quality(
+                    analysis_zarr=plain["recording"],
+                    refined_run=plain["refined_run"],
+                    output_run=RUN,
+                    output_root=other_staging,
+                )
+            snapshot["run"] = _tree(plain["recording"] / FAMILY / RUN)
+            snapshot["root"] = (plain["recording"] / "zarr.json").read_bytes()
+        return real(**kwargs)
+
+    monkeypatch.setattr(driver, "_import_refined_member_quality", other_writer_first)
+    code, out, err = _run(_materialize_argv(plain, "--apply"), capsys)
+    assert snapshot
+    assert code == 1 and out is None
+    failed = _assert_failure(
+        err,
+        status="failed",
+        step="import",
+        state="run_name_taken_by_another_writer",
+        staging_exists=True,
+    )
+    assert "already exists" in failed["error"]
+    own = _staging_digest(plain["staging"])
+    theirs = _staging_digest(other_staging)
+    assert own != theirs
+    assert any(
+        own[:12] in item and theirs[:12] in item
+        for item in failed["recording_state_evidence"]
+    )
+    # The recording's run is the other writer's, untouched by this job.
+    assert _tree(plain["recording"] / FAMILY / RUN) == snapshot["run"]
+    assert (plain["recording"] / "zarr.json").read_bytes() == snapshot["root"]
+    attrs = _run_attrs(plain["recording"])
+    assert attrs["run_manifest"]["payload_digest"] == theirs
+    assert attrs["run_provenance"]["git_dirty"] is other_dirty
+    assert attrs["run_provenance"]["params"]["allow_dirty_producer"] is other_dirty
+    _valid_in_both_views(plain)
+
+
+def test_two_simultaneous_jobs_one_name_exactly_one_wins(
+    plain: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    real = driver._import_refined_member_quality  # noqa: SLF001
+    barrier = threading.Barrier(2, timeout=120)
+
+    def meet_at_the_import(**kwargs: Any) -> Any:
+        if kwargs["in_recording_check"] is not None:
+            barrier.wait()
+        return real(**kwargs)
+
+    monkeypatch.setattr(driver, "_import_refined_member_quality", meet_at_the_import)
+    outcomes: dict[str, Any] = {}
+
+    def job(label: str) -> None:
+        scratch = plain["base"] / f"scratch_{label}"
+        scratch.mkdir()
+        try:
+            outcomes[label] = driver.materialize_refined_member_quality(
+                analysis_zarr=plain["recording"],
+                refined_run=plain["refined_run"],
+                quality_recipe=CONN_ID,
+                quality_recipe_version=None,
+                output_run=RUN,
+                staging_root=plain["base"] / f"staging_{label}",
+                scratch_root=scratch,
+                source_compute_block_bytes=SMALL_BLOCK,
+                apply=True,
+            )
+        except BaseException as exc:  # noqa: BLE001 - examined below
+            outcomes[label] = exc
+
+    threads = [threading.Thread(target=job, args=(label,)) for label in ("a", "b")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=300)
+    assert not any(thread.is_alive() for thread in threads)
+
+    winners = [k for k, v in outcomes.items() if isinstance(v, dict)]
+    losers = [
+        k
+        for k, v in outcomes.items()
+        if isinstance(v, driver.RefinedMemberQualityMaterializeFailure)
+    ]
+    assert len(winners) == 1 and len(losers) == 1, outcomes
+    assert outcomes[winners[0]]["status"] == "imported"
+    loss = outcomes[losers[0]]
+    assert loss.failed_step == "import"
+    assert loss.recording_state == "run_name_taken_by_another_writer"
+    assert loss.run_name_in_recording is True
+    assert loss.refused is False
+    assert loss.recording_tombstone is None
+    assert loss.staging_store_exists is True
+    # Exactly one valid run, and it is the winner's staging run.
+    assert sorted(p.name for p in (plain["recording"] / FAMILY).iterdir()) == [
+        RUN,
+        "zarr.json",
+    ]
+    _valid_in_both_views(plain)
+    winner_staging = plain["base"] / f"staging_{winners[0]}"
+    assert _run_attrs(plain["recording"])["run_manifest"]["payload_digest"] == (
+        _staging_digest(winner_staging)
+    )
+    standalone = _tree(winner_staging / f"{RUN}.zarr" / FAMILY / RUN)
+    imported = _tree(plain["recording"] / FAMILY / RUN)
+    assert {k: v for k, v in imported.items() if k != "zarr.json"} == {
+        k: v for k, v in standalone.items() if k != "zarr.json"
+    }
+
+
+def test_outcome_table_is_the_same_in_the_docstring_and_the_help() -> None:
+    table = driver.MATERIALIZE_OUTCOMES.split("\n\nNotes:")[0].strip()
+    doc = "\n".join(
+        line[4:] if line.startswith("    ") else line
+        for line in (driver.__doc__ or "").splitlines()
+    )
+    assert table in doc
+    commands = next(
+        action
+        for action in driver.build_parser()._actions  # noqa: SLF001
+        if action.dest == "command"
+    )
+    description = commands.choices["materialize"].description
+    assert driver.MATERIALIZE_OUTCOMES in description
+    for state in (
+        "unchanged",
+        "run_name_already_present",
+        "run_name_spent",
+        "run_name_taken_by_another_writer",
+        "run_published",
+        "unknown",
+        "import_failed_publication",
+        "final_validation_failed",
+    ):
+        assert state in table, state
