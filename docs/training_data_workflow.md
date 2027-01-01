@@ -387,9 +387,15 @@ names the first thing that does not:
   (`resolve_acquisition_frame_clock(root, required=True)`) and passes its
   `row_count` as `clock_row_count` and its record's `source.kind` as
   `clock_source_kind`; both are required, and the reader does not open the
-  clock itself. The clock's publisher parsed its source table and refused
-  unless the rows are the complete frame domain in order, so the row count is
-  one a validator counted;
+  clock itself. The kind must be one the clock module writes
+  (`orange_camera_metadata_csv`, `recording_frame_index_parquet`,
+  `external_producer_frame_table_csv`); any other string, a near-miss spelling
+  included, is refused, so an unknown kind cannot quietly get the weaker
+  check. The clock's publisher parsed its source table and refused unless the
+  rows are the complete frame domain in order, so the row count is one a
+  validator counted;
+- the frame table does not resolve to the video file (a link from the table's
+  path to the video is refused);
 - when the caller passes `clock_frame_table_sha256`, the SHA-256 of the file
   the clock was built from, it equals the table's `sha256`. For a clock whose
   source kind is `external_producer_frame_table_csv` (since #696) the reader

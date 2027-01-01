@@ -26,6 +26,7 @@ from fisheye.shared.acquisition_frame_count_proof import (
     CLOCK_CROSS_CHECK_ROW_COUNT_AND_FRAME_TABLE_SHA256,
     CLOCK_CROSS_CHECK_ROW_COUNT_ONLY,
     CLOCK_SOURCE_KIND_EXTERNAL_PRODUCER_FRAME_TABLE,
+    CLOCK_SOURCE_KINDS,
     CONTAINER_FRAME_COUNT_FFPROBE_STREAM_NB_FRAMES,
     CONTAINER_FRAME_COUNT_METHODS,
     PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS,
@@ -526,9 +527,8 @@ def test_a_clock_built_from_an_external_frame_table_must_bring_its_checksum(tmp_
         _require(made, clock_source_kind=EXTERNAL_CLOCK_KIND, clock_row_count=FRAMES - 1)
 
 
-@pytest.mark.parametrize("kind", [SEALED_ROUTE_CLOCK_KIND, "recording_frame_index_parquet",
-                                  "a_kind_this_module_has_never_heard_of"])
-def test_for_any_other_clock_kind_the_checksum_is_optional_and_compared_when_given(
+@pytest.mark.parametrize("kind", [SEALED_ROUTE_CLOCK_KIND, "recording_frame_index_parquet"])
+def test_for_a_sealed_route_clock_kind_the_checksum_is_optional_and_compared_when_given(
     tmp_path: Path, kind: str,
 ) -> None:
     made = _recording(tmp_path)
@@ -540,12 +540,95 @@ def test_for_any_other_clock_kind_the_checksum_is_optional_and_compared_when_giv
         _require(made, clock_source_kind=kind, clock_frame_table_sha256=OTHER_SHA256)
 
 
-def test_the_external_clock_kind_is_the_clock_modules_own() -> None:
-    """The proof module spells the kind itself because it must not import the clock module."""
+@pytest.mark.parametrize("kind", [
+    "a_kind_this_module_has_never_heard_of",
+    "external_producer_frame_table",          # the external kind without its suffix
+    "EXTERNAL_PRODUCER_FRAME_TABLE_CSV",      # upper case
+    " external_producer_frame_table_csv",     # a leading space
+    "external_producer_frame_table_csv ",     # a trailing space
+    "typo",
+])
+def test_a_clock_kind_the_clock_module_does_not_write_is_refused(tmp_path: Path, kind: str) -> None:
+    """An unknown or misspelled kind must not quietly get the row-count-only check."""
+
+    made = _recording(tmp_path)
+    for extra in ({}, {"clock_frame_table_sha256": made.table_sha256}):
+        with pytest.raises(AcquisitionFrameCountProofError, match="is not one this check knows"):
+            _require(made, clock_source_kind=kind, **extra)
+
+
+def _clock_module_source_kinds() -> set[str]:
+    """Every ``source_kind=`` the clock module's source passes, as a string."""
+
+    import ast
 
     clock = importlib.import_module("fisheye.shared.acquisition_frame_clock")
-    # The clock module names the kind (#696); the two are one string.
+    tree = ast.parse(Path(clock.__file__).read_text(encoding="utf-8"))
+    constants = {
+        target.id: node.value.value
+        for node in tree.body if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Name) and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+    }
+    kinds: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        for keyword in node.keywords:
+            if keyword.arg != "source_kind":
+                continue
+            value = keyword.value
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                kinds.add(value.value)
+            elif isinstance(value, ast.Name) and value.id in constants:
+                kinds.add(constants[value.id])
+    return kinds
+
+
+def test_the_clock_kinds_are_the_clock_modules_own() -> None:
+    """The proof module spells the kinds itself because it must not import the clock module.
+
+    The set here must be exactly the kinds the clock module's source writes. A
+    clock kind added there fails this test until it is placed in
+    ``CLOCK_SOURCE_KINDS`` on purpose, with a decision on what it is held to.
+    """
+
+    clock = importlib.import_module("fisheye.shared.acquisition_frame_clock")
+    # The clock module names the external kind (#696); the two are one string.
     assert clock.EXTERNAL_FRAME_TABLE_SOURCE_KIND == CLOCK_SOURCE_KIND_EXTERNAL_PRODUCER_FRAME_TABLE
+    written = _clock_module_source_kinds()
+    assert len(written) >= 3, written
+    assert written == set(CLOCK_SOURCE_KINDS)
+    assert {SEALED_ROUTE_CLOCK_KIND, "recording_frame_index_parquet", EXTERNAL_CLOCK_KIND} == set(
+        CLOCK_SOURCE_KINDS)
+
+
+def test_a_frame_table_that_is_a_link_to_the_video_is_refused(tmp_path: Path) -> None:
+    """The record compares the two paths as text; the reader compares the files they resolve to."""
+
+    made = _recording(tmp_path)
+    table = made.recording / FRAME_TABLE
+    table.unlink()
+    table.symlink_to(made.recording / VIDEO)
+    with pytest.raises(AcquisitionFrameCountProofError, match="resolves to the video itself"):
+        _require(made)
+
+
+def test_a_count_has_no_upper_bound() -> None:
+    """Stated, not a defect: any whole number of at least 1 is a valid count, 2**63 included."""
+
+    built = acquisition_frame_count_proof_record(
+        source_total_frames=2**63, container_frame_count=2**63, frame_table_row_count=2**63,
+        frame_record_ref="/analysis/acquisition_camera_frames/cam@acquisition_camera_frame",
+        frame_record_sha256="a" * 64,
+        source_video_locator={"kind": "recording_relative", "relative_path": "video/full.mp4"},
+        source_video_fingerprint={"strategy": "stat_v1", "value": "b" * 64},
+        source_video_sha256="c" * 64,
+        container_frame_count_method=CONTAINER_FRAME_COUNT_FFPROBE_STREAM_NB_FRAMES,
+        frame_table_relative_path="video/full_meta.csv", frame_table_sha256="d" * 64,
+    )
+    assert built["source_total_frames"] == 2**63
 
 
 # One fact, one form: what a version 1 record may hold.

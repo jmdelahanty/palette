@@ -71,7 +71,11 @@ required=True)``) and passes three values from it:
 - ``clock_row_count`` (required): the resolved clock's ``row_count``. The
   reader refuses unless it equals ``frame_table.row_count``.
 - ``clock_source_kind`` (required): the published clock record's
-  ``source.kind``. It decides whether the next value may be left out.
+  ``source.kind``, read from the resolved record and never typed by hand. It
+  must be one of the kinds the clock module writes (``CLOCK_SOURCE_KINDS``);
+  any other string, a near-miss spelling included, is refused, so a kind this
+  module does not know cannot quietly get the weaker check. It decides
+  whether the next value may be left out.
 - ``clock_frame_table_sha256``: the SHA-256 of the file the clock was built
   from. When given, the reader refuses unless it equals
   ``frame_table.sha256``. A clock built by the sealed-route loaders describes
@@ -180,12 +184,23 @@ SUPPORTED_DECLARED_FRAME_COUNT_PROOFS = frozenset(
 CONTAINER_FRAME_COUNT_FFPROBE_STREAM_NB_FRAMES = "ffprobe_stream_nb_frames"
 CONTAINER_FRAME_COUNT_METHODS = frozenset({CONTAINER_FRAME_COUNT_FFPROBE_STREAM_NB_FRAMES})
 
-# The ``source.kind`` of a clock built from an external producer's frame table.
-# The value is ``EXTERNAL_FRAME_TABLE_SOURCE_KIND`` of
-# ``fisheye.shared.acquisition_frame_clock`` (#696). It is spelled here rather
-# than imported because this module must not import the clock module; a test
-# holds the two equal.
+# The ``source.kind`` values a published frame clock can carry, as
+# ``fisheye.shared.acquisition_frame_clock`` writes them: the two sealed-route
+# loaders, and (#696, ``EXTERNAL_FRAME_TABLE_SOURCE_KIND``) a clock built from
+# an external producer's frame table. They are spelled here rather than
+# imported because this module must not import the clock module; a test holds
+# this set equal to the kinds the clock module's source writes, so a new clock
+# kind fails that test until it is placed here on purpose.
+CLOCK_SOURCE_KIND_ORANGE_CAMERA_METADATA_CSV = "orange_camera_metadata_csv"
+CLOCK_SOURCE_KIND_RECORDING_FRAME_INDEX_PARQUET = "recording_frame_index_parquet"
 CLOCK_SOURCE_KIND_EXTERNAL_PRODUCER_FRAME_TABLE = "external_producer_frame_table_csv"
+CLOCK_SOURCE_KINDS = frozenset(
+    {
+        CLOCK_SOURCE_KIND_ORANGE_CAMERA_METADATA_CSV,
+        CLOCK_SOURCE_KIND_RECORDING_FRAME_INDEX_PARQUET,
+        CLOCK_SOURCE_KIND_EXTERNAL_PRODUCER_FRAME_TABLE,
+    }
+)
 # Which cross-check against the published clock the reader applied.
 CLOCK_CROSS_CHECK_ROW_COUNT_ONLY = "row_count_only"
 CLOCK_CROSS_CHECK_ROW_COUNT_AND_FRAME_TABLE_SHA256 = "row_count_and_frame_table_sha256"
@@ -526,6 +541,12 @@ def require_declared_frame_count_proof(
             "clock_source_kind must be the published frame clock record's "
             f"source.kind as a non-empty str, not {clock_source_kind!r}."
         )
+    if clock_source_kind not in CLOCK_SOURCE_KINDS:
+        raise AcquisitionFrameCountProofError(
+            f"acquisition_frame_count_proof: the recording's published frame clock has "
+            f"source kind {clock_source_kind!r}, which is not one this check knows "
+            f"({sorted(CLOCK_SOURCE_KINDS)}); what it may be held against is not decided."
+        )
     if clock_frame_table_sha256 is not None and not isinstance(clock_frame_table_sha256, str):
         raise TypeError(
             "clock_frame_table_sha256 must be a SHA-256 hex string or None, not "
@@ -576,6 +597,16 @@ def require_declared_frame_count_proof(
         raise AcquisitionFrameCountProofError(
             f"{where}: the frame table is not a file inside the recording: {relative}"
         )
+    # The record's own content check compares the two paths as text; a link
+    # from the table's path to the video is the same file under another name.
+    video_relative = video_locator.get("relative_path")
+    if isinstance(video_relative, str) and video_relative:
+        video_path = (recording / video_relative).resolve()
+        if video_path == table_path:
+            raise AcquisitionFrameCountProofError(
+                f"{where}: the frame table {relative} resolves to the video itself "
+                f"({video_relative}); the frame table is another file."
+            )
     declared = table["sha256"]
     actual = _sha256_file(table_path)
     if actual != declared:
@@ -622,7 +653,10 @@ __all__ = [
     "AcquisitionFrameCountProofError",
     "CLOCK_CROSS_CHECK_ROW_COUNT_AND_FRAME_TABLE_SHA256",
     "CLOCK_CROSS_CHECK_ROW_COUNT_ONLY",
+    "CLOCK_SOURCE_KINDS",
     "CLOCK_SOURCE_KIND_EXTERNAL_PRODUCER_FRAME_TABLE",
+    "CLOCK_SOURCE_KIND_ORANGE_CAMERA_METADATA_CSV",
+    "CLOCK_SOURCE_KIND_RECORDING_FRAME_INDEX_PARQUET",
     "CONTAINER_FRAME_COUNT_FFPROBE_STREAM_NB_FRAMES",
     "CONTAINER_FRAME_COUNT_METHODS",
     "PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS",
