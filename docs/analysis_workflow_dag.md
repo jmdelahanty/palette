@@ -505,7 +505,11 @@ when:
   required gate a subject-shape run that is not bundle-sourced seals no refined
   run and is refused too. The eye-angle writer makes the same comparison at
   apply time; this refuses before a job is submitted. A stage with no persisted
-  run yet is computed from the selected masks and is not compared.
+  run yet is computed from the selected masks and is not compared. The planning
+  check compares what each run declares and reads no array data. A run whose
+  declarations match but whose content does not is refused by the eye-angle
+  writer's own admission, which validates the quality record against the live
+  run, row identity by value and the dense-mask digests.
 
 `--force-stage` does not bypass these refusals. An existing eye-angle run is
 reused only when it has the declared method version, for v7 read the planned
