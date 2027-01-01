@@ -194,12 +194,17 @@ def test_an_approval_written_by_another_process_during_the_session_is_seen_and_k
     _approve(box_store)  # another handle, as the acceptance step would
     run = zarr.open_group(str(box_store), mode="r+", use_consolidated=False)[f"refined_detect_runs/{RUN}"]
     run.attrs["detect_review_box_binding"] = {"written": "at acceptance"}
+    run.attrs["operations"] = ["from_scratch_start"]
     result = backend.apply_detection_collection(session, position=_position(session, 0), detections=MOVED)
     assert result["review_reopened"]["approved_by"] == "acceptor"
     assert _status(box_store)["state"] == "needs_review"
     # What acceptance wrote beside the status is neither dropped nor edited.
     stored = zarr.open_group(str(box_store), mode="r", use_consolidated=False)[f"refined_detect_runs/{RUN}"]
     assert stored.attrs["detect_review_box_binding"] == {"written": "at acceptance"}
+    # The run's operations list is left as it was: the from-scratch box check
+    # requires it to be exactly what the start wrote, so an edited run can be
+    # approved again.
+    assert stored.attrs["operations"] == ["from_scratch_start"]
 
 
 def test_an_unknown_negative_reason_is_refused_before_anything_changes(box_store):
