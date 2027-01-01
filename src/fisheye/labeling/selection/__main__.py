@@ -101,6 +101,10 @@ ROWS_LEFT_OUT_REASON = (
     "their crop pixels have no named format, so the model's result for them was discarded "
     "and a mask drawn on them could not be exported"
 )
+# For a run that was never seeded: there is no model result to speak of.
+ROWS_LEFT_OUT_NOT_SEEDED_REASON = (
+    "their crop pixels have no named format, so a mask drawn on them could not be exported"
+)
 
 
 def _plan_masks(args: argparse.Namespace) -> int:
@@ -123,22 +127,25 @@ def _plan_masks(args: argparse.Namespace) -> int:
     record = plan_mask_selection(source, policy)
     selected_rows = [int(row["source_row"]) for row in record["rows"]]
     rows_left_out: list[int] = []
+    rows_left_out_reason: str | None = None
     if tasks_output is not None:
-        from fisheye.segmentation.subject_mask_seed_validation import (
-            rows_without_named_crop_pixels,
-            seed_rows_without_named_crop_pixels,
-        )
+        from fisheye.shared.subject_mask_seed_validity import mask_rows_no_task_offers
         from fisheye.shared.zarr_helpers import open_zarr_group_direct
 
         root = open_zarr_group_direct(str(record["source"]["path"]), mode="r")
-        # With an editable run, the seed it was made from; without one, the
-        # selected subject run itself, which is the seed when the store was seeded.
-        unnamed = set(
-            rows_without_named_crop_pixels(root, args.refined_run)
-            if args.refined_run
-            else seed_rows_without_named_crop_pixels(root, str(record["source"]["subject_run"]))
+        # The rows no task offers, seeded or not: the one answer the labeling review
+        # coverage also uses. The editable run when it is named and in the store, else
+        # the selected subject run. A refusal (a run whose masks could not be exported)
+        # is raised as it is.
+        not_offered = mask_rows_no_task_offers(
+            root, refined_run=args.refined_run, subject_run=str(record["source"]["subject_run"]))
+        left_out = set(not_offered.rows)
+        rows_left_out = [row for row in selected_rows if row in left_out]
+        by_seed = set(not_offered.named_by_seed)
+        rows_left_out_reason = (
+            ROWS_LEFT_OUT_REASON if any(row in by_seed for row in rows_left_out)
+            else ROWS_LEFT_OUT_NOT_SEEDED_REASON
         )
-        rows_left_out = [row for row in selected_rows if row in unnamed]
     empty_seed_rows = None
     if args.split_empty_seed:
         if tasks_output is None or not args.refined_run:
@@ -159,7 +166,7 @@ def _plan_masks(args: argparse.Namespace) -> int:
             empty_seed_rows=empty_seed_rows,
             empty_seed_priority=args.empty_seed_priority,
             rows_left_out=rows_left_out,
-            rows_left_out_reason=ROWS_LEFT_OUT_REASON if rows_left_out else None,
+            rows_left_out_reason=rows_left_out_reason if rows_left_out else None,
             assignees=(
                 [name.strip() for name in args.assignees.split(",") if name.strip()]
                 if args.assignees

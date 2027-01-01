@@ -1281,6 +1281,87 @@ def refined_run_rows_excluded_for_unnamed_crop_pixels(
     )
 
 
+@dataclass(frozen=True)
+class MaskRowsNoTaskOffers:
+    """The rows of a mask run that no labeling task offers, and what named each of them.
+
+    ``rows`` is the union, sorted. ``named_by_seed`` are the rows a seed of
+    the run wrote as having no named crop pixels; ``excluded_by_crop_run``
+    the rows the run's crop run excludes for unnamed pixels now. ``run`` is
+    the run that was asked (``stage/name``), ``None`` when neither run named
+    is in the store.
+    """
+
+    rows: tuple[int, ...]
+    named_by_seed: tuple[int, ...]
+    excluded_by_crop_run: tuple[int, ...]
+    run: Optional[str] = None
+
+
+def mask_rows_no_task_offers(
+    root: Any, *, refined_run: Optional[str] = None, subject_run: Optional[str] = None,
+) -> MaskRowsNoTaskOffers:
+    """The rows of a mask run that are in no labeling task: their crop pixels have no named format.
+
+    One answer for the two readers that must agree: the mask task planner
+    (which leaves these rows out of every task) and the labeling review
+    coverage (which does not wait for them). A mask drawn on such a row is
+    not valid for training (:func:`refined_run_row_validity`) and is left out
+    of the merged export, so offering the row to a labeler is wasted work and
+    waiting for it would keep a run from ever being approved.
+
+    ``root`` is the store's open root group. The run asked is
+    ``refined_subject_masks_runs/<refined_run>`` when it is named and in the
+    store, else ``subject_mask_runs/<subject_run>`` when that is; with neither
+    there, no row. The rows are the union of
+
+    - the rows :func:`rows_excluded_for_unnamed_crop_pixels` excludes for the
+      run (from its crop run; the exclusion row validity and the export
+      apply), and
+    - the rows a seed of the run wrote as ``crop_pixels_not_named`` (the run
+      itself when it is a seed storing its reasons, else the seeds a refined
+      run was made from).
+
+    For a run made from a seed the exclusion already holds the two to each
+    other (or refuses the run), so they are the same rows; for a run that was
+    never seeded only the crop run can name a row. The union is taken so that
+    no reading can offer a row either source names.
+
+    Reads only, nothing cached: the crop run's evidence can change between
+    two calls. Whatever the exclusion refuses is raised as it is
+    (``SeedValidityError``): a run whose excluded rows cannot be told from
+    the others is one whose masks cannot be exported, and no task should be
+    planned for it until that is repaired.
+    """
+
+    for stage, name in (("refined_subject_masks_runs", refined_run), ("subject_mask_runs", subject_run)):
+        if not name:
+            continue
+        try:
+            group = root[stage][str(name)]
+        except KeyError:
+            continue
+        label = f"{stage}/{name}"
+        if "masks_roi" in group:
+            rows = int(group["masks_roi"].shape[0])
+        elif "source_crop_row_ids" in group:
+            rows = int(group["source_crop_row_ids"].shape[0])
+        else:
+            raise SeedValidityError(f"{label} has neither masks_roi nor source_crop_row_ids to count rows")
+        labels = [str(item) for item in group.attrs.get("mask_labels") or []]
+        exclusion = rows_excluded_for_unnamed_crop_pixels(
+            group, stage_group=stage, mask_labels=labels, rows=rows, label=label)
+        _seeds, by_seed, _unread = _seed_rows_without_named_crop_pixels(
+            group, stage_group=stage, rows=rows, label=label)
+        seed_rows = tuple(int(row) for row in np.flatnonzero(by_seed))
+        crop_rows = tuple(int(row) for row in np.flatnonzero(exclusion.excluded_rows))
+        return MaskRowsNoTaskOffers(
+            rows=tuple(sorted(set(seed_rows) | set(crop_rows))),
+            named_by_seed=seed_rows, excluded_by_crop_run=crop_rows, run=label,
+        )
+    return MaskRowsNoTaskOffers(rows=(), named_by_seed=(), excluded_by_crop_run=())
+
+
 def refined_run_row_validity(
     store_or_root: Any,
     refined_run: str | None = None,
@@ -1773,6 +1854,8 @@ __all__ = [
     "TrainingRowValidity",
     "UNNAMED_CROP_ROWS_EXCLUDED_RULE",
     "UnnamedCropRowExclusion",
+    "MaskRowsNoTaskOffers",
+    "mask_rows_no_task_offers",
     "exclude_rows_without_named_crop_pixels",
     "refined_run_rows_excluded_for_unnamed_crop_pixels",
     "rows_excluded_for_unnamed_crop_pixels",
