@@ -1247,3 +1247,85 @@ def test_the_mask_task_planner_treats_a_seeded_run_and_a_run_without_excluded_ro
     assert summary["rows_without_named_crop_pixels"] == []
     assert sorted(row for task in tasks for row in task["scope"]["target_roi_indices"]) == list(range(ROWS))
     assert all("no named format" not in (task.get("notes") or "") for task in tasks)
+
+
+# --- what changes for stores that already have excluded rows (for the PR description) ------
+
+
+def test_a_selection_recorded_before_the_rows_were_left_out_does_not_reproduce(tmp_path: Path) -> None:
+    """On a store with excluded rows the recorded selection moves: its rows, its digest and its splits.
+
+    Before this change the export recorded every row of the run ([0..4]) with
+    the split of five rows. Now it records the rows that remain ([0, 2, 4])
+    with the split of three rows, so the digest differs and a remaining row
+    can be in another split. A selection receipt recorded earlier for such a
+    store is not reproduced by a new export.
+    """
+
+    from fisheye.shared.training_selection_digest import training_selection_digest
+    from fisheye.shared.training_zarr_helpers import make_split_indices
+
+    store = _reviewed_hybrid(tmp_path)
+    out = tmp_path / "out.zarr"
+    mask_export.export_merged_subject_mask_training_zarr(
+        store, out, run_name="export_run", source_stage_group="refined_subject_masks_runs", subject_run=RUN,
+        subject_label_schema="subject_v1_lr", record_source_selection=True,
+    )
+    (selection,) = _training_export(out)[EXPORT_SOURCE_DIGESTS_KEY]
+    (now,) = selection["coverage"]["runs"]
+    assert now["rows"] == NAMED
+
+    # What the export recorded before: every row, split as five rows with the same ratios and seed.
+    train, val, test = make_split_indices(ROWS, train_ratio=0.8, val_ratio=0.2, test_ratio=0.0, seed=123)
+    before_splits = {name: sorted(int(row) for row in rows)
+                     for name, rows in (("train", train), ("val", val), ("test", test)) if len(rows)}
+    before = training_selection_digest(
+        store, dataset_id="rec_seed", target_label_schema_id="subject_v1_lr",
+        runs=[{"refined_run": RUN, "rows": list(range(ROWS)), "splits": before_splits}])
+    assert before["tree_sha256"] != selection["tree_sha256"]
+    split_before = {row: name for name, rows in before_splits.items() for row in rows}
+    split_now = {row: name for name, rows in now["splits"].items() for row in rows}
+    moved = {row: (split_before[row], split_now[row]) for row in NAMED if split_before[row] != split_now[row]}
+    assert moved == {2: ("train", "val")}
+
+
+def test_the_seed_method_that_is_refused_is_exactly_v4_and_a_later_method_is_not(tmp_path: Path) -> None:
+    """The refusals for a seed-made run test the method name ``promptable_subject_mask_seed_v4``.
+
+    A seed written under a later method name (a v5) is not recognised by that
+    test until the constant is updated: with a crop run the reader refuses it
+    is treated like a run that is not from such a seed (not judged, exported)
+    instead of being refused. The check against the seed's own unnamed rows
+    does not test the method, so it still applies.
+    """
+
+    assert sv.SEED_METHOD_NAMED_BY_ROW == "promptable_subject_mask_seed_v4"
+    later = "promptable_subject_mask_seed_v5"
+    store = _reviewed_hybrid(tmp_path)
+    root = _open(store, "r+")
+    root["subject_mask_runs/seed_001"].attrs["method"] = later
+    editable = root[REFINED]
+    record = dict(editable.attrs["seed_validity"])
+    record["source_method"] = later
+    editable.attrs["seed_validity"] = record
+    if editable.attrs.get("source_subject_mask_method") == sv.SEED_METHOD_NAMED_BY_ROW:
+        editable.attrs["source_subject_mask_method"] = later
+    for name in LABELS_LR:
+        try:
+            provenance = root[f"{REFINED}/components/{name}/provenance"]
+        except KeyError:
+            continue
+        if provenance.attrs.get("source_method") == sv.SEED_METHOD_NAMED_BY_ROW:
+            provenance.attrs["source_method"] = later
+    assert not sv._made_from_a_seed_named_by_row(_open(store)[REFINED], LABELS_LR)
+    # Judged: the fallback rows are excluded whatever the method is called.
+    assert not sv.refined_run_row_validity(store, RUN)[UNNAMED].any()
+    # The crop run is refused by the reader: a v4 run would be refused, this one is "not judged".
+    reason = _refuse(store, CROP, "run_manifest of another schema")
+    exclusion = sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, RUN)
+    assert (exclusion.excluded_row_count, exclusion.not_judged_reason) == (0, reason)
+    # The crop run loses a piece of evidence instead: the seed's own record still stops it.
+    del _open(store, "r+")[CROP].attrs["run_manifest"]
+    _lose_pixel_verification(_open(store, "r+")[CROP])
+    with pytest.raises(sv.SeedValidityError, match="changed since the seed was written"):
+        sv.refined_run_row_validity(store, RUN)
