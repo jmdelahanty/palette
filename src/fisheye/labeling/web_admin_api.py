@@ -573,10 +573,7 @@ def register_admin_api_routes(app: Flask, state: Any) -> None:
             from fisheye.labeling.tail_successor_lineage import (
                 newer_version_of,
             )
-            from fisheye.labeling.web_keypoint_review_reopen import (
-                points_differ,
-                reopen_keypoint_review_after_edit,
-            )
+            from fisheye.labeling.web_keypoint_review_reopen import reopen_after_admin_correction
 
             # Same lock as keypoint checkpoint Apply: rows share chunks/shards.
             with archive_metadata_publication_lock(zarr_path):
@@ -607,16 +604,18 @@ def register_admin_api_routes(app: Flask, state: Any) -> None:
                 before = dict(backend_module.load_roi_payload(review_session, position=0))
                 before_points = before.get("points") if isinstance(before.get("points"), list) else []
                 # Before the write, as in checkpoint Apply: a correction that
-                # changes the row withdraws a standing approval of the version.
-                review_reopened = reopen_keypoint_review_after_edit(
+                # changes the row's stored state withdraws a standing approval
+                # of the version. The correction is run without writing first,
+                # so one the writer refuses raises here and reopens nothing.
+                review_reopened = reopen_after_admin_correction(
                     state.store,
                     SimpleNamespace(
                         task_id=task_id, recording_id=str(task.get("recording_id") or ""),
                         user=str(user or ""), review_session=review_session,
                     ),
                     backend_module,
-                    changed_rows=[roi_idx] if points_differ(before_points, points) else [],
-                    source="admin correction",
+                    roi_idx=roi_idx,
+                    points=points,
                     user=str(user or ""),
                 )
                 result = backend_module.save_roi_correction(

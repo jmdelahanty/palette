@@ -278,3 +278,124 @@ def test_the_real_backend_on_a_real_store(tmp_path):
         np.testing.assert_allclose(np.asarray(stored["keypoints_roi"][roi, 0]), points[0])
     finally:
         store.close()
+
+
+# --- the admin correction, through its route, on a real store ---------------------
+
+
+def _admin_store(tmp_path):
+    """A mask-derived keypoint version with one task, completed, and the run approved."""
+
+    scratch = tmp_path / "scratch"; scratch.mkdir()
+    path = build_native_store(tmp_path / "review.zarr", with_pose=False)
+    result = native.generate_native_mask_review(
+        archive=path, version="v1", scratch_root=scratch, mask_run="masks", head_source="masks", apply=True)
+    pose_rel = result["paths"]["pose_edit"]
+    store = LabelingStore(tmp_path / "labeling.sqlite")
+    store.initialize()
+    store.upsert_labeling_user(user_id="alice", status="active")
+    store.assign_recording(recording_id="native", assignee_user="alice", assigned_by="alice")
+    task = next(t for t in result["tasks"] if t["workflow_kind"] == "keypoints")
+    store.upsert_task(**{**task, "state": "complete"}, actor_user="alice")
+    return path, pose_rel, store, task
+
+
+def _approve_run(path, pose_rel):
+    session = backend.resolve_review_session(str(path), refined_run=pose_rel.split("/")[-1], include_all=True)
+    backend.apply_review_status(
+        session, state="approved", method="manual", intended_use="training", reviewer="alice")
+
+
+def _stored_status(path, pose_rel):
+    return dict(zarr.open_group(str(path), mode="r", use_consolidated=False)[pose_rel].attrs[
+        "keypoint_review_status"])
+
+
+def _correct(base, task, roi, points):
+    from tests.unit.fisheye.test_labeling_web_routes import _json_request
+
+    return _json_request(
+        base, "/api/admin/keypoint-corrections", method="POST",
+        payload={"task_id": task["task_id"], "roi_idx": roi, "points": points},
+    )
+
+
+def _full_points(path, pose_rel, roi):
+    """The row's points with the fin points, which a masks-head version leaves unplaced, placed."""
+
+    points = np.asarray(
+        zarr.open_group(str(path), mode="r", use_consolidated=False)[pose_rel]["keypoints_roi"][roi],
+        dtype=np.float64).copy()
+    unplaced = ~np.isfinite(points).all(axis=1)
+    points[unplaced] = [[10.0 + 3 * index, 12.0] for index in range(int(unplaced.sum()))]
+    return points
+
+
+def test_an_admin_correction_the_writer_refuses_leaves_the_approval_as_it_was(tmp_path):
+    """It used to reopen first: the refused correction left the run at needs review with nothing written."""
+    from tests.unit.fisheye.test_labeling_web_routes import _running_server
+
+    path, pose_rel, store, task = _admin_store(tmp_path)
+    try:
+        _approve_run(path, pose_rel)
+        approved = _stored_status(path, pose_rel)
+        roi = 0
+        incomplete = _full_points(path, pose_rel, roi).tolist()
+        incomplete[0] = [None, None]
+        wrong_shape = _full_points(path, pose_rel, roi).tolist()[:-1]
+        with _running_server(store, user="admin", admin_users=("admin",)) as base:
+            for points in (incomplete, wrong_shape):
+                status, out = _correct(base, task, roi, points)
+                assert status == 400, out
+                assert _stored_status(path, pose_rel) == approved
+        assert store.list_events(task_id=task["task_id"], event_type="keypoint_review_reopened_by_edit") == []
+        assert store.list_events(task_id=task["task_id"], event_type="admin_save_keypoint_correction") == []
+    finally:
+        store.close()
+
+
+def test_an_admin_correction_reopens_on_any_change_of_the_stored_row_not_only_of_the_points(tmp_path):
+    """The same points saved on a row nobody saved by hand change what is stored for it."""
+    from tests.unit.fisheye.test_labeling_web_routes import _running_server
+
+    from fisheye.labeling.web_keypoint_checkpoints import _row_state_documents
+
+    path, pose_rel, store, task = _admin_store(tmp_path)
+    run_name = pose_rel.split("/")[-1]
+
+    def row_state(roi):
+        session = backend.resolve_review_session(str(path), refined_run=run_name, include_all=True)
+        return _row_state_documents(session, [roi])[roi]
+
+    try:
+        roi = 0
+        points = _full_points(path, pose_rel, roi).tolist()
+        with _running_server(store, user="admin", admin_users=("admin",)) as base:
+            # Not approved yet: the first correction writes the row and reopens nothing.
+            status, out = _correct(base, task, roi, points)
+            assert status == 200 and out["review_reopened"] is None, out
+            _approve_run(path, pose_rel)
+            approved = _stored_status(path, pose_rel)
+
+            # The same points again: the stored row does not change, and the approval stands.
+            before = row_state(roi)
+            status, out = _correct(base, task, roi, points)
+            assert status == 200 and out["review_reopened"] is None, out
+            assert row_state(roi) == before and _stored_status(path, pose_rel) == approved
+
+            # Another row, never saved by hand, given exactly the points it holds where they
+            # are placed: the points of the placed keypoints are identical, the stored row is not.
+            other = 1
+            same = _full_points(path, pose_rel, other).tolist()
+            before = row_state(other)
+            status, out = _correct(base, task, other, same)
+            assert status == 200, out
+            assert row_state(other) != before
+            assert out["review_reopened"]["run_state_before"] == "approved"
+            assert out["review_reopened"]["changed_rows"] == [other]
+        status_now = _stored_status(path, pose_rel)
+        assert (status_now["state"], status_now["method"]) == ("needs_review", REOPENED_METHOD)
+        (event,) = store.list_events(task_id=task["task_id"], event_type="keypoint_review_reopened_by_edit")
+        assert event["before"]["keypoint_review_status"] == approved
+    finally:
+        store.close()

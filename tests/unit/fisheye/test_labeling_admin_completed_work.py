@@ -310,6 +310,16 @@ def test_admin_keypoint_correction_uses_task_scope_and_records_audit(
         apply_review_status=apply_review_status,
         require_keypoint_review_state=lambda state: state,
     )
+    # The stand-in session has no row arrays to run the correction against
+    # without writing; whether a correction changes the row is tested on a
+    # real store in test_keypoint_edit_reopens_review.py.
+    from fisheye.labeling import web_keypoint_review_reopen
+
+    def correction_changes_row(_session, *, roi_idx, points):
+        calls.append(("dry_run", {"roi_idx": roi_idx, "points": points}))
+        return True
+
+    monkeypatch.setattr(web_keypoint_review_reopen, "correction_changes_row", correction_changes_row)
     store = LabelingStore(tmp_path / "labeling_work.sqlite")
     try:
         _completed_keypoint_task(store, zarr_path=archive)
@@ -359,14 +369,16 @@ def test_admin_keypoint_correction_uses_task_scope_and_records_audit(
             },
         )
         assert calls[1] == ("load", 0)
-        # The correction changes the row of an approved version: its review is
-        # set back to needs review before the row is written.
-        assert calls[2] == ("review", {
+        # The correction is run without writing first, then, because it changes
+        # the row of an approved version, the review is set back to needs
+        # review before the row is written.
+        assert calls[2] == ("dry_run", {"roi_idx": 7, "points": corrected_points})
+        assert calls[3] == ("review", {
             "state": "needs_review", "method": "reopened_by_keypoint_edit", "intended_use": "training",
             "reviewer": "admin",
             "notes": "keypoint edit applied after approval (admin correction, 1 row(s) changed)",
         })
-        assert calls[3] == (
+        assert calls[4] == (
             "save",
             {"position": 0, "points": corrected_points},
         )
@@ -382,6 +394,13 @@ def test_admin_keypoint_correction_uses_task_scope_and_records_audit(
         assert correction_events[0]["user"] == "admin"
         assert correction_events[0]["target"]["roi_idx"] == 7
         assert correction_events[0]["after"]["review_reopened"]["state"] == "needs_review"
+        # The status that was withdrawn is kept whole in the store.
+        (reopened,) = store.list_events(task_id="task-a", event_type="keypoint_review_reopened_by_edit")
+        assert reopened["before"]["keypoint_review_status"] == {
+            "state": "approved", "intended_use": "training", "reviewer": "alice",
+            "timestamp_utc": "2026-12-22T05:57:30+00:00",
+        }
+        assert reopened["target"] == {"refined_run": "refined-a", "source": "admin correction"}
         assert store.count_admin_correction_events("task-a") == 1
     finally:
         store.close()
