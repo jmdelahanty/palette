@@ -2097,8 +2097,7 @@ def _make_handler(state: ServerState):
                             ],
                         },
                         before={
-                            "row_idx": before.get("row_idx"),
-                            "frame_idx": before.get("frame_idx"),
+                            "row_idx": before.get("row_idx"), "frame_idx": before.get("frame_idx"),
                             "bbox_norm": before.get("bbox_norm"),
                             "detections": before.get("detections"),
                             "status": before.get("status"),
@@ -2111,6 +2110,7 @@ def _make_handler(state: ServerState):
                             "updated": result.get("updated"),
                             "removed": result.get("removed"),
                             "status": result.get("status"),
+                            "review_reopened": result.get("review_reopened"),
                         },
                     )
                     _refresh_registry_for_scope(
