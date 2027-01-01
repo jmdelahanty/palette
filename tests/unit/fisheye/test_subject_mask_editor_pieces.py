@@ -28,7 +28,7 @@ function getNode(id){if(!nodes.has(id))nodes.set(id,Object.assign(surface(),{inn
   disabled:false,dataset:{},classes:new Set(),classList:{toggle(c,on){const n=nodes.get(id);(on===undefined?!n.classes.has(c):on)?n.classes.add(c):n.classes.delete(c);}}}));return nodes.get(id);}
 const input=JSON.parse(fs.readFileSync(0,"utf8"));
 const [h,w]=input.shape;
-let response={ok:true,roi_idx:0,frame_idx:0,mask_area_px:0,
+let response={ok:true,roi_idx:0,frame_idx:0,mask_area_px:0,max_pieces:input.max_pieces,
   roi_image:{shape:[h,w],pixels:Buffer.alloc(h*w,70).toString("base64")},
   mask:{shape:[h,w],pixels:Buffer.from(input.mask).toString("base64")},
   state:input.state||{position:0,total:1,component_review_completion_guard:{ready:true}}};
@@ -81,9 +81,10 @@ def _node():
     return node
 
 
-def _run(mask: np.ndarray, steps, pure=None, state=None, confirm=True):
+def _run(mask: np.ndarray, steps, pure=None, state=None, confirm=True, max_pieces=None):
     payload = {"shape": list(mask.shape), "mask": mask.astype(np.uint8).ravel().tolist(),
-               "steps": steps, "pure": pure, "state": state, "confirm": confirm}
+               "steps": steps, "pure": pure, "state": state, "confirm": confirm,
+               "max_pieces": max_pieces}
     result = subprocess.run(
         [_node(), "-e", HARNESS, str(SCRIPT)], input=json.dumps(payload),
         capture_output=True, text=True, timeout=60,
@@ -137,6 +138,43 @@ def test_stray_pixel_is_reported_removed_and_undone():
     assert out["removed"]["undoDisabled"] is False
     np.testing.assert_array_equal(_as_mask(out["undone"]["mask"], mask.shape), mask)
     assert out["undone"]["undoDisabled"] is True
+
+
+def test_a_two_piece_limit_keeps_both_eyes_and_removes_only_the_rest():
+    """A mask that holds both eyes: the second eye is not a stray piece."""
+    mask = np.zeros((40, 50), np.uint8)
+    mask[10:16, 10:16] = 1  # 36 px eye
+    mask[10:15, 30:35] = 1  # 25 px eye
+    two = _run(mask, [{"name": "loaded"}, {"name": "r", "press": {"key": "r"}}], max_pieces=2)
+    assert two["loaded"]["pieces"] == "Mask is 2 pieces." and two["loaded"]["warn"] is False
+    assert two["loaded"]["removeDisabled"] is True
+    np.testing.assert_array_equal(_as_mask(two["r"]["mask"], mask.shape), mask)
+    assert two["r"]["status"] == "No stray pieces to remove."
+
+    extra = mask.copy(); extra[30:32, 20:22] = 1; extra[38, 48] = 1
+    out = _run(extra, [{"name": "loaded"}, {"name": "removed", "run": "removeStrayPiecesAction()"},
+                       {"name": "undone", "run": "undoBulkEdit()"}], max_pieces=2)
+    assert out["loaded"]["warn"] is True
+    assert out["loaded"]["pieces"] == "2 stray pieces besides the 2 largest (4, 1 px), circled on the image."
+    np.testing.assert_array_equal(_as_mask(out["removed"]["mask"], mask.shape), mask)
+    assert out["removed"]["pieces"] == "Mask is 2 pieces." and out["removed"]["removeDisabled"] is True
+    np.testing.assert_array_equal(_as_mask(out["undone"]["mask"], mask.shape), extra)
+
+    # The same two eyes under the default one-piece limit: the smaller is stray, as before.
+    one = _run(mask, [{"name": "loaded"}, {"name": "r", "press": {"key": "r"}}])
+    assert one["loaded"]["pieces"] == "1 stray piece outside the main body (25 px), circled on the image."
+    bigger = mask.copy(); bigger[10:15, 30:35] = 0
+    np.testing.assert_array_equal(_as_mask(one["r"]["mask"], mask.shape), bigger)
+
+
+def test_equal_pieces_keep_the_earlier_one():
+    mask = np.zeros((20, 30), np.uint8)
+    mask[2:5, 2:5] = 1
+    mask[2:5, 10:13] = 1
+    mask[2:5, 20:23] = 1
+    out = _run(mask, [{"name": "removed", "run": "removeStrayPiecesAction()"}], max_pieces=2)
+    kept = mask.copy(); kept[2:5, 20:23] = 0
+    np.testing.assert_array_equal(_as_mask(out["removed"]["mask"], mask.shape), kept)
 
 
 def test_fill_holes_tool_fills_only_the_clicked_piece():

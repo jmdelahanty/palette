@@ -167,12 +167,27 @@
       return filled;
     }
 
-    // Keep only the largest piece. Returns the pixels removed.
-    function removeStrayPieces(values, width, height) {
+    // How many pieces this component may have: the server's QC limit for it
+    // (one for a body or a swim bladder, two for a mask that holds both eyes).
+    function maxPieces() {
+      return Math.max(1, Math.floor(Number(payload?.max_pieces) || 1));
+    }
+
+    // The ids of the `keep` largest pieces; equal sizes keep the earlier piece.
+    function keptPieces(info, keep) {
+      const ids = [];
+      for (let id = 1; id < info.sizes.length; id++) ids.push(id);
+      ids.sort((a, b) => info.sizes[b] - info.sizes[a] || a - b);
+      return new Set(ids.slice(0, keep));
+    }
+
+    // Keep only the `keep` largest pieces. Returns the pixels removed.
+    function removeStrayPieces(values, width, height, keep=maxPieces()) {
       const pieces = maskPieces(values, width, height);
+      const kept = keptPieces(pieces, keep);
       let removed = 0;
       for (let i = 0; i < values.length; i++) {
-        if (values[i] && pieces.labels[i] !== pieces.main) { values[i] = 0; removed += 1; }
+        if (values[i] && !kept.has(pieces.labels[i])) { values[i] = 0; removed += 1; }
       }
       return removed;
     }
@@ -302,17 +317,22 @@
       const button = document.getElementById("remove-stray-button");
       if (!target) return;
       const info = maskPieceInfo;
-      const stray = info ? info.count - (info.count > 0 ? 1 : 0) : 0;
+      const limit = maxPieces();
+      const stray = info ? Math.max(0, info.count - limit) : 0;
       if (button) button.disabled = stray <= 0;
-      if (!info || info.count <= 1) {
-        target.textContent = info && info.count === 1 ? "Mask is one piece." : "Mask is empty.";
+      if (!info || stray <= 0) {
+        const count = info ? info.count : 0;
+        target.textContent = count === 0 ? "Mask is empty."
+          : count === 1 ? "Mask is one piece." : "Mask is " + count + " pieces.";
         target.classList.toggle("warn", false);
         return;
       }
+      const kept = keptPieces(info, limit);
       const straySizes = [];
-      for (let id = 1; id < info.sizes.length; id++) if (id !== info.main) straySizes.push(info.sizes[id]);
+      for (let id = 1; id < info.sizes.length; id++) if (!kept.has(id)) straySizes.push(info.sizes[id]);
       straySizes.sort((a, b) => b - a);
-      target.textContent = stray + " stray piece" + (stray === 1 ? "" : "s") + " outside the main body ("
+      target.textContent = stray + " stray piece" + (stray === 1 ? "" : "s")
+        + (limit === 1 ? " outside the main body (" : " besides the " + limit + " largest (")
         + straySizes.slice(0, 5).join(", ") + (straySizes.length > 5 ? ", …" : "") + " px), circled on the image.";
       target.classList.toggle("warn", true);
     }
@@ -477,7 +497,7 @@
       let text = "Rotated " + Math.abs(angle) + "° " + (angle >= 0 ? "clockwise" : "counterclockwise")
         + " locally (area " + (change >= 0 ? "+" : "") + change.toFixed(1) + "%, " + pieces + " piece" + (pieces === 1 ? "" : "s") + ").";
       if (pieces > rotateSession.pieces) {
-        text += " The rotation split the mask: press R to remove stray pieces.";
+        text += pieces > maxPieces() ? " The rotation split the mask: press R to remove stray pieces." : " The rotation split the mask.";
       }
       setStatus(text + " Save to persist.", pieces > rotateSession.pieces);
     }
@@ -648,12 +668,13 @@
 
     function drawStrayPieceRings() {
       const info = maskPieceInfo;
-      if (!info || info.count <= 1) return;
+      if (!info || info.count <= maxPieces()) return;
+      const kept = keptPieces(info, maxPieces());
       ctx.save();
       ctx.strokeStyle = "#ff4fd8";
       ctx.lineWidth = 2;
       for (let id = 1; id < info.boxes.length; id++) {
-        if (id === info.main) continue;
+        if (kept.has(id)) continue;
         const box = info.boxes[id];
         const [cx, cy] = maskToCanvasPoint((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2);
         const [ex] = maskToCanvasPoint(box.x1 + 1, box.y1 + 1);
