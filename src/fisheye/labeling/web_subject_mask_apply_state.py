@@ -101,6 +101,7 @@ def classify_apply_checkpoints(runtime, checkpoints, *, apply_id, edit_revision,
     committed_rows: list[int] = []
     tail_border_actions: list[dict[str, object]] = []
     marked_absent: list[bool] = []
+    changed_rows: list[int] = []
     masks_array = runtime.refined.group["masks_roi"]
     tail_border.preflight_run(runtime)
     row_chunk: int | None = None
@@ -178,6 +179,8 @@ def classify_apply_checkpoints(runtime, checkpoints, *, apply_id, edit_revision,
         applied_rows.append(roi_idx)
         edited_stacks.append(edited_stack)
         marked_absent.append(absent_flag)
+        if not np.array_equal(before_mask, edited_mask):
+            changed_rows.append(roi_idx)
         before_area_total += int(before_mask.sum())
         after_area_total += int(edited_mask.sum())
     return SimpleNamespace(
@@ -193,6 +196,9 @@ def classify_apply_checkpoints(runtime, checkpoints, *, apply_id, edit_revision,
         tail_border_actions=tail_border_actions,
         # One flag per row of ``applied_rows``; ``None`` when no written row is marked.
         marked_absent=mask_absent.writer_flags(marked_absent),
+        # Rows of ``applied_rows`` whose pixels differ from the run's now; a re-saved identical mask is not one.
+        changed_rows=changed_rows,
+        review_reopened=None,  # set by the Apply route when this write reopens an approved review
     )
 
 

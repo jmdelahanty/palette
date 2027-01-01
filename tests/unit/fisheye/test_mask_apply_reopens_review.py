@@ -1,0 +1,191 @@
+"""An Apply that changes approved mask pixels sets the component's review back to needs_review.
+
+Through the editor's own save, Apply and review-status routes.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import zarr
+
+from fisheye.labeling import web
+from fisheye.labeling.web_subject_mask_deferred_review import REOPENED_METHOD, REVIEW_STATUS_EVENT
+from fisheye.tune import refined_subject_mask_review as review_mod
+from tests.unit.fisheye.test_labeling_web_routes import _running_server
+from tests.unit.fisheye.test_mask_tail_apply_refresh import browser_context, reviewed_archive  # noqa: F401
+from tests.unit.fisheye.test_web_mask_tail_apply_integration import request
+
+USER = "reviewer"
+COMPONENT = "subject_body"
+
+
+class Editor:
+    def __init__(self, base, store, task_id):
+        self.base, self.store, self.task_id = base, store, task_id
+        self.session = store.create_session(task_id=task_id, user=USER)
+        self.route = f"/api/sessions/{self.session.session_id}/subject-mask"
+
+    def state(self):
+        status, out = request(self.base, self.route + "/state")
+        assert status == 200, out
+        return out["state"]
+
+    def save(self, roi, mask):
+        status, nav = request(self.base, self.route + "/nav", {"roi_idx": roi})
+        assert status == 200, nav
+        status, out = request(self.base, self.route + "/save", {
+            "mask": web._raw_array_payload(mask), "target_token": nav["state"]["target_token"], "advance": False})
+        assert status == 200, out
+
+    def apply(self, apply_id):
+        return request(self.base, self.route + "/apply", {"apply_id": apply_id, "target_token": self.state()["target_token"]})
+
+    def review(self, state):
+        return request(self.base, self.route + "/review-status", {"state": state, "target_token": self.state()["target_token"]})
+
+
+@pytest.fixture
+def served(reviewed_archive, tmp_path):
+    path, root, initial = reviewed_archive
+    store, _runtime = browser_context(reviewed_archive, tmp_path)
+    store.upsert_labeling_user(user_id=USER, status="active")
+    run_path = initial["paths"]["mask_edit"]
+    try:
+        with _running_server(store, user=USER) as base:
+            yield path, store, base, run_path
+    finally:
+        store.close()
+
+
+def _run(path, run_path):
+    return zarr.open_group(str(path), mode="r", use_consolidated=False)[run_path]
+
+
+def _review(path, run_path):
+    attrs = _run(path, run_path).attrs
+    return dict((attrs.get("component_review_statuses") or {}).get(COMPONENT) or {}), dict(
+        attrs.get("refined_subject_mask_review_status") or {})
+
+
+def _edited(path, run_path, roi, rows, cols):
+    mask = np.asarray(_run(path, run_path)["masks_roi"][roi, 0]).copy()
+    mask[rows, cols] = 1 - mask[rows, cols]
+    return mask
+
+
+def test_an_edit_applied_after_approval_reopens_the_review_and_says_so(served):
+    path, store, base, run_path = served
+    editor = Editor(base, store, "original-mask")
+    editor.save(0, _edited(path, run_path, 0, slice(2, 6), slice(2, 8)))
+    status, first = editor.apply("a1")
+    assert status == 200 and first["result"]["review_reopened"] is None, first  # nothing was approved yet
+    status, approved = editor.review("approved")
+    assert status == 200, approved
+    component, _run_review = _review(path, run_path)
+    assert component["state"] == "approved" and component["reviewer"] == USER
+
+    edit = _edited(path, run_path, 1, slice(20, 30), slice(20, 40))
+    editor.save(1, edit)
+    status, out = editor.apply("a2")
+    assert status == 200, out
+    reopened = out["result"]["review_reopened"]
+    assert reopened == {
+        "component_name": COMPONENT, "state": "needs_review", "run_state_before": "approved",
+        "task_state_before": None, "approved_by": USER, "approved_at_utc": component["timestamp_utc"],
+        "changed_row_count": 1, "changed_rows": [1],
+    }
+    component, run_review = _review(path, run_path)
+    assert component["state"] == "needs_review" and component["method"] == REOPENED_METHOD
+    assert "apply a2" in component["notes"] and "1 row(s) changed" in component["notes"]
+    assert run_review["state"] != "approved"
+    np.testing.assert_array_equal(np.asarray(_run(path, run_path)["masks_roi"][1, 0]), (edit > 0).astype(np.uint8))
+    # The editor's state and the audit trail carry it.
+    assert out["state"]["component_review_status"]["state"] == "needs_review"
+    event = store.get_event_for_target(
+        task_id="original-mask", event_type=REVIEW_STATUS_EVENT,
+        target={"component_name": COMPONENT, "refined_run": run_path.split("/")[1]},
+    )
+    assert event["after"]["component_review_status"]["method"] == REOPENED_METHOD
+    assert event["before"]["component_review_statuses"][COMPONENT]["state"] == "approved"
+
+    # Approving again covers the edited pixels; a later Apply of the same pixels leaves it approved.
+    assert editor.review("approved")[0] == 200
+    editor.save(1, edit)
+    status, same = editor.apply("a3")
+    assert status == 200 and same["result"]["review_reopened"] is None, same
+    assert _review(path, run_path)[0]["state"] == "approved"
+
+
+def test_a_state_other_than_approved_is_left_alone(served):
+    path, store, base, run_path = served
+    editor = Editor(base, store, "original-mask")
+    editor.save(0, _edited(path, run_path, 0, slice(2, 6), slice(2, 8)))
+    assert editor.apply("a1")[0] == 200
+    before = _review(path, run_path)[0]
+    assert editor.review("rejected")[0] == 200
+    rejected = _review(path, run_path)[0]
+    editor.save(0, _edited(path, run_path, 0, slice(10, 12), slice(10, 12)))
+    status, out = editor.apply("a2")
+    assert status == 200 and out["result"]["review_reopened"] is None
+    assert before.get("state", "pending") != "approved" and _review(path, run_path)[0] == rejected
+
+
+def test_the_review_is_reopened_before_the_pixels_so_a_failed_write_cannot_leave_approved_edits(served, monkeypatch):
+    path, store, base, run_path = served
+    editor = Editor(base, store, "original-mask")
+    editor.save(0, _edited(path, run_path, 0, slice(2, 6), slice(2, 8)))
+    assert editor.apply("a1")[0] == 200 and editor.review("approved")[0] == 200
+    pixels_before = np.asarray(_run(path, run_path)["masks_roi"][:]).copy()
+    edit = _edited(path, run_path, 1, slice(20, 30), slice(20, 40))
+    editor.save(1, edit)
+
+    real_writer = review_mod._apply_refined_subject_roi_rows
+
+    def failing_writer(**_kwargs):
+        raise RuntimeError("disk went away")
+
+    monkeypatch.setattr(review_mod, "_apply_refined_subject_roi_rows", failing_writer)
+    status, out = editor.apply("a2")
+    assert status != 200, out
+    # Nothing was written, and the stored state no longer claims approval.
+    np.testing.assert_array_equal(np.asarray(_run(path, run_path)["masks_roi"][:]), pixels_before)
+    assert _review(path, run_path)[0]["state"] == "needs_review"
+
+    monkeypatch.setattr(review_mod, "_apply_refined_subject_roi_rows", real_writer)
+    status, out = editor.apply("a2")
+    assert status == 200, out
+    np.testing.assert_array_equal(np.asarray(_run(path, run_path)["masks_roi"][1, 0]), (edit > 0).astype(np.uint8))
+    assert _review(path, run_path)[0]["state"] == "needs_review"
+
+
+def test_a_task_on_some_rows_loses_its_own_approval_and_can_give_it_again(served):
+    path, store, base, run_path = served
+    run_name = run_path.split("/")[1]
+    for task_id, rows in (("part-0", [0]), ("part-1", [1])):
+        store.upsert_task(
+            recording_id="rec", task_id=task_id, workflow_kind="subject_mask_component", run_name=run_name,
+            component_name=COMPONENT, scope={"zarr_path": str(path), "refined_run": run_name, "target_roi_indices": rows},
+        )
+    first, second = Editor(base, store, "part-0"), Editor(base, store, "part-1")
+    first.save(0, _edited(path, run_path, 0, slice(2, 6), slice(2, 8)))
+    assert first.apply("p0-a1")[0] == 200
+    assert first.review("approved")[0] == 200
+    assert _review(path, run_path)[0].get("state", "pending") != "approved"  # row 1's task has not approved
+    assert second.review("approved")[0] == 200
+    assert _review(path, run_path)[0]["state"] == "approved"
+
+    # The first task edits its row again: its own approval and the run's are withdrawn; the other task's stands.
+    first.save(0, _edited(path, run_path, 0, slice(40, 44), slice(40, 44)))
+    status, out = first.apply("p0-a2")
+    assert status == 200, out
+    reopened = out["result"]["review_reopened"]
+    assert reopened["run_state_before"] == "approved" and reopened["task_state_before"] == "approved"
+    assert reopened["changed_rows"] == [0]
+    assert _review(path, run_path)[0]["state"] == "needs_review"
+    assert first.state()["task_review_scope"]["state"] == "needs_review"
+    assert second.state()["task_review_scope"]["state"] == "approved"
+
+    # Approving the edited row's task again brings the run back, with no second look at row 1 required.
+    assert first.review("approved")[0] == 200
+    assert _review(path, run_path)[0]["state"] == "approved"
