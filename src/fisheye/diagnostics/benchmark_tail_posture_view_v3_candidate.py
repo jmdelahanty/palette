@@ -112,6 +112,7 @@ SCIENTIFIC_IDENTITY_FIELDS = (
     "schema_version",
     "method",
     "method_version",
+    "stored_point_convention",
     "row_axis",
     "view_family",
     "compatible_tool",
@@ -639,7 +640,6 @@ def _scientific_identity(run: Any) -> dict[str, object]:
         "schema_id": TAIL_POSTURE_VIEW_RUN_SCHEMA_ID,
         "schema_version": TAIL_POSTURE_VIEW_RUN_SCHEMA_VERSION,
         "method": "tail_posture_view_from_subject_shape",
-        "method_version": 1,
         "row_axis": "observation_instance",
         "view_family": VIEW_FAMILY,
         "compatible_tool": "megabouts",
@@ -677,6 +677,20 @@ def _scientific_identity(run: Any) -> dict[str, object]:
     for name, expected in expected_fixed.items():
         if identity.get(name) != expected:
             raise ValueError(f"Tail-posture scientific identity field {name!r} is invalid.")
+    # Method version 2 records the ruler its points inherit from the source
+    # subject-shape run; version 1 predates the record and carries none.
+    method_version = identity["method_version"]
+    point_convention = identity["stored_point_convention"]
+    if type(method_version) is not int or not (
+        (method_version == 1 and point_convention is None)
+        or (
+            method_version == 2
+            and point_convention in {"raster_index", "continuous_pixel_edge"}
+        )
+    ):
+        raise ValueError(
+            "Tail-posture scientific identity field 'method_version' is invalid."
+        )
     if identity["head_source"] not in {"head_endpoint_xy", "snout_tip_xy"}:
         raise ValueError("Tail-posture head_source is unsupported.")
     if type(identity["keypoint_count"]) is not int or type(identity["angle_count"]) is not int:

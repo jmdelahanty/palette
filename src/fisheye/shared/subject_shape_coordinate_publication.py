@@ -1561,6 +1561,19 @@ def subject_shape_run_stored_point_convention(run: Any) -> str:
     return STORED_POINT_CONVENTION_RASTER_INDEX
 
 
+def subject_shape_admitted_run_stored_point_convention(run: Any) -> str:
+    """Return the ruler of a run the maintained loader has already admitted.
+
+    Reads the declared method version only.  Use it for a source run whose
+    publication was validated in the same operation; use
+    ``subject_shape_run_stored_point_convention`` when it was not.
+    """
+
+    if subject_shape_run_is_bundle_edge_profile(run):
+        return STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE
+    return STORED_POINT_CONVENTION_RASTER_INDEX
+
+
 def _scientific_run_attr_names(run: Any) -> tuple[str, ...]:
     if subject_shape_run_is_bundle_edge_profile(run):
         return (*_SCIENTIFIC_RUN_ATTRS, SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR)
@@ -6284,6 +6297,7 @@ __all__ = [
     "rollback_deferred_subject_shape_coordinate_activation",
     "selector_snapshot",
     "subject_shape_maintained_profile_record",
+    "subject_shape_admitted_run_stored_point_convention",
     "subject_shape_bundle_edge_maintained_profile_record",
     "subject_shape_bundle_maintained_profile_record",
     "subject_shape_run_is_bundle_edge_profile",

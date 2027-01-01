@@ -279,6 +279,9 @@ def test_write_tail_posture_view_run_group_writes_schema_and_arrays(
     run = parent["megabouts_view_001"]
     assert run.attrs["schema_id"] == "analysis.tail_posture_view_runs"
     assert run.attrs["schema_version"] == 3
+    # The real writer records the ruler it inherits from its shape source.
+    assert run.attrs["method_version"] == 2
+    assert run.attrs["stored_point_convention"] == "raster_index"
     assert run.attrs["view_family"] == "megabouts_compatible"
     assert run.attrs["dependency_policy"] == "no_megabouts_dependency_required"
     assert run.attrs["angle_convention"] == "megabouts_cumulative_segment_angle"
