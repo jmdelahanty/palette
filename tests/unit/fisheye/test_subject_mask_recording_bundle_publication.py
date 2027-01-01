@@ -1394,6 +1394,16 @@ def _assert_v12_run_still_loads_and_differs_by_the_half_pixel(
             # Derived from the stored, already shifted float32 centroids, so
             # equal to float32 rounding rather than bit for bit.
             np.testing.assert_array_equal(np.isfinite(raster), np.isfinite(edge), err_msg=path)
+            if path == "body_frame/heading_deg":
+                # Compare angles around the circle: 359.999 and 0.001 degrees
+                # are 0.002 apart, not 359.998.
+                difference = (
+                    np.asarray(edge, dtype=np.float64)
+                    - np.asarray(raster, dtype=np.float64)
+                    + 180.0
+                ) % 360.0 - 180.0
+                edge = np.where(np.isfinite(difference), difference, np.nan)
+                raster = np.where(np.isfinite(difference), 0.0, np.nan)
             np.testing.assert_allclose(
                 edge,
                 raster,

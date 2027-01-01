@@ -1420,43 +1420,45 @@ def _refuse_frame_table_registered_elsewhere(
 
 
 def _preflight_intake_class(
-    conn: sqlite3.Connection,
     recording: sqlite3.Row | None,
     *,
     recording_id: str,
     intake_class: str | None,
-) -> bool:
-    """Compare an existing row's class with the import's; say whether to write it.
+) -> None:
+    """Refuse an import whose class is not the one of the existing row.
 
-    The class is written once. Returns ``True`` only for a row that has no
-    class and no identity yet while the import has one: that row was created
-    by another store that named this recording before it was registered, and
-    it gains the class in the same savepoint that creates its identity. Every
-    other difference is refused here, before the immutability trigger
-    ``recordings_reject_intake_class_change`` would abort the statement.
+    The class is written once, in the INSERT that creates the row, and only
+    there. A row that already exists is never given one: a row without a
+    class that an external import finds under its recording id was created by
+    another store that named the recording before it was registered, and
+    whatever that store stated (protocol, rig, subject, fish, provenance) is
+    on it and on the rows that hang from it. Giving that row the class would
+    publish those statements as facts of an external recording, whose unknown
+    facts must read NULL. So the registration is refused and writes nothing;
+    the row is removed by the registry's owner before the recording can be
+    registered. The immutability trigger
+    ``recordings_reject_intake_class_change`` stays behind this.
     """
 
     if recording is None:
-        return False
+        return
     stored = recording[INTAKE_CLASS_COLUMN]
     if stored == intake_class:
-        return False
+        return
     if stored is not None:
         raise RecordingIdentityProjectionConflict(
             f"recording {recording_id} is registered with intake class {stored!r}; "
             f"this import is of class {intake_class!r} (None means a sealed import, "
             "which carries no class). The class is written once and never changes"
         )
-    has_identity = conn.execute(
-        "SELECT 1 FROM recording_identity_current WHERE recording_id = ? LIMIT 1;",
-        (recording_id,),
-    ).fetchone()
-    if has_identity is not None:
-        raise RecordingIdentityProjectionConflict(
-            f"recording {recording_id} was registered without an intake class and "
-            f"has an identity; it cannot gain the class {intake_class!r} now"
-        )
-    return True
+    raise RecordingIdentityProjectionConflict(
+        f"recording {recording_id} already has a registry row without an intake "
+        f"class, and this import is of class {intake_class!r}: another store named "
+        "this recording before its import was registered, and what that store "
+        "stated is on the row. The class is written only when the row is created, "
+        "so nothing was written; the existing row and the rows that hang from it "
+        "must be removed by the registry's owner before this recording is registered"
+    )
 
 
 def _preflight_receipt_binding(
@@ -2457,8 +2459,7 @@ class RegistryRecordingIdentityMixin:
                 )
                 _preflight_evidence(self.conn, evidence, evidence_json)
                 _refuse_frame_table_registered_elsewhere(self.conn, evidence)
-                write_intake_class = _preflight_intake_class(
-                    self.conn,
+                _preflight_intake_class(
                     recording,
                     recording_id=recording_id,
                     intake_class=intake_class,
@@ -2515,13 +2516,6 @@ class RegistryRecordingIdentityMixin:
                         ),
                     )
                 else:
-                    if write_intake_class:
-                        # A row another store created for this recording id
-                        # before it was registered: no class, no identity yet.
-                        self.conn.execute(
-                            "UPDATE recordings SET intake_class = ? WHERE recording_id = ?;",
-                            (intake_class, recording_id),
-                        )
                     self.conn.execute(
                         """
                         UPDATE recordings
