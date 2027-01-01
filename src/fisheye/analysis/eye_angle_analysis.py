@@ -412,6 +412,15 @@ EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES = frozenset(
             1,
             "03a71a15048b83168422feaeb6372e8d970ea2b661060ddb6931c4f7f139d155",
         ),
+        # Version 2 of the body-containment recipe changes only how
+        # subject_body is proposed (two present organs must agree) and
+        # appends a judged-count metric; its eye verdicts are still the
+        # connectivity recipe's.
+        (
+            "subject_v1_lr_eye_pair_connectivity_body_containment_observation_local",
+            2,
+            "d707b645c54e3cc28788c95ca3adf0c5e95b36f3298f74fe120a995eab68b1c6",
+        ),
     }
 )
 # Sealed refined-member digests the gate compares the quality run's binding
