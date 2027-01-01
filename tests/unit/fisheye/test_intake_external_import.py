@@ -350,6 +350,7 @@ def test_the_manifest_is_the_operator_form_the_context_check_accepts(tmp_path) -
     assert manifest["video_streams"] == {
         "streams": {
             "full": {
+                "output_kind": "full",
                 "video": f"cams/Cam{SERIAL}.mp4",
                 "frame_clock_metadata": f"cams/Cam{SERIAL}_meta.csv",
             }
@@ -476,7 +477,7 @@ def test_every_fact_the_producer_does_not_write_is_stored_as_missing(tmp_path) -
                  "orange_session_id", "zebrobot_subject_reference", "data_origin"):
         assert name not in attrs and name not in _manifest(recording), name
     assert record["not_done_by_this_import"] == [
-        "registry_row_and_registration", "frame_count_proof_record", "dish_geometry",
+        "registry_row_and_registration", "dish_geometry",
         "any_behavior_run", "metazebrobot_lookup_or_usage_link",
     ]
 
@@ -1129,16 +1130,36 @@ def test_the_store_root_is_named_and_must_be_a_scratch_recordings_folder(
     assert refused(link) == "external_store_root_is_a_link"
     assert refused(folder) == "external_store_root_not_under_recordings"
 
-    # The lab's store, and anything inside it, waits for rollout steps 4 and 5.
+    # A folder inside the lab's store is not a store root. (The constant is
+    # pointed at a folder under tmp_path: no test names the lab's real store.)
     lab = tmp_path / "lab" / "recordings"
     (lab / "inside").mkdir(parents=True)
     monkeypatch.setattr(delivery, "DEFAULT_DESTINATION_ROOT", lab)
-    assert refused(lab) == "external_import_into_the_lab_store_not_approved"
-    assert refused(lab / "inside") == "external_import_into_the_lab_store_not_approved"
+    assert refused(lab / "inside") == "external_store_root_inside_the_lab_store"
     assert sorted(path.name for path in folder.iterdir()) == [
         f"Cam{SERIAL}.mp4", f"Cam{SERIAL}_meta.csv",
     ]
     assert list(lab.rglob("*")) == [lab / "inside"] and not (tmp_path / "runs").exists()
+
+
+def test_the_lab_store_itself_takes_an_external_import(tmp_path, monkeypatch) -> None:
+    """The first-import step: the store the sealed route writes to is a store
+    root for this route too. The constant is pointed at a folder under
+    tmp_path; no test names the lab's real store."""
+
+    lab = tmp_path / "lab" / "recordings"
+    lab.mkdir(parents=True)
+    monkeypatch.setattr(delivery, "DEFAULT_DESTINATION_ROOT", lab)
+    folder = _folder(tmp_path)
+    result = import_external(
+        folder, PROFILE, store_root=lab, run_dir=tmp_path / "runs" / "lab",
+        probe_video=_probe(), measure_chroma=_neutral,
+    )
+    recording, document = _one(result), result.to_json()
+    assert document["status"] == "imported" and document["store_root"] == str(lab)
+    assert Path(recording["recording_dir"]).parent == lab
+    assert list(folder.iterdir()) == []
+    assert verify_external_import(recording["zarr_path"])["files_checked_by"] == "sha256"
 
 
 def test_the_source_and_the_run_directory_must_lie_outside_the_store(tmp_path) -> None:
@@ -1393,9 +1414,14 @@ def _names_used(path: Path) -> set[str]:
 
 
 def test_only_the_external_import_calls_the_external_owner_functions() -> None:
-    """The clock loader for a producer profile, the session id mint and the
-    external receipt producer id are used by their owner module and by
-    ``fisheye.intake.external_import`` only: no other module can publish an
+    """The session id mint is used by its owner module and by
+    ``fisheye.intake.external_import`` only. The clock loader for a producer
+    profile and the external receipt producer id have one more reader since
+    rollout step 4b: the registry's import verifier
+    (``registry/recording_identity_authority.py``), which rebuilds the clock
+    source of an external recording from its frame table and tells an external
+    receipt from a sealed one. That module publishes no clock and no receipt,
+    so it is still true that no module but the importer can publish an
     external clock, mint an external identity or issue an external receipt."""
 
     owners = {
@@ -1405,13 +1431,22 @@ def test_only_the_external_import_calls_the_external_owner_functions() -> None:
     }
     package = REPO / "src" / "fisheye"
     importer = "intake/external_import.py"
+    verifier = "registry/recording_identity_authority.py"
     users: dict[str, set[str]] = {name: set() for name in owners}
     for path in package.rglob("*.py"):
         used = _names_used(path)
         for name in owners:
             if name in used:
                 users[name].add(path.relative_to(package).as_posix())
-    assert users == {name: {owner, importer} for name, owner in owners.items()}
+    assert users == {
+        "load_external_acquisition_frame_clock_source": {
+            owners["load_external_acquisition_frame_clock_source"], importer, verifier,
+        },
+        "minted_session_id": {owners["minted_session_id"], importer},
+        "EXTERNAL_RECORDING_IMPORT_PRODUCER_ID": {
+            owners["EXTERNAL_RECORDING_IMPORT_PRODUCER_ID"], importer, verifier,
+        },
+    }
 
     # The receipt publisher has the two importers as its only callers.
     publishers = {
@@ -1423,6 +1458,10 @@ def test_only_the_external_import_calls_the_external_owner_functions() -> None:
         "shared/recording_import_receipt.py",
         "utils/import_recording_analysis.py",
         importer,
+    }
+    # The verifier reads; it names no publisher of a clock or a receipt.
+    assert not {
+        name for name in _names_used(package / verifier) if name.startswith("publish_")
     }
 
 
@@ -1519,12 +1558,16 @@ def test_the_store_the_environment_names_for_the_sealed_route_is_the_lab_store_t
     named = tmp_path / "named_by_the_environment" / "recordings"
     (named / "inside").mkdir(parents=True)
     monkeypatch.setenv("PALETTE_RECORDINGS_ROOT", str(named))
-    for store_root in (named, named / "inside"):
-        with pytest.raises(IntakeRefused) as caught:
-            import_external(folder, PROFILE, store_root=store_root, run_dir=tmp_path / "runs" / "x",
-                            probe_video=_probe(), measure_chroma=_neutral)
-        assert caught.value.code == "external_import_into_the_lab_store_not_approved"
+    with pytest.raises(IntakeRefused) as caught:
+        import_external(folder, PROFILE, store_root=named / "inside",
+                        run_dir=tmp_path / "runs" / "x",
+                        probe_video=_probe(), measure_chroma=_neutral)
+    assert caught.value.code == "external_store_root_inside_the_lab_store"
     assert list(named.rglob("*")) == [named / "inside"] and not (tmp_path / "runs").exists()
+    # The named store itself is a store root.
+    result = import_external(folder, PROFILE, store_root=named, run_dir=tmp_path / "runs" / "y",
+                             probe_video=_probe(), measure_chroma=_neutral)
+    assert result.to_json()["status"] == "imported"
 
 
 @pytest.mark.parametrize("through", ["environment", "built_in"])
@@ -1543,23 +1586,27 @@ def test_a_lab_store_named_through_a_symbolic_link_is_still_the_lab_store(
         monkeypatch.setenv("PALETTE_RECORDINGS_ROOT", str(link))
     else:
         monkeypatch.setattr(delivery, "DEFAULT_DESTINATION_ROOT", link)
-    for store_root in (real, real / "inside"):
-        with pytest.raises(IntakeRefused) as caught:
-            import_external(folder, PROFILE, store_root=store_root, run_dir=tmp_path / "runs" / "x",
-                            probe_video=_probe(), measure_chroma=_neutral)
-        assert caught.value.code == "external_import_into_the_lab_store_not_approved"
+    with pytest.raises(IntakeRefused) as caught:
+        import_external(folder, PROFILE, store_root=real / "inside",
+                        run_dir=tmp_path / "runs" / "x",
+                        probe_video=_probe(), measure_chroma=_neutral)
+    assert caught.value.code == "external_store_root_inside_the_lab_store"
     assert list(real.rglob("*")) == [real / "inside"] and not (tmp_path / "runs").exists()
     assert sorted(path.name for path in folder.iterdir()) == [
         f"Cam{SERIAL}.mp4", f"Cam{SERIAL}_meta.csv",
     ]
 
 
-def test_a_source_file_with_another_hard_link_is_refused(tmp_path) -> None:
-    folder = _folder(tmp_path)
-    os.link(folder / f"Cam{SERIAL}.mp4", tmp_path / "another_name.mp4")
+@pytest.mark.parametrize(
+    "name", [f"Cam{SERIAL}.mp4", f"Cam{SERIAL}_meta.csv", f"Cam{SERIAL}_keyframe.csv"]
+)
+def test_a_source_file_with_another_hard_link_is_refused(tmp_path, name) -> None:
+    folder = _folder(tmp_path, keyframes=True)
+    os.link(folder / name, tmp_path / "another_name")
     refusal = _refused(tmp_path, folder)
     assert refusal.code == "external_source_has_another_hard_link"
-    assert refusal.details == {"files": [f"Cam{SERIAL}.mp4"]}
+    assert refusal.details == {"files": [name]}
+    assert _recording_dirs(_store(tmp_path)) == []
 
 
 def test_the_root_states_that_the_recording_context_is_the_route_default(tmp_path) -> None:
@@ -1762,6 +1809,246 @@ def test_a_manifest_whose_minting_block_is_not_the_root_s_no_longer_verifies(tmp
         verify_external_import(recording["zarr_path"])
 
 
+def test_the_import_declares_its_frame_count_proof_and_the_record_names_it(tmp_path) -> None:
+    from fisheye.shared.acquisition_frame_count_proof import (
+        ACQUISITION_FRAME_COUNT_PROOF_ATTR,
+        PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS,
+    )
+
+    recording = _imported(tmp_path)
+    root = _root(recording)
+    named = dict(root.attrs)[RECORD_ATTR]["frame_count_proof"]
+    assert named == {
+        "proof": PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS,
+        "record_sha256": dict(root[named["node"]].attrs)[
+            f"{ACQUISITION_FRAME_COUNT_PROOF_ATTR}_sha256"
+        ],
+        "attr": ACQUISITION_FRAME_COUNT_PROOF_ATTR,
+        "node": f"analysis/acquisition_camera_frames/{SERIAL}",
+    }
+    proof = dict(root[named["node"]].attrs)[ACQUISITION_FRAME_COUNT_PROOF_ATTR]
+    assert proof["decoded_count"] is False
+    assert proof["container_frame_count"] == {"value": ROWS, "method": "ffprobe_stream_nb_frames"}
+    assert proof["frame_table"]["row_count"] == ROWS == proof["source_total_frames"]
+    # The consolidated view, which published readers use, carries it too.
+    published = zarr.open_group(recording["zarr_path"], mode="r", use_consolidated=True)
+    assert dict(published[named["node"]].attrs)[ACQUISITION_FRAME_COUNT_PROOF_ATTR] == proof
+
+
+def test_a_frame_count_that_cannot_be_declared_is_refused_and_gets_no_receipt(
+    tmp_path, monkeypatch
+) -> None:
+    from fisheye.shared import acquisition_frame_count_proof as proof_module
+
+    def refuse(**_arguments):
+        raise proof_module.AcquisitionFrameCountProofError("the counts are not one number")
+
+    monkeypatch.setattr(proof_module, "acquisition_frame_count_proof_record", refuse)
+    folder = _folder(tmp_path)
+    before = _source_state(folder)
+    with pytest.raises(IntakeRefused, match="the counts are not one number") as caught:
+        _run(tmp_path, folder)
+    assert caught.value.code == "external_frame_count_not_provable"
+    (recording_dir,) = _recording_dirs(_store(tmp_path))
+    (zarr_path,) = (recording_dir / "zarr").glob("*_analysis.zarr")
+    assert list(recording_import_receipt_paths(zarr_path)) == []
+    assert RECORD_ATTR not in dict(
+        zarr.open_group(str(zarr_path), mode="r", use_consolidated=False).attrs
+    )
+    after = _source_state(folder)
+    assert sorted(after) == sorted(before)
+
+
+# ------------------------------------------- recheck of #705 (R2, R3, R4)
+
+
+def _refusal(tmp_path: Path, folder: Path, **options) -> IntakeRefused:
+    """The refusal of an import over a store that may already hold something."""
+
+    with pytest.raises(IntakeRefused) as caught:
+        _run(tmp_path, folder, **options)
+    return caught.value
+
+
+def _interrupted_after_linking(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
+    """An attempt that stopped after the files were linked into the store and
+    before the manifest: no receipt, and each source name is its store file."""
+
+    folder = _folder(tmp_path)
+    write_manifest = external._write_manifest
+
+    def stop(*_args, **_kwargs):
+        raise RuntimeError("stopped before the manifest")
+
+    monkeypatch.setattr(external, "_write_manifest", stop)
+    with pytest.raises(RuntimeError, match="stopped before the manifest"):
+        _run(tmp_path, folder, attempt="interrupted")
+    monkeypatch.setattr(external, "_write_manifest", write_manifest)
+    (recording_dir,) = _recording_dirs(_store(tmp_path))
+    stored = recording_dir / "cams" / f"Cam{SERIAL}.mp4"
+    source = folder / f"Cam{SERIAL}.mp4"
+    assert stored.stat().st_ino == source.stat().st_ino and source.stat().st_nlink == 2
+    return folder, stored
+
+
+def test_an_interrupted_import_is_finished_by_the_next_attempt(tmp_path, monkeypatch) -> None:
+    folder, _stored = _interrupted_after_linking(tmp_path, monkeypatch)
+    recording = _one(_run(tmp_path, folder, attempt="a2"))
+    assert recording["state"] == "imported" and list(folder.iterdir()) == []
+
+
+def test_a_store_file_of_the_source_with_a_third_name_is_not_this_import_s_alone(
+    tmp_path, monkeypatch
+) -> None:
+    folder, _stored = _interrupted_after_linking(tmp_path, monkeypatch)
+    os.link(folder / f"Cam{SERIAL}.mp4", tmp_path / "a_third_name.mp4")
+    refusal = _refusal(tmp_path, folder, attempt="a2")
+    assert refusal.code == "external_source_has_another_hard_link"
+    assert refusal.details == {"files": [f"Cam{SERIAL}.mp4"]}
+    # Refused by the check before the lock: the attempt created nothing.
+    assert not (tmp_path / "runs" / "a2").exists()
+
+
+def test_a_store_file_that_is_another_file_does_not_excuse_a_second_name(
+    tmp_path, monkeypatch
+) -> None:
+    """The store holds a file at the destination, but it is not the source's
+    file; the source's second name is therefore a name outside the store."""
+
+    folder, stored = _interrupted_after_linking(tmp_path, monkeypatch)
+    source = folder / f"Cam{SERIAL}.mp4"
+    content = stored.read_bytes()
+    stored.unlink()
+    stored.write_bytes(content)
+    os.link(source, tmp_path / "a_name_outside_the_store.mp4")
+    assert stored.stat().st_ino != source.stat().st_ino and source.stat().st_nlink == 2
+    refusal = _refusal(tmp_path, folder, attempt="a2")
+    assert refusal.code == "external_source_has_another_hard_link"
+    assert not (tmp_path / "runs" / "a2").exists()
+
+
+@pytest.mark.parametrize("copied", [False, True], ids=["linked", "copied"])
+@pytest.mark.parametrize(
+    "role, name", [("video", f"Cam{SERIAL}.mp4"), ("frame_table", f"Cam{SERIAL}_meta.csv")]
+)
+def test_a_name_made_after_the_check_and_before_the_receipt_is_refused(
+    tmp_path, monkeypatch, role, name, copied
+) -> None:
+    folder = _folder(tmp_path)
+    materialize = external._materialize
+    link = os.link
+
+    def another_filesystem(source, destination, **kwargs):
+        if copied and Path(source).parent == folder:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return link(source, destination, **kwargs)
+
+    def materialize_then_link(folder_, camera, refs, restore):
+        files = materialize(folder_, camera, refs, restore)
+        link(camera.recording_dir / files[role]["relative_path"], tmp_path / "a_late_name")
+        return files
+
+    monkeypatch.setattr(os, "link", another_filesystem)
+    monkeypatch.setattr(external, "_materialize", materialize_then_link)
+    refusal = _refusal(tmp_path, folder)
+    assert refusal.code == "external_source_has_another_hard_link"
+    assert refusal.details == {"files": [name]}
+    (recording_dir,) = _recording_dirs(_store(tmp_path))
+    (zarr_path,) = (recording_dir / "zarr").glob("*_analysis.zarr")
+    assert list(recording_import_receipt_paths(zarr_path)) == []
+    assert (folder / f"Cam{SERIAL}.mp4").exists()
+
+
+@pytest.mark.parametrize("change", ["content_and_mode_put_back", "mode_only"])
+def test_the_read_back_before_the_receipt_checks_the_mode_and_the_checksum(
+    tmp_path, monkeypatch, change
+) -> None:
+    folder = _folder(tmp_path)
+    source = folder / f"Cam{SERIAL}.mp4"
+    build_record = external._record
+
+    def record_then_change(*args, **kwargs):
+        record = build_record(*args, **kwargs)
+        mode = stat.S_IMODE(source.stat().st_mode)
+        source.chmod(0o644)
+        if change == "content_and_mode_put_back":
+            with source.open("r+b") as handle:
+                handle.write(b"X")
+            source.chmod(mode)
+        return record
+
+    monkeypatch.setattr(external, "_record", record_then_change)
+    expected = (
+        "no longer has the checksum" if change == "content_and_mode_put_back"
+        else "became writable in the store"
+    )
+    with pytest.raises(IntakeRefused, match=expected) as caught:
+        _run(tmp_path, folder)
+    assert caught.value.code == "external_source_changed_during_import"
+    (recording_dir,) = _recording_dirs(_store(tmp_path))
+    (zarr_path,) = (recording_dir / "zarr").glob("*_analysis.zarr")
+    assert list(recording_import_receipt_paths(zarr_path)) == []
+
+
+def test_a_replay_that_would_retire_a_source_name_reads_the_files_in_full_first(
+    tmp_path, monkeypatch
+) -> None:
+    """A video changed through its source name after the read-back and before
+    the receipt, with its modification time and mode put back. The first
+    attempt publishes a receipt and then fails its last check. The next
+    attempt must not take the store's word by size and time and empty the
+    folder: it reads the files again and refuses."""
+
+    folder = _folder(tmp_path)
+    source = folder / f"Cam{SERIAL}.mp4"
+    digest = external.canonical_json_sha256
+    changed = []
+
+    def change_then_digest(value):
+        if not changed and isinstance(value, dict) and value.get("schema_id") == RECORD_SCHEMA:
+            changed.append(1)
+            before = source.stat()
+            source.chmod(0o644)
+            with source.open("r+b") as handle:
+                handle.write(b"X")
+            os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+            source.chmod(stat.S_IMODE(before.st_mode))
+        return digest(value)
+
+    monkeypatch.setattr(external, "canonical_json_sha256", change_then_digest)
+    with pytest.raises(ExternalImportVerificationError, match="another sha256 than recorded"):
+        _run(tmp_path, folder)
+    monkeypatch.setattr(external, "canonical_json_sha256", digest)
+    assert changed
+    (recording_dir,) = _recording_dirs(_store(tmp_path))
+    (zarr_path,) = (recording_dir / "zarr").glob("*_analysis.zarr")
+    assert len(recording_import_receipt_paths(zarr_path)) == 1
+    names = sorted(path.name for path in folder.iterdir())
+    assert names == [f"Cam{SERIAL}.mp4", f"Cam{SERIAL}_meta.csv"]
+
+    refusal = _refusal(tmp_path, folder, attempt="a2")
+    assert refusal.code == "external_store_recording_fails_verification"
+    assert "another sha256 than recorded" in str(refusal)
+    assert sorted(path.name for path in folder.iterdir()) == names
+
+
+def test_the_built_in_lab_store_stays_the_lab_store_when_the_environment_names_another(
+    tmp_path, monkeypatch
+) -> None:
+    folder = _folder(tmp_path)
+    lab = tmp_path / "lab" / "recordings"
+    (lab / "inside").mkdir(parents=True)
+    named = tmp_path / "named_by_the_environment" / "recordings"
+    (named / "inside").mkdir(parents=True)
+    monkeypatch.setattr(delivery, "DEFAULT_DESTINATION_ROOT", lab)
+    monkeypatch.setenv("PALETTE_RECORDINGS_ROOT", str(named))
+    for store_root in (lab / "inside", named / "inside"):
+        with pytest.raises(IntakeRefused) as caught:
+            import_external(folder, PROFILE, store_root=store_root, run_dir=tmp_path / "runs" / "x",
+                            probe_video=_probe(), measure_chroma=_neutral)
+        assert caught.value.code == "external_store_root_inside_the_lab_store"
+
+
 def test_no_module_outside_the_intake_package_names_the_external_importer() -> None:
     # The import-linter contract forbids importing the module
     # fisheye.intake.external_import; it does not see
@@ -1774,3 +2061,360 @@ def test_no_module_outside_the_intake_package_names_the_external_importer() -> N
         and {"import_external", "ExternalImportResult"} & _names_used(path)
     )
     assert outside == []
+
+
+# ------------------------------------------ after the receipt: names and replays
+
+
+def _stopped_between_two_retirements(tmp_path: Path, monkeypatch) -> Path:
+    """An attempt killed after it retired one source name and before the next."""
+
+    from fisheye.utils import organize_transfer_recordings as organizer
+
+    folder = _folder(tmp_path)
+    retire = organizer._retire_source_file
+    done = []
+
+    def retire_one_then_stop(source, *args, **kwargs):
+        if done:
+            raise KeyboardInterrupt("killed between two retirements")
+        retire(source, *args, **kwargs)
+        done.append(source.name)
+
+    monkeypatch.setattr(organizer, "_retire_source_file", retire_one_then_stop)
+    with pytest.raises(KeyboardInterrupt):
+        _run(tmp_path, folder, attempt="killed")
+    monkeypatch.setattr(organizer, "_retire_source_file", retire)
+    assert len(done) == 1 and not (folder / done[0]).exists()
+    assert sorted(path.name for path in folder.iterdir()) != []
+    return folder
+
+
+def test_a_retirement_stopped_half_way_is_finished_by_the_next_attempt(
+    tmp_path, monkeypatch
+) -> None:
+    """Found in review: the folder no longer fitted the profile, the re-run
+    was refused, and store files kept a name outside the store."""
+
+    folder = _stopped_between_two_retirements(tmp_path, monkeypatch)
+    (recording_dir,) = _recording_dirs(_store(tmp_path))
+    left = sorted(path.name for path in folder.iterdir())
+    assert any((recording_dir / "cams" / name).stat().st_nlink == 2 for name in left)
+
+    result = _run(tmp_path, folder, attempt="a2")
+    document = result.to_json()
+    assert document["status"] == "already_imported"
+    assert document["finished_interrupted_retirement"] is True
+    recording = _one(result)
+    assert recording["source_names_retired"] == left
+    assert recording["files_checked_by"] == "sha256"
+    assert list(folder.iterdir()) == []
+    assert {path.stat().st_nlink for path in (recording_dir / "cams").iterdir()} == {1}
+    verify_external_import(recording["zarr_path"], hash_files=True)
+    # Nothing is left to finish: the empty folder is refused as before.
+    assert _refusal(tmp_path, folder, attempt="a3").code == "external_folder_does_not_fit_profile"
+
+
+def test_a_half_retired_folder_whose_store_recording_changed_is_not_emptied(
+    tmp_path, monkeypatch
+) -> None:
+    folder = _stopped_between_two_retirements(tmp_path, monkeypatch)
+    (recording_dir,) = _recording_dirs(_store(tmp_path))
+    left = sorted(path.name for path in folder.iterdir())
+    table = recording_dir / "cams" / f"Cam{SERIAL}_meta.csv"
+    before = table.lstat()
+    table.chmod(0o644)
+    data = bytearray(table.read_bytes())
+    data[-2] ^= 0x01
+    table.write_bytes(bytes(data))
+    os.utime(table, ns=(before.st_atime_ns, before.st_mtime_ns))
+    table.chmod(stat.S_IMODE(before.st_mode))
+
+    refusal = _refusal(tmp_path, folder, attempt="a2")
+    assert refusal.code == "external_store_recording_fails_verification"
+    assert sorted(path.name for path in folder.iterdir()) == left
+
+
+def test_a_leftover_name_that_is_not_the_recorded_source_name_is_not_retired(
+    tmp_path, monkeypatch
+) -> None:
+    folder = _stopped_between_two_retirements(tmp_path, monkeypatch)
+    (recording_dir,) = _recording_dirs(_store(tmp_path))
+    (left, *_others) = sorted(path for path in folder.iterdir())
+    left.rename(folder / "renamed_by_hand.bin")
+    refusal = _refusal(tmp_path, folder, attempt="a2")
+    assert refusal.code == "external_source_has_another_hard_link"
+    assert (folder / "renamed_by_hand.bin").exists()
+
+
+def test_a_folder_that_does_not_fit_and_holds_no_store_file_is_refused_as_before(
+    tmp_path,
+) -> None:
+    _run(tmp_path, _folder(tmp_path))
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / f"Cam{SERIAL}.mp4").write_bytes(b"not a recording")
+    refusal = _refusal(tmp_path, other, attempt="a2")
+    assert refusal.code == "external_folder_does_not_fit_profile"
+    assert not (tmp_path / "runs" / "a2").exists()
+
+
+@pytest.mark.parametrize("name", [f"Cam{SERIAL}.mp4", f"Cam{SERIAL}_meta.csv"])
+def test_a_name_made_after_the_receipt_is_found_after_the_retirement(
+    tmp_path, monkeypatch, name
+) -> None:
+    """The read-back before the receipt cannot see a hard link made after it.
+    Every store file has one name once the source names are retired; a second
+    one is reported, and the recording stays unregistrable until it is gone."""
+
+    folder = _folder(tmp_path)
+    publish = external.publish_recording_import_receipt
+
+    def publish_then_link(zarr_path, receipt):
+        publish(zarr_path, receipt)
+        recording_dir = Path(zarr_path).parent.parent
+        os.link(recording_dir / "cams" / name, tmp_path / "a_name_after_the_receipt")
+
+    monkeypatch.setattr(external, "publish_recording_import_receipt", publish_then_link)
+    refusal = _refusal(tmp_path, folder)
+    assert refusal.code == "external_source_has_another_hard_link"
+    (recording_dir,) = _recording_dirs(_store(tmp_path))
+    (zarr_path,) = (recording_dir / "zarr").glob("*_analysis.zarr")
+    # The refusal says so itself: this exit 65 is of an imported recording.
+    assert refusal.details == {
+        "files": [f"cams/{name}"],
+        "recording_imported": True,
+        "recording_id": verify_external_import(zarr_path, hash_files=False)["recording_id"],
+    }
+    assert "IS imported" in str(refusal) and "then run register-external" in str(refusal)
+    # The recording is imported and its source names are retired.
+    assert list(folder.iterdir()) == []
+    (recording_dir,) = _recording_dirs(_store(tmp_path))
+    assert (recording_dir / "cams" / name).stat().st_nlink == 2
+
+
+def test_a_replay_reads_in_full_when_any_source_name_is_still_a_store_file(
+    tmp_path, monkeypatch
+) -> None:
+    """Not the video's name alone: here the video's source name is another
+    copy, and the frame table's is still the store's own file."""
+
+    from fisheye.utils import organize_transfer_recordings as organizer
+
+    folder = _folder(tmp_path)
+    retire = organizer._retire_source_file
+
+    def stop(*_args, **_kwargs):
+        raise KeyboardInterrupt("killed before the first retirement")
+
+    monkeypatch.setattr(organizer, "_retire_source_file", stop)
+    with pytest.raises(KeyboardInterrupt):
+        _run(tmp_path, folder, attempt="killed")
+    monkeypatch.setattr(organizer, "_retire_source_file", retire)
+    video = folder / f"Cam{SERIAL}.mp4"
+    data = video.read_bytes()
+    video.unlink()
+    video.write_bytes(data)
+    (recording_dir,) = _recording_dirs(_store(tmp_path))
+    assert video.stat().st_ino != (recording_dir / "cams" / video.name).stat().st_ino
+
+    recording = _one(_run(tmp_path, folder, attempt="a2"))
+    assert recording["state"] == "already_imported"
+    assert recording["files_checked_by"] == "sha256"
+    assert recording["source_names_left"] == [video.name]
+    assert f"Cam{SERIAL}_meta.csv" in recording["source_names_retired"]
+
+
+# ------------------------------------------------------------ the finishing step removes names
+
+
+def _link_into(folder: Path, store_file: Path, name: str | None = None) -> Path:
+    folder.mkdir(exist_ok=True)
+    os.link(store_file, folder / (name or store_file.name))
+    return folder / (name or store_file.name)
+
+
+def test_a_folder_that_was_not_the_delivery_keeps_its_name_of_a_store_file(tmp_path) -> None:
+    """Found in review: a second name kept on purpose in another folder was
+    removed, because the finishing step never asked whether the folder was
+    the delivered one."""
+
+    recording = _one(_run(tmp_path, _folder(tmp_path)))
+    stored = Path(recording["recording_dir"]) / "cams" / f"Cam{SERIAL}.mp4"
+    other = tmp_path / "kept_on_purpose"
+    _link_into(other, stored)
+    (other / "notes.txt").write_text("why this name exists\n")
+    before = _source_state(other)
+
+    refusal = _refusal(tmp_path, other, attempt="a2")
+    assert refusal.code == "external_folder_is_not_the_delivered_folder"
+    assert refusal.details == {
+        "names": [f"Cam{SERIAL}.mp4"],
+        "recording_ids": [recording["recording_id"]],
+        "recorded_source_folder_names": ["2026_11_11_18_05_57"],
+    }
+    assert "Nothing was removed" in str(refusal)
+    assert _source_state(other) == before and stored.stat().st_nlink == 2
+    assert not (tmp_path / "runs" / "a2").exists()
+
+
+def test_names_of_two_deliveries_in_one_folder_are_not_retired(tmp_path) -> None:
+    """Both deliveries came in a folder of this name; the folder is still not
+    the one folder of one delivery."""
+
+    folders, stored = [], []
+    for parent, serial in (("p1", SERIAL), ("p2", OTHER_SERIAL)):
+        (tmp_path / parent).mkdir()
+        folder = _folder(tmp_path / parent, serials=(serial,))
+        recording = _one(_run(tmp_path, folder, attempt=parent))
+        folders.append(folder)
+        stored.append(Path(recording["recording_dir"]) / "cams" / f"Cam{serial}.mp4")
+    assert folders[0].name == folders[1].name and list(folders[0].iterdir()) == []
+    for store_file in stored:
+        _link_into(folders[0], store_file)
+    before = _source_state(folders[0])
+
+    refusal = _refusal(tmp_path, folders[0], attempt="a3")
+    assert refusal.code == "external_folder_is_not_the_delivered_folder"
+    assert refusal.details["names"] == [f"Cam{SERIAL}.mp4", f"Cam{OTHER_SERIAL}.mp4"]
+    assert refusal.details["recorded_source_folder_names"] == [folders[0].name]
+    assert _source_state(folders[0]) == before
+    assert [path.stat().st_nlink for path in stored] == [2, 2]
+
+
+def test_a_delivered_folder_under_a_new_name_is_finished_once_it_has_its_name_back(
+    tmp_path, monkeypatch
+) -> None:
+    folder = _stopped_between_two_retirements(tmp_path, monkeypatch)
+    left = sorted(path.name for path in folder.iterdir())
+    renamed = folder.rename(tmp_path / "renamed_by_hand")
+    refusal = _refusal(tmp_path, renamed, attempt="a2")
+    assert refusal.code == "external_folder_is_not_the_delivered_folder"
+    assert sorted(path.name for path in renamed.iterdir()) == left
+    recording = _one(_run(tmp_path, renamed.rename(folder), attempt="a3"))
+    assert recording["source_names_retired"] == left and list(folder.iterdir()) == []
+
+
+def _store_folder_without_a_receipt(store: Path) -> Path:
+    name = f"external_session_{'0' * 64}_Cam{SERIAL}"
+    (store / name / "cams").mkdir(parents=True)
+    (store / name / "zarr" / f"{name}_analysis.zarr").mkdir(parents=True)
+    stored = store / name / "cams" / f"Cam{SERIAL}.mp4"
+    stored.write_bytes(b"a file of a folder that is no import")
+    return stored
+
+
+@pytest.mark.parametrize(
+    "under_imports", [None, "junk.txt", f"{'0' * 64}.json"], ids=["none", "junk", "empty_receipt"]
+)
+def test_a_name_of_a_store_folder_without_a_receipt_is_not_a_leftover(
+    tmp_path, under_imports
+) -> None:
+    """Found in review: anything under ``.imports`` of such a folder turned
+    the refusal into a fault."""
+
+    stored = _store_folder_without_a_receipt(_store(tmp_path))
+    if under_imports is not None:
+        imports = stored.parent.parent / "zarr" / f"{stored.parent.parent.name}_analysis.zarr" / ".imports"
+        imports.mkdir()
+        (imports / under_imports).write_text("{}")
+    other = tmp_path / "other"
+    _link_into(other, stored)
+    refusal = _refusal(tmp_path, other, attempt="a2")
+    assert refusal.code == "external_folder_does_not_fit_profile"
+    assert (other / stored.name).stat().st_nlink == 2
+    assert not (tmp_path / "runs" / "a2").exists()
+
+
+def test_a_name_of_a_folder_without_a_receipt_does_not_stop_a_true_leftover(
+    tmp_path, monkeypatch
+) -> None:
+    folder = _stopped_between_two_retirements(tmp_path, monkeypatch)
+    left = sorted(path.name for path in folder.iterdir())
+    stored = _store_folder_without_a_receipt(_store(tmp_path))
+    imports = stored.parent.parent / "zarr" / f"{stored.parent.parent.name}_analysis.zarr" / ".imports"
+    imports.mkdir()
+    (imports / "junk.txt").write_text("{}")
+    _link_into(folder, stored, "a_name_of_something_else.bin")
+
+    result = _run(tmp_path, folder, attempt="a2")
+    assert _one(result)["source_names_retired"] == left
+    assert result.to_json()["names_left_in_source"] == ["a_name_of_something_else.bin"]
+    assert stored.stat().st_nlink == 2
+
+
+def test_only_external_recordings_are_searched_for_leftover_names(tmp_path) -> None:
+    """The search is by folder name: a sealed recording's files are never
+    candidates, whatever else is true of them."""
+
+    store = _store(tmp_path)
+    folder = tmp_path / "delivered"
+    external_dir, sealed_dir = store / "external_session_x_Cam1", store / "20261111_lab_Cam1"
+    for recording_dir in (external_dir, sealed_dir):
+        (recording_dir / "cams").mkdir(parents=True)
+        (recording_dir / "cams" / "video.mp4").write_bytes(recording_dir.name.encode())
+        _link_into(folder, recording_dir / "cams" / "video.mp4", f"{recording_dir.name}.mp4")
+    assert external._leftover_source_names(folder, store) == {
+        external_dir: [(folder / f"{external_dir.name}.mp4", external_dir / "cams" / "video.mp4")]
+    }
+
+
+def _lock_plan_of(recording_dir: Path) -> dict[str, str]:
+    (zarr_path,) = (recording_dir / "zarr").glob("*_analysis.zarr")
+    recording_id = verify_external_import(zarr_path, hash_files=False)["recording_id"]
+    return {
+        "destination_root": str(recording_dir.parent),
+        "snapshot_id": "sha256:" + recording_id.rsplit("_", 1)[-1],
+    }
+
+
+def test_a_half_retired_folder_is_not_finished_while_its_recording_is_held(
+    tmp_path, monkeypatch
+) -> None:
+    folder = _stopped_between_two_retirements(tmp_path, monkeypatch)
+    (recording_dir,) = _recording_dirs(_store(tmp_path))
+    left = sorted(path.name for path in folder.iterdir())
+    with claim(_lock_plan_of(recording_dir), kind=EXTERNAL_IMPORT_LOCK_KIND):
+        with pytest.raises(IntakeHeld):
+            _run(tmp_path, folder, attempt="a2")
+        assert sorted(path.name for path in folder.iterdir()) == left
+        assert not (tmp_path / "runs" / "a2").exists()
+    assert _one(_run(tmp_path, folder, attempt="a3"))["source_names_retired"] == left
+
+
+def test_a_lock_lost_before_the_finishing_step_retires_no_name(tmp_path, monkeypatch) -> None:
+    from contextlib import contextmanager
+
+    folder = _stopped_between_two_retirements(tmp_path, monkeypatch)
+    left = sorted(path.name for path in folder.iterdir())
+
+    @contextmanager
+    def claim_already_lost(plan, *, kind):
+        with claim(plan, kind=kind) as (_verify, descriptor):
+
+            def lost() -> None:
+                raise RuntimeError("the intake lock is no longer this job's")
+
+            yield lost, descriptor
+
+    monkeypatch.setattr(external, "claim", claim_already_lost)
+    with pytest.raises(RuntimeError, match="no longer this job's"):
+        _run(tmp_path, folder, attempt="a2")
+    assert sorted(path.name for path in folder.iterdir()) == left
+
+
+def test_the_finishing_step_reports_a_store_file_that_still_has_another_name(
+    tmp_path, monkeypatch
+) -> None:
+    folder = _stopped_between_two_retirements(tmp_path, monkeypatch)
+    (recording_dir,) = _recording_dirs(_store(tmp_path))
+    left = {path.name for path in folder.iterdir()}
+    (retired,) = {f"Cam{SERIAL}.mp4", f"Cam{SERIAL}_meta.csv"} - left
+    os.link(recording_dir / "cams" / retired, tmp_path / "a_name_elsewhere")
+
+    refusal = _refusal(tmp_path, folder, attempt="a2")
+    assert refusal.code == "external_source_has_another_hard_link"
+    assert refusal.details["files"] == [f"cams/{retired}"]
+    assert refusal.details["recording_imported"] is True
+    # Its own leftover names are retired; the name elsewhere is not its to remove.
+    assert list(folder.iterdir()) == [] and (tmp_path / "a_name_elsewhere").exists()

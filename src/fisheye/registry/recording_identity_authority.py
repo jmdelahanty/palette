@@ -15,6 +15,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
+import stat
 from typing import Any, Iterator, Mapping
 import unicodedata
 from uuid import uuid4
@@ -30,12 +31,23 @@ from fisheye.shared.clipped_video_collection import (
     SOURCE_VIDEO_COLLECTION_LAYOUT,
     SOURCE_VIDEO_COLLECTION_LOCATOR_KIND,
 )
+from fisheye.shared.external_intake_record import (
+    EXTERNAL_DELIVERY_ATTR,
+    EXTERNAL_INTAKE_RECORD_ATTR,
+    EXTERNAL_INTAKE_RECORD_SCHEMA,
+)
+from fisheye.shared.intake_class import (
+    INTAKE_CLASS_ATTR,
+    INTAKE_CLASS_EXTERNAL,
+    PRODUCER_PROFILE_ID_ATTR,
+)
 from fisheye.shared.pixel_frame_authority import (
     BoundAcquisitionCameraFrame,
     BoundAcquisitionImportOwnership,
     load_persisted_acquisition_camera_authority,
 )
 from fisheye.shared.recording_import_receipt import (
+    EXTERNAL_RECORDING_IMPORT_PRODUCER_ID,
     RecordingImportReceipt,
     recording_import_receipt_paths,
 )
@@ -45,6 +57,7 @@ from fisheye.shared.source_recording_identity import (
     SourceRecordingIdentityError,
     load_source_recording_identity_claim,
     load_source_recording_identity_profile,
+    load_strict_json_object,
     SOURCE_RECORDING_IDENTITY_CLAIM_SCHEMA_ID,
 )
 from fisheye.shared.type_conversions import normalize_attr
@@ -54,6 +67,12 @@ from fisheye.shared.zarr.manifest_digest import (
 )
 
 from . import identity as registry_identity
+from .recording_intake_class import (
+    EXTERNAL_RECORDING_CONTEXT_FIELDS,
+    EXTERNAL_UNRECORDED_ACQUISITION_FIELDS,
+    FRAME_TABLE_SHA256_JSON_PATH,
+    INTAKE_CLASS_COLUMN,
+)
 from .temp_store_guard import assert_temp_store_registration_allowed
 from .zarr_open import open_zarr_group_non_consolidated
 
@@ -616,6 +635,221 @@ def _verify_import_receipt(
     return receipt.receipt_sha256
 
 
+def import_intake_class(
+    evidence: SourceRecordingIdentityClaim,
+    receipt: RecordingImportReceipt,
+) -> str | None:
+    """The intake class of one import, read from its identity claim and its receipt.
+
+    An external import states its route twice: its identity claim carries the
+    ``session_id_minting`` block, and its receipt was issued under the external
+    importer's producer id. With both, the import is ``external_unsealed_v1``.
+    With neither, it is a sealed import, which gets no class: it is written
+    the way it was before the label existed, and existing rows are not
+    relabelled. One without the other is neither route's import and is
+    refused. A root attribute is never read here.
+    """
+
+    minted = evidence.identity.session_id_minting is not None
+    external_receipt = receipt.producer_id == EXTERNAL_RECORDING_IMPORT_PRODUCER_ID
+    if minted and external_receipt:
+        return INTAKE_CLASS_EXTERNAL
+    if minted:
+        raise RecordingIdentityProjectionConflict(
+            "the identity claim carries a minted session id (session_id_minting) "
+            "but the import receipt was issued by the sealed route's importer: "
+            "this is neither an external import nor a sealed one"
+        )
+    if external_receipt:
+        raise RecordingIdentityProjectionConflict(
+            "the import receipt was issued by the external importer but the "
+            "identity claim carries no session_id_minting block: this is "
+            "neither an external import nor a sealed one"
+        )
+    return None
+
+
+def _external_intake_record(
+    *,
+    resolved: Path,
+    evidence: SourceRecordingIdentityClaim,
+    receipt: RecordingImportReceipt,
+) -> tuple[Path, dict[str, Any], dict[str, Any]]:
+    """Return the ``external_intake`` record of an external import, checked.
+
+    The record is a root attribute, and a root attribute alone proves
+    nothing. It is trusted only when ``receipt`` is the published import
+    receipt (callers verify the sidecar with ``_verify_import_receipt``), that
+    receipt was issued under the external importer's producer id for a claim
+    with the minting block, and ``canonical_json_sha256(record)`` equals the
+    receipt's ``producer.config_sha256``. The record must also state the
+    external class and agree with the root, the manifest, the identity claim
+    and the claim's minting block, and the store's consolidated metadata must
+    carry the same record. Returns the recording directory, the manifest and
+    the record.
+    """
+
+    import zarr
+
+    def refuse(message: str) -> RecordingIdentityProjectionConflict:
+        return RecordingIdentityProjectionConflict(f"external import of {resolved}: {message}")
+
+    minting = evidence.identity.session_id_minting
+    if minting is None:
+        raise refuse("the identity claim carries no session_id_minting block")
+    if import_intake_class(evidence, receipt) != INTAKE_CLASS_EXTERNAL:
+        raise refuse("the import receipt was not issued by the external route")
+    recording_dir = recording_directory_for_source_target(resolved)
+    try:
+        manifest = load_strict_json_object(recording_dir / "recording_manifest.json")
+        root = zarr.open_group(
+            str(resolved), mode="r", zarr_format=3, use_consolidated=False
+        )
+        record = root.attrs.get(EXTERNAL_INTAKE_RECORD_ATTR)
+        if type(record) is not dict or record.get("schema_id") != EXTERNAL_INTAKE_RECORD_SCHEMA:
+            raise refuse(f"the root carries no {EXTERNAL_INTAKE_RECORD_SCHEMA} record")
+        if canonical_json_sha256(record) != receipt.config_sha256:
+            raise refuse("the external_intake record is not the one the receipt binds")
+        for name in (INTAKE_CLASS_ATTR, PRODUCER_PROFILE_ID_ATTR):
+            if not (record.get(name) == root.attrs.get(name) == manifest.get(name)):
+                raise refuse(f"{name} differs between the record, the root and the manifest")
+        if record[INTAKE_CLASS_ATTR] != INTAKE_CLASS_EXTERNAL:
+            raise refuse("the recording is not of the external intake class")
+        if record["identity"] != evidence.identity.manifest_fields():
+            raise refuse("the record's identity is not the claimed identity")
+        if record["delivery"] != manifest.get(EXTERNAL_DELIVERY_ATTR):
+            raise refuse("the record's delivery is not the manifest's")
+        if record["files"]["frame_table"]["sha256"] != minting.frame_table_sha256:
+            raise refuse("the session id was not minted from the stored frame table")
+        try:
+            published = zarr.open_group(
+                str(resolved), mode="r", zarr_format=3, use_consolidated=True
+            )
+        except ValueError as exc:
+            raise refuse(f"the store has no consolidated metadata: {exc}") from exc
+        if published.attrs.get(EXTERNAL_INTAKE_RECORD_ATTR) != record:
+            raise refuse("the consolidated metadata does not carry the external_intake record")
+    except RecordingIdentityAuthorityError:
+        raise
+    except (KeyError, TypeError) as exc:
+        raise refuse(f"the external_intake record is malformed: {exc!r}") from exc
+    except SourceRecordingIdentityError as exc:
+        raise RecordingIdentityAuthorityError(str(exc)) from exc
+    return recording_dir, manifest, record
+
+
+def _verify_external_import_files(
+    recording_dir: Path,
+    record: Mapping[str, Any],
+    *,
+    hash_files: bool,
+) -> None:
+    """Check every file the ``external_intake`` record lists, in the store.
+
+    Each must be a read-only regular file of the recorded size. With
+    ``hash_files`` its sha256 must be the recorded one (a full read of the
+    video); without, its modification time must be the recorded one.
+    """
+
+    from fisheye.shared.recording_transfer_snapshot import file_ref
+
+    write_bits = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+    for item in record["files"].values():
+        if "relative_path" not in item:
+            continue  # stored as missing (no keyframe file in the delivered folder)
+        relative = item["relative_path"]
+        info = (recording_dir / relative).lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & write_bits:
+            raise RecordingIdentityProjectionConflict(
+                f"{relative} is not a read-only regular file"
+            )
+        if info.st_size != item["size_bytes"]:
+            raise RecordingIdentityProjectionConflict(
+                f"{relative} has another size than recorded"
+            )
+        if hash_files:
+            if file_ref(recording_dir, relative)["sha256"] != item["sha256"]:
+                raise RecordingIdentityProjectionConflict(
+                    f"{relative} has another sha256 than recorded"
+                )
+        elif info.st_mtime_ns != item["mtime_ns"]:
+            raise RecordingIdentityProjectionConflict(
+                f"{relative} was modified after it was recorded"
+            )
+
+
+def _verify_external_frame_count_proof(
+    root: Any,
+    *,
+    recording_dir: Path,
+    record: Mapping[str, Any],
+    frame: BoundAcquisitionCameraFrame,
+    authority_path: str,
+    clock: Any,
+) -> None:
+    """Require the frame-count proof an external import declared, and no other.
+
+    No detector has decoded an external recording's video, so its frame count
+    stands on the proof the importer stamped on the frame domain's node
+    (``fisheye.shared.acquisition_frame_count_proof``). The proof's own reader
+    holds it against the frame record, the root's video metadata, the frame
+    table's bytes and the published clock (row count and table checksum).
+    Here it must also be the proof the receipt-bound ``external_intake``
+    record names, on the node that record names, for the video checksum that
+    record lists. An import without the entry is not registered.
+    """
+
+    from fisheye.shared.acquisition_frame_count_proof import (
+        ACQUISITION_FRAME_COUNT_PROOF_ATTR,
+        AcquisitionFrameCountProofError,
+        require_declared_frame_count_proof,
+    )
+
+    named = record.get("frame_count_proof")
+    if type(named) is not dict or set(named) != {"proof", "record_sha256", "attr", "node"}:
+        raise RecordingIdentityAuthorityError(
+            "the external_intake record names no frame-count proof: the import "
+            "declared nothing behind its frame count"
+        )
+    if named["attr"] != ACQUISITION_FRAME_COUNT_PROOF_ATTR or named["node"] != authority_path:
+        raise RecordingIdentityAuthorityError(
+            "the external_intake record names a frame-count proof that is not on "
+            "the acquisition frame record's node"
+        )
+    video = dict(root.attrs).get("source_video_metadata")
+    try:
+        declared = require_declared_frame_count_proof(
+            root[authority_path],
+            recording_dir=recording_dir,
+            frame_record_ref=frame.record_ref,
+            frame_record_sha256=frame.record_sha256,
+            video=video,
+            total_frames=frame.record.source_total_frames,
+            clock_row_count=clock.row_count,
+            clock_source_kind=clock.record["source"]["kind"],
+            clock_frame_table_sha256=clock.record["clock_semantic_evidence"]["frame_table"][
+                "sha256"
+            ],
+        )
+    except AcquisitionFrameCountProofError as exc:
+        raise RecordingIdentityAuthorityError(
+            f"the declared frame-count proof does not verify: {exc}"
+        ) from exc
+    if (
+        declared["proof"] != named["proof"]
+        or declared["record_sha256"] != named["record_sha256"]
+    ):
+        raise RecordingIdentityAuthorityError(
+            "the frame-count proof on the recording is not the one the "
+            "external_intake record names"
+        )
+    if declared["source_video_sha256"] != record["files"]["video"]["sha256"]:
+        raise RecordingIdentityAuthorityError(
+            "the frame-count proof names another video checksum than the "
+            "external_intake record"
+        )
+
+
 def _authority_path_from_record_ref(record_ref: str, *, field: str) -> str:
     if not record_ref.startswith("/") or "@" not in record_ref:
         raise RecordingIdentityProjectionConflict(
@@ -636,19 +870,29 @@ def _verify_live_import_receipt(
     receipt: object,
     require_current_producer_code: bool = False,
     verify_current_surfaces: bool = False,
+    hash_external_files: bool = False,
 ) -> tuple[
     str,
     BoundAcquisitionImportOwnership,
     BoundAcquisitionCameraFrame,
     str,
 ]:
-    """Bind a receipt to stable live acquisition evidence at one read boundary."""
+    """Bind a receipt to stable live acquisition evidence at one read boundary.
+
+    The route is read from the claim and the receipt (``import_intake_class``).
+    For an external import the ``external_intake`` record the receipt binds is
+    checked on every call; its files and its clock are checked with the other
+    current surfaces, when ``verify_current_surfaces`` asks for them.
+    ``hash_external_files`` then reads every file of an external import in
+    full; it has no effect on a sealed import.
+    """
 
     receipt_sha256 = _verify_import_receipt(
         resolved_path=resolved_path,
         evidence=evidence,
         receipt=receipt,
     )
+    external = import_intake_class(evidence, receipt) == INTAKE_CLASS_EXTERNAL
     if require_current_producer_code:
         from fisheye.shared.run_provenance import git_identity
 
@@ -740,6 +984,20 @@ def _verify_live_import_receipt(
         )
     ownership.assert_verified()
     frame.assert_verified()
+    if external:
+        # Checked on every verification of an external import, and before the
+        # other surfaces: a record that is not the receipt's is reported as
+        # that, not as whatever else the change to the root also broke.
+        try:
+            _external_intake_record(
+                resolved=resolved_path, evidence=evidence, receipt=receipt
+            )
+        except RecordingIdentityAuthorityError:
+            raise
+        except Exception as exc:
+            raise RecordingIdentityAuthorityError(
+                f"external import record could not be verified: {exc}"
+            ) from exc
     if verify_current_surfaces or layout == SOURCE_VIDEO_COLLECTION_LAYOUT:
         try:
             _verify_current_import_surfaces(
@@ -747,6 +1005,8 @@ def _verify_live_import_receipt(
                 evidence=evidence,
                 frame=frame,
                 authority_path=frame_path,
+                receipt=receipt,
+                hash_external_files=hash_external_files,
             )
         except RecordingIdentityAuthorityError:
             raise
@@ -778,6 +1038,10 @@ def load_verified_recording_import_receipt(zarr_path: Path) -> RecordingImportRe
     This is the read-only ingestion replay boundary. It uses the same live
     identity/acquisition/sidecar verifier as registry finalization; an existence
     check or the duplicated publication marker alone is not receipt evidence.
+
+    An external import is verified here as well. Which checks run is decided
+    by the identity claim and the receipt (``import_intake_class``), never by a
+    root attribute: see ``_verify_current_import_surfaces``.
     """
 
     resolved = Path(zarr_path).expanduser().resolve()
@@ -803,8 +1067,16 @@ def _verify_current_import_surfaces(
     evidence: SourceRecordingIdentityClaim,
     frame: BoundAcquisitionCameraFrame,
     authority_path: str,
+    receipt: RecordingImportReceipt,
+    hash_external_files: bool = False,
 ) -> None:
-    """Verify replay surfaces; all clipped registry paths use this same boundary."""
+    """Verify replay surfaces; all clipped registry paths use this same boundary.
+
+    The route is read from the claim and the receipt. A sealed import is
+    checked exactly as before. For an external import the frame table is not
+    found and read by the sealed route's rules; see the comment at the
+    external branch below for what is checked in their place.
+    """
 
     from fisheye.shared.zarr.metadata_equivalence import (
         validate_direct_consolidated_subtree,
@@ -827,6 +1099,9 @@ def _verify_current_import_surfaces(
     )
     import zarr
 
+    external = import_intake_class(evidence, receipt) == INTAKE_CLASS_EXTERNAL
+    external_record: dict[str, Any] | None = None
+
     for subtree in ("raw_video", authority_path):
         validate_direct_consolidated_subtree(resolved, subtree_path=subtree)
 
@@ -842,6 +1117,11 @@ def _verify_current_import_surfaces(
     metadata = frame.record.source_video_metadata
     locator = metadata["locator"]
     clipped = metadata["layout"] == SOURCE_VIDEO_COLLECTION_LAYOUT
+    if external and clipped:
+        raise RecordingIdentityAuthorityError(
+            "an external import holds one video per recording; a clipped "
+            "collection is not an external import"
+        )
     if clipped:
         if manifest.get("video_streams") is not None:
             raise RecordingIdentityAuthorityError(
@@ -904,12 +1184,66 @@ def _verify_current_import_surfaces(
                 raise RecordingIdentityAuthorityError(
                     "source video differs from the declared full-frame stream"
                 )
-        source = clock_contract.load_acquisition_frame_clock_source(
-            recording_dir,
-            camera_id=evidence.identity.camera_id,
-            video_path=recording_dir / locator["relative_path"],
-            expected_frame_count=frame.record.source_total_frames,
-        )
+        if external:
+            # The sealed route binds the manifest's full-frame video to the
+            # acquisition record (above) and then lets the sealed clock loader
+            # find the frame table beside the video and read it with the lab
+            # Orange's column meanings. An external import is checked against
+            # the ``external_intake`` record its receipt binds instead:
+            #   1. the record is the one the receipt binds, states the
+            #      external class, and agrees with the root, the manifest,
+            #      the identity claim and the claim's minting block
+            #      (``_external_intake_record``);
+            #   2. the manifest declares the full stream, and its video and
+            #      frame table are the record's files (the video is also the
+            #      acquisition record's, checked above);
+            #   3. every file the record lists is a read-only regular file of
+            #      the recorded size, with the recorded modification time, or
+            #      with the recorded sha256 when ``hash_external_files`` asks
+            #      for a full read;
+            #   4. the frame table's recorded sha256 is the one the session id
+            #      was minted from (part of 1);
+            #   5. the clock source is rebuilt from the record's frame table
+            #      by the external loader, under the producer profile the
+            #      record names, and must give the published clock's digest
+            #      (compared below, as for a sealed import), and the published
+            #      clock must be the one the record names;
+            #   6. the declared frame-count proof on the frame domain's node
+            #      verifies against the frame record, the video metadata, the
+            #      frame table and the published clock, and is the one the
+            #      record names (checked below, once the clock is resolved).
+            _recording_dir, _manifest, external_record = _external_intake_record(
+                resolved=resolved, evidence=evidence, receipt=receipt
+            )
+            declared_full = (manifest.get("video_streams") or {}).get("streams", {}).get("full")
+            recorded_files = external_record["files"]
+            if (
+                not isinstance(declared_full, Mapping)
+                or declared_full.get("video") != recorded_files["video"]["relative_path"]
+                or declared_full.get("frame_clock_metadata")
+                != recorded_files["frame_table"]["relative_path"]
+            ):
+                raise RecordingIdentityAuthorityError(
+                    "the manifest's full stream is not the video and frame table "
+                    "the external_intake record names"
+                )
+            _verify_external_import_files(
+                recording_dir, external_record, hash_files=hash_external_files
+            )
+            source = clock_contract.load_external_acquisition_frame_clock_source(
+                recording_dir,
+                camera_id=evidence.identity.camera_id,
+                frame_table_path=recorded_files["frame_table"]["relative_path"],
+                producer_profile_id=external_record[PRODUCER_PROFILE_ID_ATTR],
+                expected_frame_count=frame.record.source_total_frames,
+            )
+        else:
+            source = clock_contract.load_acquisition_frame_clock_source(
+                recording_dir,
+                camera_id=evidence.identity.camera_id,
+                video_path=recording_dir / locator["relative_path"],
+                expected_frame_count=frame.record.source_total_frames,
+            )
     root = zarr.open_group(str(resolved), mode="r", use_consolidated=False)
     context_attrs = manifest_context_attrs(manifest)
     for field in ("recording_type", "recording_subtype", "behavior_mode"):
@@ -925,6 +1259,15 @@ def _verify_current_import_surfaces(
     if source is None and clock is not None:
         raise RecordingIdentityAuthorityError(
             "published clock has no live source evidence"
+        )
+    if external_record is not None and (
+        clock is None
+        or clock.record_sha256 != external_record["frame_clock"]["record_sha256"]
+        or clock.record["source"]["kind"]
+        != clock_contract.EXTERNAL_FRAME_TABLE_SOURCE_KIND
+    ):
+        raise RecordingIdentityAuthorityError(
+            "the published frame clock is not the external clock the record names"
         )
     if source is not None:
         # Reuse the clock owner's existing persisted grammar, including source
@@ -944,6 +1287,17 @@ def _verify_current_import_surfaces(
         validate_direct_consolidated_subtree(
             resolved,
             subtree_path=clock_contract.ACQUISITION_FRAME_CLOCK_RUNS_PATH,
+        )
+    # After the clock is known to rebuild from the stored frame table, so a
+    # changed table is reported as the clock's difference, as it was before.
+    if external_record is not None:
+        _verify_external_frame_count_proof(
+            root,
+            recording_dir=recording_dir,
+            record=external_record,
+            frame=frame,
+            authority_path=authority_path,
+            clock=clock,
         )
     streams = (manifest.get("video_streams") or {}).get("streams", {})
     if clipped and inventory is not None:
@@ -966,6 +1320,148 @@ def _verify_current_import_surfaces(
         validate_direct_consolidated_subtree(
             resolved, subtree_path="analysis/acquisition_video_streams"
         )
+
+
+def verify_external_recording_import(
+    zarr_path: Path | str, *, hash_files: bool = False
+) -> tuple[SourceRecordingIdentityClaim, RecordingImportReceipt, Path, dict[str, Any]]:
+    """Verify one store recording that the external importer wrote. Reads only.
+
+    For a consumer outside the registry and the intake package (a training
+    base step, for example) that must not build on a store the registry would
+    refuse. It is the check the registry runs before it writes a row for an
+    external recording: exactly one import receipt, issued by the external
+    importer for a claim with the ``session_id_minting`` block; the receipt
+    matches the live identity and acquisition records; the ``external_intake``
+    record is the one the receipt binds and agrees with the manifest and the
+    root; every recorded file is in place, read-only and of the recorded size,
+    with the recorded modification time, or with the recorded sha256 when
+    ``hash_files`` is true (a full read of the video); the published clock is
+    the record's and rebuilds from the store's frame table.
+
+    Returns the identity claim, the receipt, the recording directory and the
+    ``external_intake`` record. Raises ``RecordingIdentityAuthorityError``
+    (or ``OSError`` / ``ValueError`` from a store that cannot be read).
+    """
+
+    resolved = Path(zarr_path).resolve()
+    evidence = collect_regular_source_recording_identity(resolved)
+    if evidence.identity.session_id_minting is None:
+        raise RecordingIdentityProjectionConflict(
+            f"external import of {resolved}: the identity claim carries no "
+            "session_id_minting block"
+        )
+    paths = recording_import_receipt_paths(resolved)
+    if len(paths) != 1:
+        raise RecordingIdentityProjectionConflict(
+            f"external import of {resolved}: {len(paths)} import receipts; an "
+            "external recording has exactly one"
+        )
+    receipt = RecordingImportReceipt.from_path(paths[0])
+    if receipt.producer_id != EXTERNAL_RECORDING_IMPORT_PRODUCER_ID:
+        raise RecordingIdentityProjectionConflict(
+            f"external import of {resolved}: the import receipt was not issued by "
+            "the external route"
+        )
+    _verify_live_import_receipt(
+        resolved_path=resolved,
+        evidence=evidence,
+        receipt=receipt,
+        verify_current_surfaces=True,
+        hash_external_files=hash_files,
+    )
+    recording_dir, _manifest, record = _external_intake_record(
+        resolved=resolved, evidence=evidence, receipt=receipt
+    )
+    return evidence, receipt, recording_dir, record
+
+
+def _refuse_frame_table_registered_elsewhere(
+    conn: sqlite3.Connection,
+    evidence: SourceRecordingIdentityClaim,
+) -> None:
+    """Refuse a frame table that another recording id is registered with.
+
+    An external recording's session id is minted from its camera serial and
+    its frame table's sha256, so the same table under another serial gives
+    another recording id. The trigger
+    ``recording_identity_revisions_reject_duplicate_frame_table`` aborts that
+    insert; this lookup runs first and says which recording holds the table.
+    A claim without the minting block (every sealed import) is not looked up.
+    """
+
+    minting = evidence.identity.session_id_minting
+    if minting is None:
+        return
+    rows = conn.execute(
+        f"""
+        SELECT DISTINCT revision.recording_id AS recording_id,
+               json_extract(stored.evidence_json, '$.session_id_minting.camera_serial')
+                   AS camera_serial
+        FROM recording_identity_revisions revision
+        INNER JOIN recording_identity_evidence stored
+            ON stored.evidence_digest = revision.evidence_digest
+        WHERE json_extract(stored.evidence_json, '{FRAME_TABLE_SHA256_JSON_PATH}') = ?
+          AND revision.recording_id != ?
+        ORDER BY revision.recording_id;
+        """,
+        (minting.frame_table_sha256, evidence.identity.recording_id),
+    ).fetchall()
+    if rows:
+        holders = ", ".join(
+            f"{row['recording_id']} (camera serial {row['camera_serial']})" for row in rows
+        )
+        raise RecordingIdentityProjectionConflict(
+            f"the frame table with sha256 {minting.frame_table_sha256} is already "
+            f"registered as {holders}; it cannot also be registered as "
+            f"{evidence.identity.recording_id} (camera serial {minting.camera_serial}): "
+            "one frame table belongs to one recording"
+        )
+
+
+def _preflight_intake_class(
+    recording: sqlite3.Row | None,
+    *,
+    recording_id: str,
+    intake_class: str | None,
+) -> None:
+    """Refuse an import whose class is not the one of the existing row.
+
+    The class is written once, in the INSERT that creates the row, and only
+    there. A row that already exists is never given one: a row without a
+    class that an external import finds under its recording id was created by
+    another store that named the recording before it was registered, and
+    whatever that store stated (protocol, rig, subject, fish, provenance) is
+    on it and on the rows that hang from it. Giving that row the class would
+    publish those statements as facts of an external recording, whose unknown
+    facts must read NULL. So the registration is refused and writes nothing;
+    the row is removed by the registry's owner before the recording can be
+    registered. The immutability trigger
+    ``recordings_reject_intake_class_change`` stays behind this.
+    """
+
+    if recording is None:
+        return
+    stored = recording[INTAKE_CLASS_COLUMN]
+    if stored == intake_class:
+        return
+    if stored is not None:
+        raise RecordingIdentityProjectionConflict(
+            f"recording {recording_id} is registered with intake class {stored!r}; "
+            f"this import is of class {intake_class!r} (None means a sealed import, "
+            "which carries no class). The class is written once and never changes"
+        )
+    raise RecordingIdentityProjectionConflict(
+        f"recording {recording_id} already has a registry row without an intake "
+        f"class, and this import is of class {intake_class!r}: another store named "
+        "this recording before its import was registered, and what that store "
+        "stated is on the row. The class is written only when the row is created, "
+        "so nothing was written. To recover: delete or move the store that was "
+        "scanned first, then have the registry's owner remove the existing row and "
+        "the rows that hang from it; after that this registration can be repeated. "
+        "Register an external recording before anything derived from it is built "
+        "or scanned"
+    )
 
 
 def _preflight_receipt_binding(
@@ -1374,7 +1870,7 @@ class RegistryRecordingIdentityMixin:
 
         row = self.conn.execute(
             """
-            SELECT recording_path, camera_id
+            SELECT recording_path, camera_id, intake_class
             FROM recordings
             WHERE recording_id = ? AND session_uuid = ?;
             """,
@@ -1383,6 +1879,21 @@ class RegistryRecordingIdentityMixin:
         if row is None:
             raise RecordingIdentityAuthorityError(
                 "current source recording metadata requires its authority row"
+            )
+        # The class is written once, at registration. A sync compares the
+        # row with the store's root attribute and stops when they differ:
+        # without this, a root that lost the attribute would be mirrored as
+        # NULL. (The row is compared with the verified import's class before
+        # this is called: ``_refuse_class_other_than_the_verified_import``.)
+        # The immutability trigger stays behind both as the backstop.
+        stored_class = normalize_attr(row[INTAKE_CLASS_COLUMN])
+        root_class = normalize_attr(context.get(INTAKE_CLASS_COLUMN))
+        if root_class != stored_class:
+            raise RecordingIdentityAuthorityError(
+                f"recordings.intake_class of {recording_id} is {stored_class!r} and the "
+                f"store root at {recording_path} now states intake_class={root_class!r}; "
+                "the class is written once at registration and a sync never changes "
+                "it, so nothing was written"
             )
         canonical_recording_path = str(Path(recording_path).resolve())
         for field, expected in (
@@ -1416,6 +1927,8 @@ class RegistryRecordingIdentityMixin:
             "recording_context_schema_version",
             "recording_intent",
             "data_origin",
+            # Compared above; written with the value the row already holds.
+            INTAKE_CLASS_COLUMN,
         )
         # Decision 4 (2026-10-07 intake single-writer design): a receipt-bound
         # current-source row mirrors the authority exactly, NULL included, so a
@@ -1472,6 +1985,7 @@ class RegistryRecordingIdentityMixin:
             zarr_path=identity.zarr_path,
             metadata=metadata,
         )
+        self._refuse_class_other_than_the_verified_import(verified)
         self._project_nonidentity_from_root(
             root,
             identity.zarr_path,
@@ -1482,6 +1996,127 @@ class RegistryRecordingIdentityMixin:
             authoritative_current_source=True,
             verified_camera_id=verified.acquisition_frame.record.camera_id,
         )
+
+    def _refuse_class_other_than_the_verified_import(
+        self, verified: VerifiedRecordingImport
+    ) -> None:
+        """Stop a sync whose row holds another class than its verified import.
+
+        The import's class is read from its bound claim and its receipt
+        (``import_intake_class``); the row's class was written at
+        registration. They can differ only if the row was changed behind the
+        authority, and then nothing more is written for the recording.
+        """
+
+        evidence = _load_stored_evidence(
+            self.conn, verified.identity.evidence_digest, required=True
+        )
+        assert evidence is not None
+        verified_class = import_intake_class(evidence, verified.receipt)
+        row = self.conn.execute(
+            f"SELECT {INTAKE_CLASS_COLUMN} FROM recordings WHERE recording_id = ?;",
+            (verified.identity.recording_id,),
+        ).fetchone()
+        stored_class = None if row is None else normalize_attr(row[0])
+        if stored_class != verified_class:
+            raise RecordingIdentityAuthorityError(
+                f"recordings.intake_class of {verified.identity.recording_id} is "
+                f"{stored_class!r} and its verified import is of class {verified_class!r}; "
+                "the class is written once at registration and a sync never changes it"
+            )
+
+    @staticmethod
+    def declared_intake_class_context(
+        root_attrs: Mapping[str, Any], extracted: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Finish what ``registry.db._extract_recording_context`` returns for a root.
+
+        A root without an ``intake_class`` attribute returns ``extracted``
+        unchanged: exactly what it returned before the class existed. A root
+        that carries the attribute also returns it, under the same name, read
+        from the root alone (never from the session context or the manifest);
+        the mirror of a receipt-bound row compares it with the row. For a
+        root that declares the external class every field outside
+        ``EXTERNAL_RECORDING_CONTEXT_FIELDS`` is returned as None: the
+        producer did not record it, so a value found in an attribute, the
+        session context or the manifest is not a fact of the recording.
+        """
+
+        declared = normalize_attr(root_attrs.get(INTAKE_CLASS_ATTR))
+        if declared is None:
+            return extracted
+        extracted = {**extracted, INTAKE_CLASS_COLUMN: str(declared)}
+        if declared == INTAKE_CLASS_EXTERNAL:
+            return {
+                field: (value if field in EXTERNAL_RECORDING_CONTEXT_FIELDS else None)
+                for field, value in extracted.items()
+            }
+        return extracted
+
+    @staticmethod
+    def without_intake_class(recording_context: Mapping[str, Any]) -> dict[str, Any]:
+        """The extracted context for ``upsert_recording``, which never writes the class.
+
+        Only a verified import writes ``intake_class``, when it creates the row.
+        """
+
+        return {
+            field: value
+            for field, value in recording_context.items()
+            if field != INTAKE_CLASS_COLUMN
+        }
+
+    def _external_projection(
+        self,
+        root: Any,
+        recording_id: str | None,
+        acquisition: Mapping[str, Any],
+    ) -> tuple[bool, dict[str, Any]]:
+        """Whether a store is projected as an external recording's, and its acquisition.
+
+        True if and only if the store names a recording whose ``recordings``
+        row holds the external class (one indexed read, NULL for every sealed
+        recording). The row's class was written once, by the verified import
+        that created the row; a root attribute never decides it. A root that
+        declares the external class while the row does not hold it, or while
+        there is no row, is refused: projecting it would empty the protocol,
+        subject, session context, camera settings and fish resolutions of a
+        recording that is not external (a derived store of a lab recording,
+        or a recording registered before identities existed). The other
+        Orange records no protocol, no subject, no session context, no camera
+        settings and no dish (design section 3). A value for one of them found in such a store was written
+        after intake and is not projected: the caller in ``registry.db``
+        reads no protocol, no subject snapshot, no session context and no
+        fish resolution when this returns True, and the acquisition mapping
+        returned here has every field of
+        ``EXTERNAL_UNRECORDED_ACQUISITION_FIELDS`` set to None. A later
+        declaration needs its own path through intake.
+        """
+
+        declared = normalize_attr(root.attrs.get(INTAKE_CLASS_ATTR)) == INTAKE_CLASS_EXTERNAL
+        row = None
+        if recording_id is not None:
+            row = self.conn.execute(
+                f"SELECT {INTAKE_CLASS_COLUMN} FROM recordings WHERE recording_id = ?;",
+                (recording_id,),
+            ).fetchone()
+        stored_class = None if row is None else normalize_attr(row[0])
+        external = stored_class == INTAKE_CLASS_EXTERNAL
+        if declared and not external:
+            found = (
+                "it names no registered recording"
+                if row is None
+                else f"recordings.{INTAKE_CLASS_COLUMN} of {recording_id} is {stored_class!r}"
+            )
+            raise RecordingIdentityAuthorityError(
+                f"the store root states {INTAKE_CLASS_ATTR}={INTAKE_CLASS_EXTERNAL!r} but "
+                f"{found}; a recording is external only when its verified import "
+                "registered it as external (register-external), so nothing of this "
+                "store is projected"
+            )
+        if not external:
+            return False, dict(acquisition)
+        return True, {**acquisition, **dict.fromkeys(EXTERNAL_UNRECORDED_ACQUISITION_FIELDS)}
 
     def finalize_current_source_import(
         self,
@@ -1694,6 +2329,10 @@ class RegistryRecordingIdentityMixin:
             evidence=evidence,
             receipt=import_receipt,
         )
+        # The class this registration writes. It is read from the claim and
+        # the receipt, never from a root attribute: 'external_unsealed_v1'
+        # for an external import, NULL for a sealed one.
+        intake_class = import_intake_class(evidence, import_receipt)
 
         registry_schema_version = _schema_ready(self.conn)
         assert_temp_store_registration_allowed(
@@ -1722,6 +2361,10 @@ class RegistryRecordingIdentityMixin:
                     evidence=locked_evidence,
                     receipt=import_receipt,
                     require_current_producer_code=True,
+                    # An external recording gets a registry row only after its
+                    # files and its clock were checked here, with the external
+                    # loader. A sealed import is verified as before.
+                    verify_current_surfaces=intake_class == INTAKE_CLASS_EXTERNAL,
                 )
                 path_rows = self.conn.execute(
                     """
@@ -1818,6 +2461,12 @@ class RegistryRecordingIdentityMixin:
                     revision=current_revision,
                 )
                 _preflight_evidence(self.conn, evidence, evidence_json)
+                _refuse_frame_table_registered_elsewhere(self.conn, evidence)
+                _preflight_intake_class(
+                    recording,
+                    recording_id=recording_id,
+                    intake_class=intake_class,
+                )
 
                 scope_id = current_scope or str(uuid4())
                 snapshot_id = current_snapshot or str(uuid4())
@@ -1849,12 +2498,15 @@ class RegistryRecordingIdentityMixin:
                     ),
                 )
                 if recording is None:
+                    # The one place a class is written: once the identity
+                    # pointer below exists, the immutability trigger refuses
+                    # to add one. NULL for a sealed import.
                     self.conn.execute(
                         """
                         INSERT INTO recordings(
                             recording_id, session_uuid, recording_path, camera_id,
-                            created_utc, updated_utc
-                        ) VALUES (?, ?, ?, ?, ?, ?);
+                            created_utc, updated_utc, intake_class
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?);
                         """,
                         (
                             recording_id,
@@ -1863,6 +2515,7 @@ class RegistryRecordingIdentityMixin:
                             source_identity.camera_id,
                             decided_at,
                             decided_at,
+                            intake_class,
                         ),
                     )
                 else:
@@ -2290,7 +2943,9 @@ __all__ = [
     "RegistryRecordingIdentityMixin",
     "canonical_dataset_path_hash",
     "collect_regular_source_recording_identity",
+    "import_intake_class",
     "load_verified_recording_import_receipt",
     "load_verified_registry_recording_import",
     "recording_directory_for_source_target",
+    "verify_external_recording_import",
 ]
