@@ -48,6 +48,7 @@ from fisheye.shared.tailcyclenet_terminal_adapter import (
     build_terminal_keypoint_arrays,
     load_tailcyclenet_predictions,
     pose_schema_labels_and_edges,
+    tailcyclenet_environment_identity,
     whole_crop_boxes,
 )
 from fisheye.shared.zarr.benchmark_runtime import sha256_array, sha256_file, utc_now
@@ -70,7 +71,6 @@ from fisheye.utils.run_whole_recording_keypoint_terminal import (
 )
 
 
-TAILCYCLENET_ENV_IDENTITY_SCHEMA = "tailcyclenet.env_identity.v1"
 TAILCYCLENET_METHOD = "tailcyclenet"
 STAGED_VIDEO_NAME = "mapped_rows.mp4"
 STAGED_SESSION_ID = "palette"
@@ -105,31 +105,6 @@ with av.open(video) as container:
             raise SystemExit(f"frame {index}: not decoded")
 np.savez(output, frames=np.asarray([frames]), indices=np.asarray(wanted), planes=np.stack(planes))
 '''
-
-
-def _environment_identity(environment: Path) -> dict[str, Any]:
-    identity_path = environment / "IDENTITY.json"
-    identity = json.loads(identity_path.read_text(encoding="utf-8"))
-    if (
-        not isinstance(identity, dict)
-        or identity.get("schema") != TAILCYCLENET_ENV_IDENTITY_SCHEMA
-        or Path(str(identity.get("path") or "")).resolve() != environment
-    ):
-        raise ValueError(
-            "TailCycleNet environment identity is missing or names another path."
-        )
-    for name in ("tcn", ".pixi/envs/default/bin/ffmpeg", ".pixi/envs/default/bin/python"):
-        if not (environment / name).is_file():
-            raise FileNotFoundError(f"TailCycleNet environment lacks {name}.")
-    return {
-        "schema": identity["schema"],
-        "repo": identity.get("repo"),
-        "commit": identity.get("commit"),
-        "version": identity.get("version"),
-        "pixi_lock_sha256": identity.get("pixi_lock_sha256"),
-        "path": str(environment),
-        "identity_sha256": sha256_file(identity_path),
-    }
 
 
 def _frame_check_indices(row_count: int, *, count: int) -> list[int]:
@@ -310,7 +285,7 @@ def run_whole_recording_tailcyclenet_terminal(
         raise ValueError(
             "Lossless staging requires even crop dimensions; refusing to pad or resize."
         )
-    identity = _environment_identity(environment)
+    identity = tailcyclenet_environment_identity(environment)
     observed_model_sha256 = sha256_file(model_path)
     if observed_model_sha256 != str(expected_model_sha256):
         raise ValueError("TailCycleNet model bytes differ from the expected SHA-256.")

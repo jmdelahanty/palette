@@ -1126,7 +1126,6 @@ def test_candidate_validator_requires_all_four_v2_runs_in_plan(tmp_path: Path) -
     with pytest.raises(ValueError, match="incomplete"):
         registry_finalize_mod.finalize_registry(
             run_root,
-            registry_path=tmp_path / "registry.sqlite",
             apply=False,
         )
 
@@ -1135,7 +1134,6 @@ def test_candidate_validator_forbids_registry_or_selector_activation(tmp_path: P
     with pytest.raises(RuntimeError, match="separate reviewed selector/registry"):
         registry_finalize_mod.finalize_registry(
             tmp_path / "run",
-            registry_path=tmp_path / "registry.sqlite",
             apply=True,
         )
 

@@ -13,6 +13,7 @@ Nothing in this module writes a store or runs a model.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import tomllib
 from typing import Any, Mapping, Sequence
@@ -29,9 +30,11 @@ from fisheye.shared.pose_model_schema_binding import (
     build_explicit_pose_model_schema_binding,
 )
 from fisheye.shared.pose_schema import PoseSchema
+from fisheye.shared.zarr.benchmark_runtime import sha256_file
 from fisheye.shared.zarr.keypoint_manifest import KeypointPreprocessingReference
 
 
+TAILCYCLENET_ENV_IDENTITY_SCHEMA = "tailcyclenet.env_identity.v1"
 TAILCYCLENET_PREPROCESSING_PROFILE_ID = "tailcyclenet_flat_cache_v1"
 TAILCYCLENET_PREPROCESSING_PROFILE_VERSION = 1
 TAILCYCLENET_PREPROCESSING_INPUT_MODE = "flat_bin_node_scratch"
@@ -68,6 +71,37 @@ TERMINAL_ARRAY_PATHS = (
 
 class TailCycleNetAdapterError(ValueError):
     """The prediction session cannot be bound to the requested crop rows."""
+
+
+def tailcyclenet_environment_identity(environment: Path) -> dict[str, Any]:
+    """Read and check one pinned TailCycleNet environment.
+
+    ``environment`` must already be resolved.  The terminal job and the planner
+    both call this, so a plan and the job it submits state the same identity.
+    """
+
+    identity_path = environment / "IDENTITY.json"
+    identity = json.loads(identity_path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(identity, dict)
+        or identity.get("schema") != TAILCYCLENET_ENV_IDENTITY_SCHEMA
+        or Path(str(identity.get("path") or "")).resolve() != environment
+    ):
+        raise ValueError(
+            "TailCycleNet environment identity is missing or names another path."
+        )
+    for name in ("tcn", ".pixi/envs/default/bin/ffmpeg", ".pixi/envs/default/bin/python"):
+        if not (environment / name).is_file():
+            raise FileNotFoundError(f"TailCycleNet environment lacks {name}.")
+    return {
+        "schema": identity["schema"],
+        "repo": identity.get("repo"),
+        "commit": identity.get("commit"),
+        "version": identity.get("version"),
+        "pixi_lock_sha256": identity.get("pixi_lock_sha256"),
+        "path": str(environment),
+        "identity_sha256": sha256_file(identity_path),
+    }
 
 
 def limited_to_full_stretch_lut() -> np.ndarray:
