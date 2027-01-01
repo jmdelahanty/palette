@@ -1778,6 +1778,10 @@ def test_error_while_planning_reports_failed_plan_unchanged(
         assert failed["error"] == "OSError: injected read error while planning"
     assert _tree(plain["recording"]) == before
     assert not plain["staging"].exists()
+    assert (
+        "  1 / failed / plan / unchanged / false / false|true / null\n"
+        in driver.MATERIALIZE_OUTCOMES
+    )
 
 
 def test_error_while_planning_with_the_name_present_reports_already_present(
@@ -1803,6 +1807,10 @@ def test_error_while_planning_with_the_name_present_reports_already_present(
     assert failed["error"] == "OSError: injected read error while planning"
     assert _tree(plain["recording"]) == before
     assert not plain["staging"].exists()
+    assert (
+        "  1 / failed / plan / run_name_already_present / true / false|true / null\n"
+        in driver.MATERIALIZE_OUTCOMES
+    )
 
 
 def test_compute_failure_before_the_staging_store_reports_no_staging_store(
@@ -1826,6 +1834,10 @@ def test_compute_failure_before_the_staging_store_reports_no_staging_store(
     assert failed["staging_store"] == str((plain["staging"] / f"{RUN}.zarr").resolve())
     assert not (plain["staging"] / f"{RUN}.zarr").exists()
     assert _tree(plain["recording"]) == before
+    assert (
+        "  1 / failed / compute / unchanged / false / false / null\n"
+        in driver.MATERIALIZE_OUTCOMES
+    )
 
 
 def test_command_line_error_exits_2_with_usage_and_no_json(
@@ -1847,6 +1859,10 @@ def test_command_line_error_exits_2_with_usage_and_no_json(
             with pytest.raises(ValueError):
                 json.loads(line)
     assert not plain["staging"].exists()
+    assert (
+        "  2 / no report: argparse usage text on stderr, no JSON\n"
+        in driver.MATERIALIZE_OUTCOMES
+    )
 
 
 def test_outcome_table_is_the_same_in_the_docstring_and_the_help() -> None:
