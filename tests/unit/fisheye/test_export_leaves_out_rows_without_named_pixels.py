@@ -1931,3 +1931,74 @@ def test_a_row_the_seed_marked_on_one_component_only_agrees_with_a_crop_run_that
     assert np.flatnonzero(exclusion.excluded_rows).tolist() == UNNAMED
     assert not sv.refined_run_row_validity(store, RUN)[UNNAMED].any()
 
+
+# --- a known limit, pinned: a never-seeded run whose crop run loses what names its rows ---------
+
+ROW_EVIDENCE_ARRAYS = ("fallback_reason_codes", "source_crop_meta_row_indices", "source_crop_video_frame_indices",
+                       "source_crop_local_frame_ids")
+
+
+def _lose_the_provider_attribute(crop) -> None:
+    del crop.attrs["training_materialization_provider"]
+
+
+def _lose_every_row_evidence_array(crop) -> None:
+    for name in ROW_EVIDENCE_ARRAYS:
+        del crop[name]
+
+
+# (what is removed from the hybrid crop run, whether it can still be named by row, the check's status)
+EVIDENCE_LOST_UNDER_A_NEVER_SEEDED_RUN = {
+    "the provider attribute": (_lose_the_provider_attribute, False, "labels_and_images_changed"),
+    "the pixel_verification attribute": (_lose_pixel_verification, True, "labels_and_images_changed"),
+    "every row evidence array": (_lose_every_row_evidence_array, True, "labels_changed"),
+    **{f"the {name} array": ((lambda name: lambda crop: crop.__delitem__(name))(name), True, "labels_changed")
+       for name in ROW_EVIDENCE_ARRAYS},
+}
+
+
+@pytest.mark.parametrize("name", sorted(EVIDENCE_LOST_UNDER_A_NEVER_SEEDED_RUN))
+def test_a_never_seeded_run_exports_its_fallback_rows_once_its_crop_run_loses_what_names_its_rows(
+    tmp_path: Path, name: str
+) -> None:
+    """Not wanted, not closed by this change: docs/training_data_workflow.md, "What this does not cover".
+
+    The crop run's ``pixel_source_codes`` still say rows 1 and 3 were cut
+    from the full frame, but without the removed piece the reader names no
+    row, so the rule excludes nothing, every row is exported and the set
+    records nothing about it. A run made from a seed that could write the
+    reason is refused in the same situation
+    (test_a_v4_run_whose_crop_run_lost_a_piece_of_evidence_is_refused_not_exported_whole).
+    The check command does report the edit against an export made before it.
+    """
+
+    from fisheye.shared.zarr.crop_consumer import crop_run_row_pixel_sources
+
+    edit, still_named_by_row, status = EVIDENCE_LOST_UNDER_A_NEVER_SEEDED_RUN[name]
+    store = _never_seeded_on_a_hybrid_crop_run(tmp_path)
+    before = _mask_export(store, tmp_path / "before.zarr", run="refined_older")
+    assert np.asarray(_open(before)["source_index/source_roi_idx"][:]).tolist() == NAMED
+    edit(_open(store, "r+")[CROP])
+    crop = _open(store)[CROP]
+    assert np.flatnonzero(np.asarray(crop["pixel_source_codes"][:]) == 1).tolist() == UNNAMED
+    assert crop_run_can_be_named_by_row(crop) is still_named_by_row
+    assert crop_run_row_pixel_sources(crop, run_id=fx.CROP_RUN)["named_row_count"] == 0
+    assert sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, "refined_older").excluded_row_count == 0
+    after = _mask_export(store, tmp_path / "after.zarr", run="refined_older")
+    assert np.asarray(_open(after)["source_index/source_roi_idx"][:]).tolist() == list(range(ROWS))
+    training_export = _training_export(after)
+    assert ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY not in training_export and NOT_JUDGED_KEY not in training_export
+    # Against the export made before the edit the check says so; the later export has nothing to be held to.
+    assert _statuses(before) == [status]
+    assert _statuses(after) == ["unchanged"]
+
+
+def test_a_run_from_a_seed_that_could_not_write_the_reason_has_the_same_limit(tmp_path: Path) -> None:
+    store = _v3_reviewed(tmp_path, fallback_rows=UNNAMED)
+    before = _mask_export(store, tmp_path / "before.zarr")
+    assert np.asarray(_open(before)["source_index/source_roi_idx"][:]).tolist() == NAMED
+    _lose_pixel_verification(_open(store, "r+")[CROP])
+    after = _mask_export(store, tmp_path / "after.zarr")
+    assert np.asarray(_open(after)["source_index/source_roi_idx"][:]).tolist() == list(range(ROWS))
+    assert ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY not in _training_export(after)
+    assert _statuses(before) == ["labels_and_images_changed"]

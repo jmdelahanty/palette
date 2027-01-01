@@ -199,7 +199,9 @@ Who calls it, as of 2026-12-25:
 - **The keypoint-from-masks plan** (`native_mask_tail_review`) refuses such
   rows, or keeps them unsupervised with `--keep-partially-supervised-rows`,
   and names them as rows without a named pixel format, not as empty seed
-  rows.
+  rows. On a crop run the reader refuses (below) it refuses the mask run
+  with the crop run's reason, also for a run that was never seeded, and
+  does not call that missing seed validity.
 - **The training-data catalogue** keeps `mask_seed_validity_status` for what
   was written on the run (a never-seeded run with excluded rows is
   `not_from_a_seed`) and names the excluded rows in
@@ -317,19 +319,52 @@ at all and the rule excludes nothing, so a mask drawn on a fallback row
 would be exported again. A mask seed keeps its own record of the rows that
 had no named crop pixels when it was written (reason `crop_pixels_not_named`
 in `seed_reason_code`; the seed validator holds it equal to the crop run's
-unnamed rows). So for a seed run that stores its reasons, and for a refined
-run made from it (an editable run, or an assembled run through its component
-sources), row validity requires the rows the crop run excludes now to be
-exactly the rows the seed wrote as unnamed, and refuses otherwise, naming
-the run, both sets of rows and the crop run. The export refuses with it.
-There is no legitimate way for the two to differ afterwards: a crop run is
-immutable once published, and a crop run that is made again needs a new
+unnamed rows). So for a seed run that could write that reason, and for a
+refined run made from it (an editable run, or an assembled run through its
+component sources), row validity requires the rows the crop run excludes now
+to be exactly the rows the seed wrote as unnamed, and refuses otherwise,
+naming the run, both sets of rows and the crop run. The export refuses with
+it. There is no legitimate way for the two to differ afterwards: a crop run
+is immutable once published, and a crop run that is made again needs a new
 seed. When the seed run, or its reason array, is no longer in the store, a
 run that is a `promptable_subject_mask_seed_v4` seed or was made from one is
 refused as well: the seed held the only record of the rows that were unnamed
 when it was written. A run that was never seeded has no such record and is
-not checked, and neither is a run made from a seed of an earlier method,
-which never wrote that reason.
+not checked.
+
+Which seeds could write the reason is read from the seed itself, and any one
+of three things is enough: the seed records how its crop run named its rows
+(`seed_crop_source` holding `row_naming`, the record the seed validator
+requires of a seed that may write the reason), or its `method` is
+`promptable_subject_mask_seed_v4`, or its reasons hold the code. A seed of
+`promptable_subject_mask_seed_v3` (the seeds of the November 2026 stores)
+shows none of them: it never looked at how its crop run names its rows,
+seeded a row cut from the full frame like any other, and holds the reason
+on no row whatever its crop run. Such a seed is not compared. For it, and
+for a run made from it, the crop run's exclusion applies as for a run that
+was never seeded: the excluded rows are left out and recorded. A seed that
+could write the reason and holds none, on a crop run that leaves rows out,
+is refused. A seed row counts as unnamed when any of its components
+carries the reason; the writer puts it on all of them.
+
+What this does not cover (a named follow-up, not built). A run that was
+never seeded, and a run made from a seed that could not write the reason,
+have only the crop run to go by. If an acquisition-hybrid crop run's
+`training_materialization_provider` attribute, or any of its row-evidence
+arrays (`fallback_reason_codes`, `source_crop_meta_row_indices`,
+`source_crop_video_frame_indices`, `source_crop_local_frame_ids`), or its
+`pixel_verification` attribute is removed while its `pixel_source_codes`
+still hold a fallback code, the reader names no row, so the rule excludes
+nothing: every row of such a mask run is exported, the rows cut from the
+full frame included, and the set records nothing about it (no
+`rows_left_out_for_unnamed_pixels`, no
+`sources_whose_crop_pixel_naming_could_not_be_judged`). A run made from a
+seed that could write the reason is refused in the same situation, as
+above. The check command does report such an edit as a change when an
+export made before it exists, because the attribute or array is in that
+export's source record; an export first made after the edit has nothing to
+be compared with. A test pins this
+(`test_a_never_seeded_run_exports_its_fallback_rows_once_its_crop_run_loses_what_names_its_rows`).
 
 A source left with no row gives no row and stays listed, with its source
 record, as a source with no rows always did (a keypoint source whose selected

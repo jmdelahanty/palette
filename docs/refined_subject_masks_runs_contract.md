@@ -1013,10 +1013,14 @@ export exactly as before. `refined_run_row_validity_terms` reports what was
 written and does not apply this; `refined_run_row_validity` does, and the
 merged export leaves those rows out altogether (no crop, mask, validity or
 index entry; `training_export.rows_left_out_for_unnamed_pixels` names them).
-A run made from a mask seed that stores its reasons is also held to
-that seed: the rows its crop run excludes now must be the rows the seed
-wrote as `crop_pixels_not_named`, and the run is refused when they are not
-(the crop run's evidence changed after seeding).
+A run made from a mask seed that could write `crop_pixels_not_named` is
+also held to that seed: the rows its crop run excludes now must be the rows
+the seed wrote with that reason, and the run is refused when they are not
+(the crop run's evidence changed after seeding). A seed could write it when
+it records `seed_crop_source` with `row_naming`, or its method is
+`promptable_subject_mask_seed_v4`, or its reasons hold the code; a run made
+from a `promptable_subject_mask_seed_v3` seed is not compared and loses
+exactly the rows its crop run excludes, as a run that was never seeded does.
 A run made from a `promptable_subject_mask_seed_v4` seed whose crop run
 cannot be resolved (no `source_crop_run`, or the crop run is absent) is
 refused. Design: `docs/design/2026-12-24-seed-crop-compression/README.md`,
