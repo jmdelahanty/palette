@@ -1109,3 +1109,59 @@ def test_a_seeded_run_whose_seed_run_is_gone_is_not_checked(tmp_path: Path) -> N
     shutil.rmtree(store / "subject_mask_runs" / "seed_001")
     assert np.flatnonzero(sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, RUN).excluded_rows
                           ).tolist() == UNNAMED
+
+
+# --- a never-seeded run with excluded rows is described as what it is (PR #714 review, S4) --
+
+
+def test_the_keypoint_from_masks_plan_says_why_an_excluded_row_of_a_never_seeded_run_is_unsupervised(
+    tmp_path: Path,
+) -> None:
+    """It said "these seed rows were left empty by the model", of a run that has no seed."""
+
+    from fisheye.training import native_mask_tail_review as native
+
+    store = _hybrid_seeded(tmp_path)
+    _editable(store)
+    _unseeded_editable(store)
+    root = _open(store)
+    older = root["refined_subject_masks_runs/refined_older"]
+    with pytest.raises(ValueError, match="Partially supervised mask rows are not accepted") as raised:
+        native._mask_supervision(older, LABELS_LR, ROWS)
+    message = str(raised.value)
+    assert f"{len(UNNAMED)} of {ROWS} rows (first rows {UNNAMED}) lie on crop rows whose pixels have no named " \
+           f"format (crop run {fx.CROP_RUN}; {FALLBACK}: {len(UNNAMED)})" in message
+    assert "seed rows" not in message and "left empty by the model" not in message
+    assert "--keep-partially-supervised-rows" in message
+    # With the option the rows stay, unsupervised, and the record says which rule left them so.
+    supervised, record = native._mask_supervision(older, LABELS_LR, ROWS, keep_partial=True)
+    assert not supervised[UNNAMED].any() and supervised[NAMED].all()
+    assert record["rule"] == "crop_rows_with_unnamed_pixels_excluded"
+
+    # A seeded run on the same crop run: the excluded rows and the rows the model left empty are
+    # told apart, each for what it is.
+    seeded = root[REFINED]
+    with pytest.raises(ValueError, match="Partially supervised mask rows are not accepted") as raised:
+        native._mask_supervision(seeded, LABELS_LR, ROWS)
+    message = str(raised.value)
+    assert "lie on crop rows whose pixels have no named format" in message
+    assert "these seed rows were left empty by the model and nobody drew and applied them" in message
+    listed = message.split("(component: first rows) ")[1]
+    assert not any(f"{row}" in listed.split(" (pass")[0].replace(str(ROWS), "") for row in UNNAMED), listed
+
+
+def test_the_keypoint_from_masks_plan_keeps_its_message_for_a_seeded_run_without_excluded_rows(
+    tmp_path: Path,
+) -> None:
+    from fisheye.training import native_mask_tail_review as native
+    from tests.unit.fisheye.test_export_subject_mask_seed_validity import _seeded_store
+
+    store = _seeded_store(tmp_path)
+    _editable(store)
+    seeded = _open(store)[REFINED]
+    with pytest.raises(ValueError) as raised:
+        native._mask_supervision(seeded, LABELS_LR, ROWS)
+    assert str(raised.value).startswith(
+        "Partially supervised mask rows are not accepted: these seed rows were left empty by the model "
+        "and nobody drew and applied them (component: first rows) {")
+    assert "no named format" not in str(raised.value)

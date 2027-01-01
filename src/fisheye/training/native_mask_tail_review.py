@@ -211,19 +211,39 @@ def _seed_supervision_validity(mask, labels, n):
     return valid
 
 
-def _refuse_incomplete_supervision(supervised, labels):
-    """Step 2: refuse a seeded run that leaves any row unsupervised."""
-    if not supervised.all():
-        missing = {
-            str(labels[c]): [int(r) for r in np.flatnonzero(~supervised[:, c])][:10]
-            for c in range(len(labels))
-            if not supervised[:, c].all()
-        }
-        raise ValueError(
-            "Partially supervised mask rows are not accepted: these seed rows were "
-            "left empty by the model and nobody drew and applied them "
-            f"(component: first rows) {missing}" + _PARTIAL_HINT
+def _refuse_incomplete_supervision(supervised, labels, excluded=None):
+    """Step 2: refuse a run that leaves any row unsupervised, saying why.
+
+    ``excluded`` is the run's ``UnnamedCropRowExclusion``. A row it excludes
+    is unsupervised because its crop pixels have no named format, whether or
+    not the run was ever seeded; any other unsupervised row is a seed row the
+    model left empty and nobody drew. Each kind is named for what it is.
+    """
+    if supervised.all():
+        return
+    reasons = []
+    unnamed = np.zeros(supervised.shape[0], dtype=bool)
+    if excluded is not None and excluded.excluded_row_count:
+        unnamed = np.asarray(excluded.excluded_rows, dtype=bool)
+        rows = [int(r) for r in np.flatnonzero(unnamed)]
+        by_reason = ", ".join(f"{name}: {count}" for name, count in sorted(excluded.excluded_row_reasons.items()))
+        reasons.append(
+            f"{len(rows)} of {supervised.shape[0]} rows (first rows {rows[:10]}) lie on crop rows whose "
+            f"pixels have no named format (crop run {excluded.crop_run}; {by_reason}), so nothing on them "
+            "is supervised, whatever was drawn"
         )
+    missing = {
+        str(labels[c]): [int(r) for r in np.flatnonzero(~supervised[:, c] & ~unnamed)][:10]
+        for c in range(len(labels))
+        if not (supervised[:, c] | unnamed).all()
+    }
+    if missing:
+        reasons.append(
+            "these seed rows were "
+            "left empty by the model and nobody drew and applied them "
+            f"(component: first rows) {missing}"
+        )
+    raise ValueError("Partially supervised mask rows are not accepted: " + "; ".join(reasons) + _PARTIAL_HINT)
 
 
 def _mask_supervision(mask, labels, n, *, keep_partial=False):
@@ -248,13 +268,13 @@ def _mask_supervision(mask, labels, n, *, keep_partial=False):
                     "Partially supervised mask rows are not accepted" + _PARTIAL_HINT
                 )
         return target_valid, None
-    if not keep_partial:
-        _refuse_incomplete_supervision(supervised, labels)
-    record = mask.attrs.get(SEED_VALIDITY_ATTR)
     # Rows the crop run excludes for unnamed pixels (refined_run_row_validity
     # above already left them out). Recorded only where there are any, so a
     # run without such rows keeps the record it always had.
     excluded = refined_run_rows_excluded_for_unnamed_crop_pixels(mask, None)
+    if not keep_partial:
+        _refuse_incomplete_supervision(supervised, labels, excluded)
+    record = mask.attrs.get(SEED_VALIDITY_ATTR)
     if record is None:
         # No seed validity: the run is restricted by its crop rows alone.
         return supervised, {
