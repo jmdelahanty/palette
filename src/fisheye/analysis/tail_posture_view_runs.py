@@ -24,6 +24,9 @@ from ..shared.run_provenance import build_run_provenance_from_stage_record
 from ..shared.run_lineage_fingerprint import write_best_effort_run_lineage_attrs
 from ..shared.stage_provenance import build_stage_provenance, write_stage_provenance
 from ..shared.subject_mask_chunks import refined_subject_mask_metric_row_chunk
+from ..shared.subject_shape_coordinate_publication import (
+    subject_shape_admitted_run_stored_point_convention,
+)
 from ..shared.tail_coordinate_publication import (
     TAIL_PUBLICATION_OWNER_ATTR,
     activate_tail_coordinate_publication,
@@ -74,7 +77,13 @@ TAIL_POSTURE_VIEW_SCHEMA_ID = TAIL_POSTURE_VIEW_RUN_SCHEMA_ID
 TAIL_POSTURE_VIEW_SCHEMA_VERSION = TAIL_POSTURE_VIEW_RUN_SCHEMA_VERSION
 TAIL_POSTURE_VIEW_STAGE_NAME = "analysis.tail_posture_view_runs"
 TAIL_POSTURE_VIEW_METHOD = "tail_posture_view_from_subject_shape"
-TAIL_POSTURE_VIEW_METHOD_VERSION = 1
+# Version 2 records ``stored_point_convention``: the ruler of ``head_xy`` and
+# ``tail_keypoints_xy``, inherited unchanged from the source subject-shape run
+# (raster_index from v11/v12 shape runs, continuous_pixel_edge from v13).  The
+# numerics are those of version 1; no point is shifted here.  A version 1 run
+# has no such attr and is valid only on a raster-index source.
+TAIL_POSTURE_VIEW_METHOD_VERSION = 2
+TAIL_STORED_POINT_CONVENTION_ATTR = "stored_point_convention"
 DEFAULT_VIEW_FAMILY = "megabouts_compatible"
 DEFAULT_KEYPOINT_COUNT = 11
 REASON_BYTES_WIDTH = TAIL_POSTURE_FAILURE_REASON_BYTES_WIDTH
@@ -745,6 +754,9 @@ def _prepare_run_group(
             "schema_version": TAIL_POSTURE_VIEW_SCHEMA_VERSION,
             "method": TAIL_POSTURE_VIEW_METHOD,
             "method_version": TAIL_POSTURE_VIEW_METHOD_VERSION,
+            TAIL_STORED_POINT_CONVENTION_ATTR: (
+                subject_shape_admitted_run_stored_point_convention(shape_group)
+            ),
             "created_at_utc": created,
             "created_utc": created,
             "row_axis": "observation_instance",
@@ -816,6 +828,9 @@ def _prepare_run_group(
         parameters={
             "method": TAIL_POSTURE_VIEW_METHOD,
             "method_version": TAIL_POSTURE_VIEW_METHOD_VERSION,
+            TAIL_STORED_POINT_CONVENTION_ATTR: (
+                subject_shape_admitted_run_stored_point_convention(shape_group)
+            ),
             "view_family": str(view_family),
             "head_source": str(head_source),
             "keypoint_count": int(keypoint_count),

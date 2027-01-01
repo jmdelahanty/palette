@@ -20,9 +20,11 @@ from fisheye.analysis.subject_shape_io import (
 from fisheye.analysis.subject_shape_runs import _longest_skeleton_endpoint_path_xy
 from fisheye.shared.crop_image_source import CropImageSource
 from fisheye.shared.mask_store import MaskStore, open_mask_store
+from fisheye.shared.mask_geometry import STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE
 from fisheye.shared.subject_shape_coordinate_publication import (
     BoundSubjectShapeCoordinatePublication,
     require_translation_only_refined_placement,
+    subject_shape_admitted_run_stored_point_convention,
 )
 from fisheye.shared.zarr_io import open_zarr_root
 
@@ -237,7 +239,13 @@ def _overlay_position_value(
     row: int,
     default: object = None,
 ) -> object:
-    """Project canonical source-camera points into the exact ROI background."""
+    """Project canonical source-camera points into the exact ROI background.
+
+    The background is drawn with ``imshow``, which puts the centre of pixel
+    ``i`` at axis value ``i``.  Raster-index points (methods 11 and 12) are
+    already on that axis; ``continuous_pixel_edge`` points (method 13) put the
+    centre at ``i + 0.5`` and are drawn half a pixel lower.  Drawing only.
+    """
 
     value = _row_value(ctx.shape_group, path, row, default)
     if value is default:
@@ -247,7 +255,17 @@ def _overlay_position_value(
         raise ValueError(f"Overlay position surface {path!r} is not XY geometry.")
     if int(row) < 0 or int(row) >= int(ctx.source_camera_offset_xy.shape[0]):
         raise IndexError(f"Row {row} is outside the sealed crop-placement authority.")
-    return array.astype(np.float64) - ctx.source_camera_offset_xy[int(row)]
+    image_axis_shift = (
+        0.5
+        if subject_shape_admitted_run_stored_point_convention(ctx.shape_group)
+        == STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE
+        else 0.0
+    )
+    return (
+        array.astype(np.float64)
+        - ctx.source_camera_offset_xy[int(row)]
+        - image_axis_shift
+    )
 
 
 def _mask_for(ctx: SubjectShapeOverlayContext, row: int, label: str) -> np.ndarray | None:

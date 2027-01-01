@@ -279,6 +279,9 @@ def test_write_tail_posture_view_run_group_writes_schema_and_arrays(
     run = parent["megabouts_view_001"]
     assert run.attrs["schema_id"] == "analysis.tail_posture_view_runs"
     assert run.attrs["schema_version"] == 3
+    # The real writer records the ruler it inherits from its shape source.
+    assert run.attrs["method_version"] == 2
+    assert run.attrs["stored_point_convention"] == "raster_index"
     assert run.attrs["view_family"] == "megabouts_compatible"
     assert run.attrs["dependency_policy"] == "no_megabouts_dependency_required"
     assert run.attrs["angle_convention"] == "megabouts_cumulative_segment_angle"
@@ -630,3 +633,40 @@ def test_write_tail_posture_view_rejects_acquisition_frame_alias(monkeypatch) ->
             run_name="megabouts_view_001",
             source_tail_kinematics_run="tail_001",
         )
+
+
+@pytest.mark.parametrize(
+    ("source_kind", "source_method_version", "expected"),
+    [
+        (None, 11, "raster_index"),
+        ("recording_subject_mask_bundle_v3", 12, "raster_index"),
+        ("recording_subject_mask_bundle_v3", 13, "continuous_pixel_edge"),
+    ],
+)
+def test_real_writer_stamps_the_ruler_of_its_subject_shape_source(
+    monkeypatch,
+    source_kind,
+    source_method_version,
+    expected,
+) -> None:
+    """The writer seals the source run's ruler, not a fixed value."""
+
+    _patch_provenance(monkeypatch)
+    root = _build_shape_root()
+    shape = root["analysis"]["subject_shape_runs"]["shape_001"]
+    if source_kind is not None:
+        shape.attrs["subject_shape_source_kind"] = source_kind
+    shape.attrs["method_version"] = source_method_version
+
+    mod.write_tail_posture_view_run_group(
+        root,
+        subject_shape_run="shape_001",
+        run_name="view_001",
+        source_tail_kinematics_run="tail_001",
+    )
+
+    run = root["analysis"]["tail_posture_view_runs"]["view_001"]
+    assert run.attrs["method_version"] == 2
+    assert run.attrs["stored_point_convention"] == expected
+    assert run.attrs["provenance"]["parameters"]["method_version"] == 2
+    assert run.attrs["provenance"]["parameters"]["stored_point_convention"] == expected

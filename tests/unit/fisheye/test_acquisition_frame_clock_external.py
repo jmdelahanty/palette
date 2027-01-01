@@ -464,6 +464,36 @@ def test_a_table_that_cannot_be_decoded_is_a_refusal_not_a_crash(tmp_path: Path)
         _load(recording, table, frames=ROWS + 1)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
+def test_a_table_that_cannot_be_opened_is_a_refusal_not_a_crash(tmp_path: Path) -> None:
+    """The read-error arm of the loader's own refusal: a table whose
+    permissions forbid reading it."""
+
+    recording, table = _recording(tmp_path)
+    table.chmod(0)
+    try:
+        with pytest.raises(AcquisitionFrameClockError, match="could not be read: PermissionError"):
+            _load(recording, table)
+    finally:
+        table.chmod(0o644)
+
+
+def test_a_table_whose_read_fails_part_way_is_a_refusal_not_a_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same arm when the file opens and a later read fails (an I/O error
+    on the store): refused with the loader's error, whatever the user."""
+
+    recording, table = _recording(tmp_path)
+
+    def failing_parse(_path):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(clock, "parse_acquisition_frame_clock_csv", failing_parse)
+    with pytest.raises(AcquisitionFrameClockError, match="could not be read: OSError"):
+        _load(recording, table)
+
+
 def test_an_empty_table_is_refused(tmp_path: Path) -> None:
     recording, table = _recording(tmp_path, [])
     with pytest.raises(AcquisitionFrameClockError, match="no data rows"):

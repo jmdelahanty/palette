@@ -24,6 +24,10 @@ from fisheye.shared.zarr.subject_mask_quality_producer import (
     SUBJECT_V1_LR_QUALITY_PROFILE_ID,
     SubjectV1LrObservationQualityPolicy,
 )
+from fisheye.shared.zarr.subject_mask_quality_body_containment import (
+    SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_PROFILE_ID,
+    SubjectV1LrBodyContainmentQualityPolicy,
+)
 from fisheye.shared.zarr.subject_mask_quality_eye_pair_connectivity import (
     SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_PROFILE_ID,
     SubjectV1LrEyePairConnectivityQualityPolicy,
@@ -303,6 +307,7 @@ def quality_policy_from_manifest(
     SubjectV1LrObservationQualityPolicy
     | SubjectV1LrRawAgreementQualityPolicy
     | SubjectV1LrEyePairConnectivityQualityPolicy
+    | SubjectV1LrBodyContainmentQualityPolicy
 ):
     """Parse one persisted quality policy, dispatching on its exact family."""
 
@@ -317,6 +322,11 @@ def quality_policy_from_manifest(
         == SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_PROFILE_ID
     ):
         return eye_pair_connectivity_quality_policy_from_manifest(value)
+    if (
+        isinstance(value, Mapping)
+        and value.get("policy_id") == SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_PROFILE_ID
+    ):
+        return body_containment_quality_policy_from_manifest(value)
     return _subject_v1_lr_quality_policy_from_manifest(value)
 
 
@@ -455,6 +465,46 @@ def eye_pair_connectivity_quality_policy_from_manifest(
         raise ValueError(
             "Subject-mask eye-pair connectivity quality policy differs from its "
             "builder."
+        )
+    return policy
+
+
+def body_containment_quality_policy_from_manifest(
+    value: Mapping[str, Any],
+) -> SubjectV1LrBodyContainmentQualityPolicy:
+    """Rebuild a persisted body-containment policy and require exact bytes."""
+
+    expected = set(SubjectV1LrBodyContainmentQualityPolicy().as_manifest())
+    if not isinstance(value, Mapping) or set(value) != expected:
+        raise ValueError(
+            "Subject-mask body-containment quality policy has an unexpected field set."
+        )
+    if (
+        value.get("schema_id") != SUBJECT_MASK_QUALITY_POLICY_SCHEMA_ID
+        or value.get("schema_version") != SUBJECT_MASK_QUALITY_POLICY_SCHEMA_VERSION
+        or value.get("policy_id") != SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_PROFILE_ID
+    ):
+        raise ValueError(
+            "Subject-mask body-containment quality policy identity mismatch."
+        )
+    base_value = value.get("base_policy")
+    if not isinstance(base_value, Mapping):
+        raise ValueError(
+            "Subject-mask body-containment base policy must be an object."
+        )
+    threshold = value.get("organ_outside_body_unusable_fraction")
+    if type(threshold) not in (int, float):
+        raise ValueError(
+            "Subject-mask body-containment threshold must be a JSON number."
+        )
+    policy = SubjectV1LrBodyContainmentQualityPolicy(
+        base_policy=eye_pair_connectivity_quality_policy_from_manifest(base_value),
+        organ_outside_body_unusable_fraction=threshold,
+        policy_version=value.get("schema_version"),
+    )
+    if dict(value) != policy.as_manifest():
+        raise ValueError(
+            "Subject-mask body-containment quality policy differs from its builder."
         )
     return policy
 
@@ -1842,6 +1892,7 @@ __all__ = [
     "SUBJECT_MASK_QUALITY_RUN_MANIFEST_PERSISTED_PATH",
     "SUBJECT_MASK_QUALITY_RUN_MANIFEST_SCHEMA_ID",
     "SUBJECT_MASK_QUALITY_RUN_MANIFEST_SCHEMA_VERSION",
+    "body_containment_quality_policy_from_manifest",
     "build_subject_mask_quality_run_manifest",
     "component_registry_from_manifest",
     "eye_pair_connectivity_quality_policy_from_manifest",

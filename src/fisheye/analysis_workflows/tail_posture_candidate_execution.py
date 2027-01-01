@@ -60,6 +60,7 @@ _SCIENTIFIC_IDENTITY_FIELDS = (
     "schema_version",
     "method",
     "method_version",
+    "stored_point_convention",
     "row_axis",
     "view_family",
     "compatible_tool",
@@ -267,7 +268,6 @@ def build_tail_posture_scientific_identity(run_group: Any) -> dict[str, object]:
         "schema_id": TAIL_POSTURE_VIEW_RUN_SCHEMA_ID,
         "schema_version": TAIL_POSTURE_VIEW_RUN_SCHEMA_VERSION,
         "method": "tail_posture_view_from_subject_shape",
-        "method_version": 1,
         "row_axis": "observation_instance",
         "view_family": "megabouts_compatible",
         "compatible_tool": "megabouts",
@@ -306,6 +306,18 @@ def build_tail_posture_scientific_identity(run_group: Any) -> dict[str, object]:
     for name, value in expected.items():
         if identity.get(name) != value:
             raise ValueError(f"tail-posture scientific identity {name!r} differs")
+    # Method version 2 records the ruler its points inherit from the source
+    # subject-shape run; version 1 predates the record and carries none.
+    method_version = identity["method_version"]
+    point_convention = identity["stored_point_convention"]
+    if type(method_version) is not int or not (
+        (method_version == 1 and point_convention is None)
+        or (
+            method_version == 2
+            and point_convention in {"raster_index", "continuous_pixel_edge"}
+        )
+    ):
+        raise ValueError("tail-posture scientific identity 'method_version' differs")
     if identity["head_source"] not in _HEAD_SOURCES:
         raise ValueError("tail-posture head source is unsupported")
     keypoints = identity["keypoint_count"]
