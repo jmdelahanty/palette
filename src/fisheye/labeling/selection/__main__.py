@@ -101,45 +101,6 @@ ROWS_LEFT_OUT_REASON = (
     "their crop pixels have no named format, so the model's result for them was discarded "
     "and a mask drawn on them could not be exported"
 )
-# For a run that was never seeded: there is no model result to speak of.
-ROWS_LEFT_OUT_NOT_SEEDED_REASON = (
-    "their crop pixels have no named format, so a mask drawn on them could not be exported"
-)
-
-
-def _rows_excluded_for_unnamed_crop_pixels(root, subject_run: str, refined_run: str | None) -> set[int]:
-    """Rows row validity excludes because their crop pixels have no named format, seeded or not.
-
-    The exclusion of ``fisheye.shared.subject_mask_seed_validity`` (the one the
-    export and every other reader of reviewed masks apply), for the editable
-    run when it is named and exists, else for the selected subject run. Empty
-    when that run is not in the store. Whatever the exclusion refuses is
-    raised: a mask drawn on such a run could not be exported.
-    """
-
-    import numpy as np
-
-    from fisheye.shared.subject_mask_seed_validity import rows_excluded_for_unnamed_crop_pixels
-
-    for stage, run in (("refined_subject_masks_runs", refined_run), ("subject_mask_runs", subject_run)):
-        if not run:
-            continue
-        try:
-            group = root[stage][str(run)]
-        except KeyError:
-            continue
-        if "masks_roi" in group:
-            rows = int(group["masks_roi"].shape[0])
-        elif "source_crop_row_ids" in group:
-            rows = int(group["source_crop_row_ids"].shape[0])
-        else:
-            continue
-        exclusion = rows_excluded_for_unnamed_crop_pixels(
-            group, stage_group=stage, mask_labels=[str(name) for name in group.attrs.get("mask_labels") or []],
-            rows=rows, label=f"{stage}/{run}",
-        )
-        return {int(row) for row in np.flatnonzero(exclusion.excluded_rows)}
-    return set()
 
 
 def _plan_masks(args: argparse.Namespace) -> int:
@@ -162,7 +123,6 @@ def _plan_masks(args: argparse.Namespace) -> int:
     record = plan_mask_selection(source, policy)
     selected_rows = [int(row["source_row"]) for row in record["rows"]]
     rows_left_out: list[int] = []
-    rows_left_out_reason: str | None = None
     if tasks_output is not None:
         from fisheye.segmentation.subject_mask_seed_validation import (
             rows_without_named_crop_pixels,
@@ -178,15 +138,7 @@ def _plan_masks(args: argparse.Namespace) -> int:
             if args.refined_run
             else seed_rows_without_named_crop_pixels(root, str(record["source"]["subject_run"]))
         )
-        # The seed reasons cover a seeded run. Row validity also excludes such rows of
-        # a run that was never seeded (review of PR #714, S4c): take its exclusion too.
-        excluded = _rows_excluded_for_unnamed_crop_pixels(
-            root, str(record["source"]["subject_run"]), args.refined_run)
-        rows_left_out = [row for row in selected_rows if row in unnamed | excluded]
-        rows_left_out_reason = (
-            ROWS_LEFT_OUT_REASON if any(row in unnamed for row in rows_left_out)
-            else ROWS_LEFT_OUT_NOT_SEEDED_REASON
-        )
+        rows_left_out = [row for row in selected_rows if row in unnamed]
     empty_seed_rows = None
     if args.split_empty_seed:
         if tasks_output is None or not args.refined_run:
@@ -207,7 +159,7 @@ def _plan_masks(args: argparse.Namespace) -> int:
             empty_seed_rows=empty_seed_rows,
             empty_seed_priority=args.empty_seed_priority,
             rows_left_out=rows_left_out,
-            rows_left_out_reason=rows_left_out_reason if rows_left_out else None,
+            rows_left_out_reason=ROWS_LEFT_OUT_REASON if rows_left_out else None,
             assignees=(
                 [name.strip() for name in args.assignees.split(",") if name.strip()]
                 if args.assignees
