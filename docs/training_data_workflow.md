@@ -277,8 +277,12 @@ exactly the rows the seed wrote as unnamed, and refuses otherwise, naming
 the run, both sets of rows and the crop run. The export refuses with it.
 There is no legitimate way for the two to differ afterwards: a crop run is
 immutable once published, and a crop run that is made again needs a new
-seed. A run that was never seeded has no such record and is not checked; nor
-is a run whose seed run has been removed from the store.
+seed. When the seed run, or its reason array, is no longer in the store, a
+run that is a `promptable_subject_mask_seed_v4` seed or was made from one is
+refused as well: the seed held the only record of the rows that were unnamed
+when it was written. A run that was never seeded has no such record and is
+not checked, and neither is a run made from a seed of an earlier method,
+which never wrote that reason.
 
 A source left with no row gives no row and stays listed, with its source
 record, as a source with no rows always did (a keypoint source whose selected

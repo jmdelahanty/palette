@@ -1100,15 +1100,101 @@ def test_an_assembled_run_is_held_to_the_seed_of_its_component_sources(tmp_path:
         raised.value)
 
 
-def test_a_seeded_run_whose_seed_run_is_gone_is_not_checked(tmp_path: Path) -> None:
-    """What the seed said cannot be read then; the crop run's own answer stands, as before the check."""
-
+def _remove(store: Path, path: str) -> None:
     import shutil
 
+    shutil.rmtree(store / path)
+
+
+GONE = {
+    "seed run removed": ("subject_mask_runs/seed_001",
+                         "its seed run subject_mask_runs/seed_001 is no longer in the store"),
+    "seed without its reason array": ("subject_mask_runs/seed_001/seed_reason_code",
+                                      "its seed run subject_mask_runs/seed_001 stores no seed_reason_code"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(GONE))
+def test_a_v4_made_run_whose_seed_record_can_no_longer_be_read_is_refused(tmp_path: Path, name: str) -> None:
+    """The seed held the only record of which rows were unnamed when it was written.
+
+    (Until the guard owner's review this test was
+    ``test_a_seeded_run_whose_seed_run_is_gone_is_not_checked``: with the seed
+    run removed it asserted that the exclusion was returned as the crop run
+    gives it, rows [1, 3], without a check. That left a v4 run whose seed is
+    gone and whose crop run lost its evidence exported whole.)
+    """
+
+    path, missing = GONE[name]
     store = _reviewed_hybrid(tmp_path)
-    shutil.rmtree(store / "subject_mask_runs" / "seed_001")
-    assert np.flatnonzero(sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, RUN).excluded_rows
+    _unseeded_editable(store)
+    _approve_all(store, "refined_older")
+    _remove(store, path)
+    for refuse in (
+        lambda: sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, RUN),
+        lambda: sv.refined_run_row_validity(store, RUN),
+    ):
+        with pytest.raises(sv.SeedValidityError, match="cannot be checked against it") as raised:
+            refuse()
+        message = str(raised.value)
+        assert message.startswith(
+            f"refined_subject_masks_runs/{RUN} comes from a promptable_subject_mask_seed_v4 mask seed but {missing}: ")
+        assert f"crop run crop_runs/{fx.CROP_RUN}" in message
+    with pytest.raises(ValueError, match="cannot be checked against it") as raised:
+        _mask_export(store, tmp_path / "out.zarr")
+    assert f"rec_training.zarr: {REFINED} comes from a promptable_subject_mask_seed_v4 mask seed" in str(raised.value)
+    # A run on the same crop run that was never seeded names no seed: as before.
+    assert np.flatnonzero(sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, "refined_older").excluded_rows
                           ).tolist() == UNNAMED
+
+
+def test_a_seed_made_run_that_is_not_v4_made_keeps_its_result_when_its_seed_is_gone(tmp_path: Path) -> None:
+    """A seed that is not a v4 seed never wrote the reason, so there is nothing to compare: unchanged."""
+
+    store = _reviewed_hybrid(tmp_path)
+    _make_v3(store)
+    before = sv.refined_run_row_validity(store, RUN)
+    assert not sv._made_from_a_seed_named_by_row(_open(store)[REFINED], LABELS_LR)
+    _remove(store, "subject_mask_runs/seed_001")
+    exclusion = sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, RUN)
+    assert np.flatnonzero(exclusion.excluded_rows).tolist() == UNNAMED and exclusion.resolved
+    np.testing.assert_array_equal(sv.refined_run_row_validity(store, RUN), before)
+    out = _mask_export(store, tmp_path / "out.zarr")
+    assert np.asarray(_open(out)["source_index/source_roi_idx"][:]).tolist() == NAMED
+
+
+def test_an_assembled_run_with_one_of_its_seeds_gone_is_refused(tmp_path: Path) -> None:
+    from tests.unit.fisheye.test_assemble_refined_subject_masks_seed_validity import (
+        _assemble, _older_reviewed_body_run)
+
+    store = _reviewed_hybrid(tmp_path)
+    _older_reviewed_body_run(store)
+    _assemble(store)  # body from a run that was never seeded, eyes and bladder from the v4 editable run
+    assert not sv.refined_run_row_validity(store, "assembled_001")[UNNAMED].any()
+    _remove(store, "subject_mask_runs/seed_001")
+    with pytest.raises(sv.SeedValidityError, match="cannot be checked against it") as raised:
+        sv.refined_run_row_validity(store, "assembled_001")
+    assert str(raised.value).startswith(
+        "refined_subject_masks_runs/assembled_001 comes from a promptable_subject_mask_seed_v4 mask seed but "
+        "its seed run subject_mask_runs/seed_001 is no longer in the store: ")
+
+
+def test_a_v4_seed_run_that_lost_its_reason_array_is_refused(tmp_path: Path) -> None:
+    store = _reviewed_hybrid(tmp_path)
+    _remove(store, "subject_mask_runs/seed_001/seed_reason_code")
+    seed_label = "subject_mask_runs/seed_001"
+    with pytest.raises(sv.SeedValidityError, match="cannot be checked against it") as raised:
+        sv.rows_excluded_for_unnamed_crop_pixels(
+            _open(store)[seed_label], stage_group="subject_mask_runs", mask_labels=LABELS_LR, rows=ROWS,
+            label=seed_label)
+    assert str(raised.value).startswith(
+        f"{seed_label} comes from a promptable_subject_mask_seed_v4 mask seed but it stores no seed_reason_code: ")
+    # A subject run that is not a seed stores no reasons either, and is not a v4 seed: as before.
+    _unseeded_editable(store)
+    older = sv.rows_excluded_for_unnamed_crop_pixels(
+        _open(store)["subject_mask_runs/older_001"], stage_group="subject_mask_runs", mask_labels=LABELS_LR,
+        rows=ROWS, label="subject_mask_runs/older_001")
+    assert np.flatnonzero(older.excluded_rows).tolist() == UNNAMED
 
 
 # --- a never-seeded run with excluded rows is described as what it is (PR #714 review, S4) --
