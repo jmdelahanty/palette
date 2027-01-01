@@ -58,8 +58,12 @@ from fisheye.shared.eye_geometry_source import (  # noqa: E402
 from fisheye.shared.json_safety import decode_null_terminated_text  # noqa: E402
 from fisheye.shared.mask_store import open_mask_store  # noqa: E402
 from fisheye.shared.provenance_attrs import resolve_source_keypoints_run  # noqa: E402
+from fisheye.shared.mask_geometry import (  # noqa: E402
+    STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE,
+)
 from fisheye.shared.subject_shape_coordinate_publication import (  # noqa: E402
     require_translation_only_subject_shape_placement,
+    subject_shape_admitted_run_stored_point_convention,
 )
 from fisheye.shared.zarr.subject_shape_bundle_source import (  # noqa: E402
     BoundSubjectShapeBundleSource,
@@ -836,6 +840,27 @@ def _resolve_review_roi_offsets(geometry: Any) -> np.ndarray | None:
     return offsets
 
 
+def _review_image_axis_shift(geometry: Any) -> float:
+    """Return what to subtract from a stored shape point to draw it on the image.
+
+    ``imshow`` puts the centre of pixel ``i`` at axis value ``i``.  Raster-index
+    points (subject-shape methods 11 and 12) are already on that axis.  Points
+    on the ``continuous_pixel_edge`` ruler (method 13) put that centre at
+    ``i + 0.5``, so they are drawn half a pixel lower.  Drawing only: nothing
+    stored or returned to a caller is shifted.
+    """
+
+    if str(getattr(geometry, "stage_group", "")) != EYE_GEOMETRY_STAGE_SUBJECT_SHAPE:
+        return 0.0
+    publication = getattr(geometry, "subject_shape_coordinate_publication", None)
+    if publication is None:
+        raise ValueError(
+            "Subject-shape review geometry lacks its bound coordinate publication."
+        )
+    convention = subject_shape_admitted_run_stored_point_convention(publication._run)
+    return 0.5 if convention == STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE else 0.0
+
+
 def _normalize_image(image: np.ndarray) -> np.ndarray:
     values = np.asarray(image, dtype=np.float32)
     finite = values[np.isfinite(values)]
@@ -885,6 +910,7 @@ def write_bounded_review_png(
     )
     masks, mask_source_path = _resolve_review_masks(root, geometry)
     roi_offsets = _resolve_review_roi_offsets(geometry)
+    image_axis_shift = _review_image_axis_shift(geometry)
     ellipse_params = geometry.ellipse_params
     selected = _review_selection(sample, panel_count)
     if selected.size == 0:
@@ -925,6 +951,7 @@ def write_bounded_review_png(
             center = np.asarray(params[eye_index, :2], dtype=np.float64)
             if roi_offsets is not None:
                 center = center - roi_offsets[row_index]
+            center = center - image_axis_shift
             if not np.all(np.isfinite(vector)):
                 continue
             ax.arrow(
