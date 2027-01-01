@@ -1661,3 +1661,51 @@ def test_the_two_exports_agree_on_a_refused_hybrid_crop_run(tmp_path: Path, monk
     crop.attrs["run_manifest"] = run_manifest_of_another_schema(built.crop_run)
     with pytest.raises(CropRunDeclaredStateRefusal, match="Invalid crop run_manifest"):
         _keypoint_export(tmp_path, manifest)
+
+
+# --- the rule name a reader records for a mask run's validity (for readers outside the export) --
+
+
+def test_the_rule_name_of_a_never_seeded_run_with_and_without_excluded_rows(tmp_path: Path) -> None:
+    """Pinned for the readers that record a rule beside a mask run's validity (not changed here).
+
+    The call, for a reader that has a store (or its root), a refined run and
+    a component: ``_rule_name`` below. For a run that was never seeded,
+    ``export_rule`` gives ``crop_rows_with_unnamed_pixels_excluded`` alone
+    when rows are excluded, and the seed rule's name
+    (``supervised_where_seed_valid_or_edit_applied``) when none is, although
+    the run has no seed validity: a reader records that name only when
+    ``written`` is not ``None`` or rows are excluded.
+    """
+
+    def _rule_name(store_or_root, refined_run: str, component: str):
+        root = store_or_root if isinstance(store_or_root, zarr.Group) else _open(store_or_root)
+        group = root["refined_subject_masks_runs"][refined_run]
+        labels = [str(name) for name in group.attrs["mask_labels"]]
+        call = dict(stage_group="refined_subject_masks_runs", mask_labels=labels,
+                    rows=int(group["masks_roi"].shape[0]), label=f"refined_subject_masks_runs/{refined_run}")
+        detail = sv.training_row_validity_detail(group, **call)
+        rule = detail.export_rule(sv.marked_absent_matrix(group, **call))
+        column = None if detail.valid is None else detail.valid[:, labels.index(component)]
+        return rule, detail, column
+
+    (tmp_path / "excluded").mkdir(), (tmp_path / "none").mkdir()
+    # Never seeded, rows excluded: the suffix alone.
+    store = _never_seeded_on_a_hybrid_crop_run(tmp_path / "excluded")
+    rule, detail, column = _rule_name(store, "refined_older", "eye_left")
+    assert rule == "crop_rows_with_unnamed_pixels_excluded" == sv.UNNAMED_CROP_ROWS_EXCLUDED_RULE
+    assert detail.written is None and detail.exclusion.excluded_row_count == len(UNNAMED)
+    assert np.flatnonzero(~column).tolist() == UNNAMED
+    # The same through an open root group.
+    assert _rule_name(_open(store), "refined_older", "eye_left")[0] == rule
+    # Never seeded, nothing excluded: the seed rule's name, with no validity to record it against.
+    store = _never_seeded_on_a_hybrid_crop_run(tmp_path / "none", unnamed=[])
+    rule, detail, column = _rule_name(store, "refined_older", "eye_left")
+    assert rule == "supervised_where_seed_valid_or_edit_applied" == sv.EXPORT_RULE
+    assert detail.written is None and detail.valid is None and column is None
+    assert detail.exclusion.excluded_row_count == 0
+    # A seeded run on a crop run with fallback rows: the seed rule with the suffix.
+    seeded = _reviewed_hybrid(tmp_path)
+    rule, detail, _column = _rule_name(seeded, RUN, "eye_left")
+    assert rule == "supervised_where_seed_valid_or_edit_applied+crop_rows_with_unnamed_pixels_excluded"
+    assert detail.written is not None
