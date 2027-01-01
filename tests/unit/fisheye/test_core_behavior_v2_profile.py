@@ -42,6 +42,7 @@ from fisheye.analysis_workflows.stage_method_admission import (
     admit_declared_stage_method,
 )
 from fisheye.utils.plan_analysis_workflow import build_availability, build_plan_payload
+from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from fisheye.utils.plan_analysis_workflow import main as plan_main
 
 CANARY = SELECTOR_INELIGIBLE_CANARY_EXECUTION_PROFILE_ID
@@ -50,6 +51,36 @@ KEYPOINT = "subject_eyes_union_keypoint_assignment_v1"
 RECIPE = "darkness_weighted_second_moments_in_refined_mask_v2"
 RECIPE_V1 = "darkness_weighted_second_moments_in_refined_mask_v1"
 V7 = EYE_ANGLE_METHOD_VERSION_V7
+
+# The refined run's core run manifest, and the records by which subject shape,
+# eye geometry and the quality run each seal that refined run.
+_MASKS_PAYLOAD = {"stage": "refined_subject_masks", "run_name": "masks_a"}
+MASKS_MANIFEST = {
+    "payload": _MASKS_PAYLOAD,
+    "payload_digest": canonical_json_sha256(_MASKS_PAYLOAD),
+}
+MASKS_PATH = "refined_subject_masks_runs/masks_a"
+
+
+def _shape_binding(
+    run_path: str = MASKS_PATH, digest: str = MASKS_MANIFEST["payload_digest"]
+) -> dict[str, object]:
+    record = {
+        "authorities": {
+            "refined_run_path": run_path,
+            "refined_manifest_payload_digest": digest,
+        }
+    }
+    return {
+        "subject_shape_source_binding": record,
+        "subject_shape_source_binding_sha256": canonical_json_sha256(record),
+    }
+
+
+def _geometry_refined_source(
+    run_path: str = MASKS_PATH, digest: str = MASKS_MANIFEST["payload_digest"]
+) -> dict[str, object]:
+    return {"run_path": run_path, "run_manifest": {"payload_digest": digest}}
 
 
 def _raw(path: Path | None = None) -> dict:
@@ -258,10 +289,19 @@ def _recording(
         root,
         "refined_subject_masks_runs",
         "masks_a",
-        {"eyes_union_assignment_summary": summary} if assignment else {},
+        {
+            "run_manifest": MASKS_MANIFEST,
+            **({"eyes_union_assignment_summary": summary} if assignment else {}),
+        },
         eligible=eligible,
     )
-    _add_run(root, "analysis/subject_shape_runs", "shape_a", eligible=eligible)
+    _add_run(
+        root,
+        "analysis/subject_shape_runs",
+        "shape_a",
+        _shape_binding(),
+        eligible=eligible,
+    )
     _add_eye_geometry(root)
     return root
 
@@ -269,7 +309,10 @@ def _recording(
 def _add_eye_geometry(root: Path, run_name: str = "geometry_a", **changes) -> None:
     attributes = {
         "source_refined_subject_masks_run": "masks_a",
-        "eye_geometry_scientific_identity": {"recipe": {"recipe_id": RECIPE}},
+        "eye_geometry_scientific_identity": {
+            "recipe": {"recipe_id": RECIPE},
+            "refined_source": _geometry_refined_source(),
+        },
         **changes,
     }
     _add_run(

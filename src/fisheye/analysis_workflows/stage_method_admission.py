@@ -53,7 +53,7 @@ def _component_assignment_refusal(
         refined_run = selected_refined_subject_mask_run(zarr_path, masks.run_name or "")
         if refined_run is None:
             raise ValueError(f"{masks.run_name!r} names no active refined-mask run.")
-        eye_writer._require_v6_eye_assignment_evidence(
+        eye_writer.require_component_eye_assignment_evidence(
             build_refined_eye_assignment_evidence(
                 open_zarr_root(zarr_path, mode="r"), refined_run
             )
@@ -67,6 +67,125 @@ def _component_assignment_refusal(
             "or use a profile whose eye-angle method does not need it"
         )
     return None
+
+
+def _same_refined_run_refusal(
+    zarr_path: Path,
+    statuses: Mapping[str, StageAvailability],
+    *,
+    gated: bool,
+) -> str | None:
+    """Say why the persisted eye-angle sources do not share one refined run.
+
+    Subject shape, eye geometry and the quality run each seal the refined mask
+    run they read.  The eye-angle writer refuses at apply time when they differ;
+    this refuses at planning time, from metadata only.  A stage that has no
+    persisted run yet is computed from the selected masks and is not compared.
+    The anchor is the selected refined run's live ``run_manifest``.
+    """
+
+    masks = statuses.get("refined_subject_masks")
+    if masks is None or not masks.available:
+        return None
+    from fisheye.analysis import eye_angle_analysis as eye_writer
+    from fisheye.shared.eye_geometry_run_contract import (
+        EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR,
+    )
+    from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
+
+    def persisted(stage_id: str) -> StageAvailability | None:
+        status = statuses.get(stage_id)
+        if status is None or not status.available or not status.artifact_path:
+            return None
+        return status
+
+    shape, geometry, quality = (
+        persisted("subject_shape"),
+        persisted("eye_geometry"),
+        persisted("subject_mask_quality"),
+    )
+    if shape is None and geometry is None and quality is None:
+        return None
+    try:
+        root = open_zarr_root(zarr_path, mode="r")
+        refined_run = selected_refined_subject_mask_run(zarr_path, masks.run_name or "")
+        if refined_run is None:
+            raise ValueError(f"{masks.run_name!r} names no active refined-mask run.")
+        refined_path = f"refined_subject_masks_runs/{refined_run}"
+        manifest = root[refined_path].attrs.get("run_manifest")
+        payload_digest = (
+            manifest.get("payload_digest") if isinstance(manifest, Mapping) else None
+        )
+        if not isinstance(payload_digest, str) or not payload_digest:
+            raise ValueError(f"{refined_path} carries no run_manifest payload digest.")
+        mismatches: list[str] = []
+        if shape is not None:
+            binding = eye_writer.subject_shape_refined_binding(
+                root[shape.artifact_path]
+            )
+            if binding is None:
+                if gated:
+                    mismatches.append(
+                        f"subject-shape run {shape.run_name!r} seals no refined run "
+                        "(it is not bundle-sourced), which the eye-mask quality "
+                        "gate requires"
+                    )
+            elif (
+                str(binding["refined_run_path"]).lstrip("/") != refined_path
+                or binding["refined_manifest_payload_digest"] != payload_digest
+            ):
+                mismatches.append(
+                    f"subject-shape run {shape.run_name!r} seals {binding}"
+                )
+        if geometry is not None:
+            identity = root[geometry.artifact_path].attrs.get(
+                EYE_GEOMETRY_SCIENTIFIC_IDENTITY_ATTR
+            )
+            source = (
+                identity.get("refined_source") if isinstance(identity, Mapping) else None
+            )
+            reference = (
+                source.get("run_manifest") if isinstance(source, Mapping) else None
+            )
+            sealed = (
+                (
+                    str(source.get("run_path")).lstrip("/"),
+                    reference.get("payload_digest"),
+                )
+                if isinstance(source, Mapping) and isinstance(reference, Mapping)
+                else (None, None)
+            )
+            if sealed != (refined_path, payload_digest):
+                mismatches.append(
+                    f"eye-geometry run {geometry.run_name!r} seals refined run "
+                    f"{sealed[0]!r} digest {sealed[1]!r}"
+                )
+        if quality is not None:
+            snapshot = subject_mask_quality_manifest_payload(
+                dict(root[quality.artifact_path].attrs)
+            ).get("source_refined_subject_mask_snapshot")
+            sealed_quality = (
+                (snapshot.get("run_name"), snapshot.get("manifest_digest"))
+                if isinstance(snapshot, Mapping)
+                else (None, None)
+            )
+            if sealed_quality != (refined_run, canonical_json_sha256(manifest)):
+                mismatches.append(
+                    f"mask-quality run {quality.run_name!r} seals refined run "
+                    f"{sealed_quality[0]!r} manifest {sealed_quality[1]!r}"
+                )
+    except Exception as exc:
+        return (
+            "the refined run behind the persisted eye-angle sources cannot be "
+            f"established: {exc}"
+        )
+    if not mismatches:
+        return None
+    return (
+        "the persisted eye-angle sources do not derive from the selected refined "
+        f"run {refined_path!r} (run-manifest payload digest {payload_digest}): "
+        + "; ".join(mismatches)
+    )
 
 
 def _gate_reuse_mismatch(
@@ -116,6 +235,10 @@ def _admit_eye_angles(
     gated = method.get("mask_quality_gate") is not None
     if gated and not _eye_angles_depend_on_quality_stage(workflow):
         refusals.append(EYE_MASK_QUALITY_GATE_UNAVAILABLE)
+    if version in eye_writer.EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS:
+        refusal = _same_refined_run_refusal(zarr_path, statuses, gated=gated)
+        if refusal is not None:
+            refusals.append(refusal)
     if refusals:
         refusal = "; ".join(refusals)
         return replace(status, available=False, reason=refusal, refusal=refusal)

@@ -497,7 +497,15 @@ when:
 - no eye-geometry run resolves. `analysis/eye_geometry_runs` has no selection
   contract, so only an exact named candidate under
   `selector_ineligible_canary_v1` does, and it must have measured the selected
-  masks with the declared recipe.
+  masks with the declared recipe;
+- a persisted subject-shape, eye-geometry or mask-quality run that the plan
+  would reuse does not seal the selected refined run. Each is compared with the
+  refined run's live `run_manifest`: subject shape and eye geometry by run path
+  and payload digest, the quality run by run name and manifest digest. Under a
+  required gate a subject-shape run that is not bundle-sourced seals no refined
+  run and is refused too. The eye-angle writer makes the same comparison at
+  apply time; this refuses before a job is submitted. A stage with no persisted
+  run yet is computed from the selected masks and is not compared.
 
 `--force-stage` does not bypass these refusals. An existing eye-angle run is
 reused only when it has the declared method version, for v7 read the planned

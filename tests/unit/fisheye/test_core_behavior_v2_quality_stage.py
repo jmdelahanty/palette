@@ -30,20 +30,25 @@ from fisheye.analysis_workflows.runtime_verification import (
     verify_persisted_stage_output,
 )
 from fisheye.cluster.subject_masks import publish_refined_member_quality as driver
+from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 from fisheye.utils import execute_analysis_workflow as runner
 from fisheye.utils.plan_analysis_workflow import build_availability
 from tests.unit.fisheye import test_publish_refined_member_quality_import as import_tests
 from tests.unit.fisheye.test_core_behavior_v2_profile import (
     CANARY,
+    MASKS_MANIFEST,
+    RECIPE as GEOMETRY_RECIPE,
     V7,
     _add_run,
     _eye_command,
     _eye_run_attrs,
+    _geometry_refined_source,
     _node_plan,
     _plan,
     _raw,
     _recording,
     _render,
+    _shape_binding,
     _value,
 )
 
@@ -70,7 +75,10 @@ def _quality_attrs(
     return {
         "run_manifest": {
             "payload": {
-                "source_refined_subject_mask_snapshot": {"run_name": refined_run},
+                "source_refined_subject_mask_snapshot": {
+                    "run_name": refined_run,
+                    "manifest_digest": canonical_json_sha256(MASKS_MANIFEST),
+                },
                 "logical_schema": {
                     "profile": {"profile_id": recipe_id, "profile_version": version}
                 },
@@ -514,3 +522,109 @@ def test_a_bundle_authority_renders_its_exact_refined_run(bundle: dict) -> None:
         python_executable="/palette/python",
     )
     assert _value(execution.commands[0].argv, "--refined-run") == "refined_member"
+
+
+# ---------------------------------------------------------------------------
+# One refined run behind subject shape, eye geometry and the quality run
+# ---------------------------------------------------------------------------
+
+
+def _set_attrs(root: Path, run_path: str, **changes: object) -> None:
+    metadata = root / run_path / "zarr.json"
+    payload = json.loads(metadata.read_text("utf-8"))
+    for name, value in changes.items():
+        if value is None:
+            payload["attributes"].pop(name, None)
+        else:
+            payload["attributes"][name] = value
+    metadata.write_text(json.dumps(payload), "utf-8")
+
+
+OTHER_DIGEST = "0" * 64
+SHAPE = "analysis/subject_shape_runs/shape_a"
+GEOMETRY = "analysis/eye_geometry_runs/geometry_a"
+IDENTITY = {"recipe": {"recipe_id": GEOMETRY_RECIPE}}
+UNBOUND_SHAPE = {
+    "subject_shape_source_binding": None,
+    "subject_shape_source_binding_sha256": None,
+}
+
+
+@pytest.mark.parametrize(
+    ("run_path", "changes", "reason"),
+    (
+        (SHAPE, _shape_binding(digest=OTHER_DIGEST), "subject-shape run 'shape_a' seals"),
+        (
+            SHAPE,
+            _shape_binding(run_path="refined_subject_masks_runs/masks_b"),
+            "subject-shape run 'shape_a' seals",
+        ),
+        (SHAPE, UNBOUND_SHAPE, "seals no refined run (it is not bundle-sourced)"),
+        (
+            SHAPE,
+            {"subject_shape_source_binding_sha256": OTHER_DIGEST},
+            "cannot be established",
+        ),
+        (
+            GEOMETRY,
+            {
+                "eye_geometry_scientific_identity": {
+                    **IDENTITY,
+                    "refined_source": _geometry_refined_source(digest=OTHER_DIGEST),
+                }
+            },
+            "eye-geometry run 'geometry_a' seals refined run",
+        ),
+        (
+            GEOMETRY,
+            {"eye_geometry_scientific_identity": IDENTITY},
+            "eye-geometry run 'geometry_a' seals refined run None",
+        ),
+        (
+            f"{FAMILY}/quality_a",
+            {
+                "run_manifest": {
+                    "payload": {
+                        **_quality_attrs()["run_manifest"]["payload"],
+                        "source_refined_subject_mask_snapshot": {
+                            "run_name": "masks_a",
+                            "manifest_digest": OTHER_DIGEST,
+                        },
+                    }
+                }
+            },
+            "mask-quality run 'quality_a' seals refined run 'masks_a' manifest",
+        ),
+        (
+            "refined_subject_masks_runs/masks_a",
+            {"run_manifest": None},
+            "carries no run_manifest payload digest",
+        ),
+    ),
+)
+def test_eye_angles_are_refused_unless_every_source_seals_the_selected_refined_run(
+    tmp_path: Path, run_path: str, changes: dict[str, object], reason: str
+) -> None:
+    root = _recording(tmp_path)
+    _add_run(root, FAMILY, "quality_a", _quality_attrs(), eligible=False)
+    _, plan = _plan(root, _shipped(), runs={QUALITY: "quality_a"})
+    assert _node_plan(plan, "eye_angles").action == "run"
+
+    _set_attrs(root, run_path, **changes)
+    _, plan = _plan(root, _shipped(), runs={QUALITY: "quality_a"})
+    node = _node_plan(plan, "eye_angles")
+
+    assert node.action == "blocked"
+    assert reason in node.reason
+
+
+def test_an_ungated_profile_accepts_a_subject_shape_run_without_a_binding(
+    tmp_path: Path,
+) -> None:
+    """Without the gate the writer compares its own evidence, not the binding."""
+
+    root = _recording(tmp_path)
+    _set_attrs(root, SHAPE, **UNBOUND_SHAPE)
+    _, plan = _plan(root)
+
+    assert _node_plan(plan, "eye_angles").action == "run"
