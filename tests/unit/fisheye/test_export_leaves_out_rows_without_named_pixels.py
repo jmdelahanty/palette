@@ -1565,6 +1565,19 @@ def test_a_never_seeded_run_on_a_refused_hybrid_crop_run_is_refused_and_nothing_
         sv.training_row_validity(
             _open(store)["subject_mask_runs/older_001"], stage_group="subject_mask_runs", mask_labels=LABELS_LR,
             rows=ROWS, label="subject_mask_runs/older_001")
+    # The keypoint-from-masks plan: the refusal is about the crop run. This run was never made
+    # from a seed, and the message does not say it was.
+    from fisheye.training import native_mask_tail_review as native
+
+    for keep_partial in (False, True):
+        with pytest.raises(ValueError) as raised:
+            native._mask_supervision(group, LABELS_LR, ROWS, keep_partial=keep_partial)
+        assert not isinstance(raised.value, sv.SeedValidityError)
+        assert str(raised.value) == (
+            "The pixel naming of the mask run's crop run cannot be judged, so the rows whose crop pixels have "
+            "no named format cannot be told from the others and no version is made from this run until the "
+            f"crop run's metadata is repaired ({expected})")
+        assert "seed" not in str(raised.value).replace(expected, "")
     # The export: its usual error, naming the store, the run, the crop run and the reader's reason.
     out = tmp_path / "out.zarr"
     with pytest.raises(ValueError, match=FULL_FRAME_ROWS) as raised:
@@ -1917,3 +1930,4 @@ def test_a_row_the_seed_marked_on_one_component_only_agrees_with_a_crop_run_that
     exclusion = sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, RUN)
     assert np.flatnonzero(exclusion.excluded_rows).tolist() == UNNAMED
     assert not sv.refined_run_row_validity(store, RUN)[UNNAMED].any()
+

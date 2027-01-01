@@ -42,6 +42,7 @@ from fisheye.shared.zarr_helpers import (
     archive_metadata_publication_lock,
     consolidate_metadata_capture_expected_warnings,
 )
+from fisheye.shared.roi_pixel_contract import CropRunDeclaredStateRefusal
 from fisheye.shared.subject_mask_seed_validity import (
     MARKED_ABSENT_RULE,
     SeedValidityError,
@@ -198,10 +199,23 @@ def _seed_supervision_validity(mask, labels, n):
     (``fisheye.shared.subject_mask_seed_validity.refined_run_row_validity``,
     which also follows ``upstream_component_provenance``, so an assembled run
     whose validity was stripped is refused).
+
+    The same call refuses a run whose crop run the crop pixel reader refuses
+    (an acquisition-hybrid crop run, or the crop run of a v4 seed): the rows
+    cut from the full frame cannot be told from the others. That refusal is
+    about the crop run and is raised for a run that was never seeded too, so
+    it is reported as what it is and not as missing seed validity. It is
+    known by its cause, the reader's ``CropRunDeclaredStateRefusal``.
     """
     try:
         valid = refined_run_row_validity(mask, None, list(labels))
     except SeedValidityError as exc:
+        if isinstance(exc.__cause__, CropRunDeclaredStateRefusal):
+            raise ValueError(
+                "The pixel naming of the mask run's crop run cannot be judged, so the rows "
+                "whose crop pixels have no named format cannot be told from the others and "
+                f"no version is made from this run until the crop run's metadata is repaired ({exc})"
+            ) from exc
         raise ValueError(
             "The mask run was made from a mask seed but carries no valid seed "
             f"validity, so its empty seed rows cannot be told from reviewed ones ({exc})"
