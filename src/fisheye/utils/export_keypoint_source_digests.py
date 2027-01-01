@@ -4,7 +4,7 @@
 feeds ``training_export["source_run_digests"]`` in one
 :class:`KeypointSourceReads` per source: the shared
 ``SourceReadLog`` (arrays as read, paths looked for and absent, deciding
-attributes; ``fisheye.shared.training_export_source_digest``) with the five
+attributes; ``fisheye.shared.training_export_source_digest``) with the six
 things only this exporter needs:
 
 - which arrays are per crop row. Those are hashed at the rows exported
@@ -21,6 +21,13 @@ things only this exporter needs:
   (``arrays_reread_with_other_values``);
 - which store a path is in: the source store, or the annotation store of a
   source whose labels are kept apart (``"store": "annotation"``).
+- for the legacy kind, on a crop run of the acquisition-hybrid provider: what
+  the rule for rows without a named pixel format read of the crop run (its
+  attributes as asked for, in both parts; ``pixel_source_codes`` and the row
+  evidence arrays, whole, among the label arrays). The rows it excludes are
+  not exported and so not among the selected rows. Any other crop run is
+  asked only for ``training_materialization_provider``, which is among
+  ``CROP_PIXEL_CONTRACT_ATTRS`` already;
 - the mask-derivation check the legacy kind ran before exporting: its status,
   the run it ran on and the attributes of that run it resolved on
   (:meth:`KeypointSourceReads.note_mask_derivation`), so that
@@ -69,7 +76,10 @@ SELECTED_ROWS = {
 # _resolve_roi_pixel_contract (images are interpreted under this contract). For a
 # crop run of the acquisition-hybrid provider it asks
 # authoritative_crop_roi_pixel_contract, which reads further evidence of the run
-# (its strict contract and per-row pixel-source kinds) that is not listed here.
+# (its strict contract and per-row pixel-source codes). That evidence is not
+# listed here: the legacy kind then also asks which rows have no named pixel
+# format (crop_run_rows_excluded_for_unnamed_pixels), and that reader notes
+# everything it reads of the run itself, which includes all of it.
 CROP_PIXEL_CONTRACT_ATTRS = (
     "roi_pixel_contract",
     "roi_pixel_contract_name",

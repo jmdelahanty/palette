@@ -42,6 +42,20 @@ may hold ``marked_absent`` ``(N, C)``, created on the first true mark:
 
 A run without the array behaves exactly as before the mark existed.
 
+Rows without named crop pixels
+(docs/design/2026-12-24-seed-crop-compression/README.md, "Row validity
+excludes rows without named crop pixels"). The three terms above say what was
+*written* on a row. Whether a row may be *supervised* also needs its crop
+pixels to have a named format: ``training_row_validity`` ANDs the written
+validity with "this row is not excluded", where the excluded rows come only
+from the mask run's crop run (``crop_runs/<source_crop_run>``, through
+``crop_consumer.crop_run_rows_excluded_for_unnamed_pixels``), never from seed
+reasons, so a run that was never seeded is covered too. A crop run with no
+named row excludes nothing, and then every result here is exactly what it was
+before this rule. ``refined_run_row_validity_terms`` stays the written terms
+without the exclusion; ``rows_excluded_for_unnamed_crop_pixels`` and
+``training_row_validity_detail`` show the exclusion.
+
 ``training_row_validity``, ``marked_absent_matrix`` and
 ``refuse_marked_nonempty_masks`` take ``reads`` (a
 ``fisheye.shared.training_export_source_digest.SourceReadLog.view`` of the
@@ -49,6 +63,9 @@ run): the merged export's record of what it read. It is told, as each is
 read, the arrays read (``seed_valid``, ``edit_applied``, ``marked_absent``),
 the paths looked for and not found, and the attributes that decided the
 result. Nothing is read twice for it and no result changes.
+``rows_excluded_for_unnamed_crop_pixels`` and ``training_row_validity_detail``
+take it too and note what the exclusion reads: the run's ``source_crop_run``
+and ``source_crop_row_ids``, and what the crop helper reads of the crop run.
 """
 
 from __future__ import annotations
@@ -67,6 +84,10 @@ SEED_VALID_ARRAY = "seed_valid"
 SEED_VALIDITY_CONTRACT_ATTR = "seed_validity_contract"
 SEED_RUN_SEMANTICS = "promptable_subject_mask_seed"
 SEED_METHOD_PREFIX = "promptable_subject_mask_seed_"
+# On a seed run sealed although its crops are not ones the model was trained
+# on, and copied to the editable run made from it (with the seed run's name).
+SEED_TRAINED_ON_OVERRIDE_ATTR = "seed_trained_on_override"
+SEED_TRAINED_ON_OVERRIDE_SOURCE_ATTR = "seed_trained_on_override_source"
 # On the editable run (refined_subject_masks_runs/<run>).
 EDITABLE_SEED_VALIDITY_ATTR = "seed_validity"
 EDITABLE_SEED_VALIDITY_SCHEMA = "palette.refined_subject_mask_seed_validity.v1"
@@ -88,6 +109,33 @@ MARKED_ABSENT_CONTRACT_ATTR = "marked_absent_contract"
 MARKED_ABSENT_SCHEMA = "palette.refined_subject_mask_marked_absent.v1"
 # Recorded where a run holds at least one mark.
 MARKED_ABSENT_RULE = "supervised_where_seed_valid_or_edit_applied_or_marked_absent"
+# Appended to a recorded rule (``<rule>+<this>``), or recorded alone for a run
+# that carries no seed validity, only where the run's crop run excludes at
+# least one row. Never recorded otherwise.
+UNNAMED_CROP_ROWS_EXCLUDED_RULE = "crop_rows_with_unnamed_pixels_excluded"
+# The seed method whose runs are made on a crop run named by row: for it, and
+# for runs made from it, a crop run that cannot be resolved is refused. Equal to
+# ``fisheye.segmentation.subject_mask_seed_validation.SEED_METHOD``.
+SEED_METHOD_NAMED_BY_ROW = f"{SEED_METHOD_PREFIX}v4"
+# What a seed run stores per row and component of why it did or did not seed
+# it, and the code it writes on every component of a row whose crop pixels
+# had no named format when it was seeded (only a seed that records its crop
+# source writes it). Owned by ``fisheye.segmentation.subject_mask_seed_validation``
+# (``SEED_REASON_ARRAY``, ``SEED_REASON_CODES["crop_pixels_not_named"]``), which
+# this layer cannot import; a test holds the two equal.
+SEED_REASON_ARRAY = "seed_reason_code"
+SEED_REASON_CROP_PIXELS_NOT_NAMED = 13
+# The record a seed writes of the crop run it was seeded on, and the entry of
+# it that says how that crop run named its rows. A seed writes the code above
+# only when it looked at the row naming, and a seed that looked recorded it
+# here; a seed of an earlier method (``promptable_subject_mask_seed_v3``, the
+# seeds of the November 2026 stores) has no such record and could not write
+# the code. Owned by ``fisheye.segmentation.subject_mask_seed_crop_source``
+# (``SEED_CROP_SOURCE_ATTR``, ``seed_crop_source_record``); a test holds the
+# two equal.
+SEED_CROP_SOURCE_ATTR = "seed_crop_source"
+SEED_CROP_SOURCE_ROW_NAMING = "row_naming"
+SOURCE_CROP_RUN_ATTR = "source_crop_run"
 
 
 class SeedValidityError(ValueError):
@@ -200,6 +248,52 @@ def editable_run_seed_validity(
         "export_rule": EXPORT_RULE,
     }
     return columns, attr
+
+
+def editable_run_trained_on_override_attrs(source_group: Any, *, source_run: str) -> dict[str, Any]:
+    """The attributes an editable run made from this seed carries for the seed's trained-on override.
+
+    Empty unless the source is a seed run sealed with the override (its
+    ``seed_trained_on_override`` record says ``used`` true): then the record
+    under the same name, and which seed run it was copied from. A person
+    reviewing the editable run sees that its seeds were made from crops the
+    model was not trained on without following ``source_subject_mask_run``.
+    """
+
+    record = source_group.attrs.get(SEED_TRAINED_ON_OVERRIDE_ATTR)
+    if not is_seed_run(source_group) or not isinstance(record, Mapping) or record.get("used") is not True:
+        return {}
+    return {
+        SEED_TRAINED_ON_OVERRIDE_ATTR: dict(record),
+        SEED_TRAINED_ON_OVERRIDE_SOURCE_ATTR: {"source_stage": "subject_mask_runs",
+                                               "source_run": str(source_run)},
+    }
+
+
+def check_editable_run_trained_on_override(
+    root: Any, *, editable_run: str, seed_run: str
+) -> dict[str, Any] | None:
+    """Refuse an editable run that does not carry exactly its seed's override; return the record or None.
+
+    Present, equal and naming the seed when the seed carries a used override;
+    both attributes absent when it does not.
+    """
+
+    label = f"refined_subject_masks_runs/{editable_run}"
+    try:
+        group = root["refined_subject_masks_runs"][str(editable_run)]
+        seed = root["subject_mask_runs"][str(seed_run)]
+    except KeyError as exc:
+        raise SeedValidityError(f"run is absent: {exc}") from exc
+    expected = editable_run_trained_on_override_attrs(seed, source_run=str(seed_run))
+    for name in (SEED_TRAINED_ON_OVERRIDE_ATTR, SEED_TRAINED_ON_OVERRIDE_SOURCE_ATTR):
+        carried = group.attrs.get(name)
+        if carried != expected.get(name):
+            raise SeedValidityError(
+                f"{label} {name} is {carried!r}; its seed subject_mask_runs/{seed_run} gives "
+                f"{expected.get(name)!r}"
+            )
+    return expected.get(SEED_TRAINED_ON_OVERRIDE_ATTR)
 
 
 def check_editable_run_seed_validity(
@@ -430,20 +524,29 @@ def _editable_run_validity_terms(
 def _validity_without_marks(
     group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str
 ) -> Optional[np.ndarray]:
-    """:func:`training_row_validity` less the absent marks (same refusals), for assembly."""
+    """The written validity less the absent marks (same refusals), for assembly.
 
-    valid = training_row_validity(group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label)
+    Without the exclusion of rows without named crop pixels: the assembled run
+    stores what was written, exactly as before that rule, and names the same
+    crop run as its sources, so the exclusion is applied when it is read.
+    """
+
+    valid = _written_row_validity(group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label)
     if valid is None or stage_group != "refined_subject_masks_runs" or MARKED_ABSENT_ARRAY not in group:
         return valid
     terms = _editable_run_validity_terms(group, mask_labels=mask_labels, rows=rows, label=label)
     return terms.seed_valid | terms.edit_applied
 
 
-def training_row_validity(
+def _written_row_validity(
     group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str,
     reads: Optional["SourceReadView"] = None,
 ) -> Optional[np.ndarray]:
-    """Per row and component, whether the export may supervise it; ``None`` when unrestricted.
+    """What was written per row and component (``seed_valid | edit_applied | marked_absent``).
+
+    ``None`` when the run restricts no row. This is the whole of
+    ``training_row_validity`` as it was before rows without named crop pixels
+    were excluded; nothing in it reads the crop run.
 
     ``reads``, when given, is told what was read to decide it (see the module).
     """
@@ -484,6 +587,700 @@ def training_row_validity(
     return terms.valid
 
 
+# ---------------------------------------------------------------------------
+# rows without named crop pixels
+
+
+@dataclass(frozen=True)
+class UnnamedCropRowExclusion:
+    """The rows of a mask run that may not be supervised because their crop pixels are not named.
+
+    ``excluded_rows`` is ``(N,)`` bool in the mask run's row order, all false
+    when the crop run excludes nothing or could not be resolved. ``resolved``
+    says whether the crop run was read; when it was not,
+    ``not_resolved_reason`` says why (and nothing is excluded: only a run that
+    is not from a ``SEED_METHOD_NAMED_BY_ROW`` seed gets here, the others are
+    refused).
+
+    ``not_judged_reason`` is a different outcome: the crop run was found and
+    read, the crop pixel reader refused what the run declares about itself
+    (``crop_consumer.CropRunDeclaredStateRefusal``), and the crop run is of
+    a kind that cannot be named by row, so it can have no excluded row.
+    The reason is the reader's own text. Nothing is excluded then. A crop
+    run that can be named by row is refused instead, and so is a run from a
+    ``SEED_METHOD_NAMED_BY_ROW`` seed on any crop run. ``resolved`` is true
+    and ``not_resolved_reason`` is ``None`` in that case.
+    """
+
+    excluded_rows: np.ndarray
+    excluded_row_count: int
+    excluded_row_reasons: Mapping[str, int]
+    crop_run: Optional[str]
+    crop_rule: Optional[str]
+    resolved: bool
+    not_resolved_reason: Optional[str] = None
+    # The crop run's own excluded rows, one bool per stored crop row, when
+    # rows are excluded; ``None`` otherwise. ``excluded_rows`` is this in the
+    # mask run's row order. For a reader that takes pixels by crop row (the
+    # merged export pairs mask row ``i`` with crop row ``i``).
+    crop_excluded_rows: Optional[np.ndarray] = None
+    # Set when the crop pixel reader refused the crop run's declared state (see above).
+    not_judged_reason: Optional[str] = None
+
+    def record(self) -> dict[str, Any]:
+        """What a reader records beside its rule; empty when no row is excluded."""
+
+        if not self.excluded_row_count:
+            return {}
+        return {
+            "rule": self.crop_rule,
+            "crop_run": self.crop_run,
+            "excluded_row_count": int(self.excluded_row_count),
+            "excluded_row_reasons": {str(k): int(v) for k, v in self.excluded_row_reasons.items()},
+        }
+
+
+@dataclass(frozen=True)
+class TrainingRowValidity:
+    """:func:`training_row_validity` with what it was made of.
+
+    ``valid`` is what :func:`training_row_validity` returns. ``written`` is
+    the validity before the exclusion (``None`` for a run that restricts no
+    row). ``exclusion`` is the crop run's part.
+    """
+
+    valid: Optional[np.ndarray]
+    written: Optional[np.ndarray]
+    exclusion: UnnamedCropRowExclusion
+
+    def export_rule(self, marked: np.ndarray | None) -> str:
+        """The rule a reader records; the string of ``validity_export_rule(marked)`` when no row is excluded."""
+
+        return validity_export_rule(marked, self.exclusion, seed_validity=self.written is not None)
+
+
+def _nothing_excluded(rows: int, *, crop_run: Optional[str] = None, reason: Optional[str] = None,
+                      crop_rule: Optional[str] = None,
+                      not_judged_reason: Optional[str] = None) -> UnnamedCropRowExclusion:
+    return UnnamedCropRowExclusion(
+        excluded_rows=np.zeros((int(rows),), dtype=bool), excluded_row_count=0, excluded_row_reasons={},
+        crop_run=crop_run, crop_rule=crop_rule, resolved=reason is None, not_resolved_reason=reason,
+        not_judged_reason=not_judged_reason,
+    )
+
+
+def _made_from_a_seed_named_by_row(
+    group: Any, mask_labels: Sequence[str], reads: Optional["SourceReadView"] = None
+) -> bool:
+    """Whether the run is a ``SEED_METHOD_NAMED_BY_ROW`` seed, or was made from one.
+
+    Reads the run's ``method`` (a seed run), its ``seed_validity`` record's
+    ``source_method`` and its ``source_subject_mask_method`` (an editable run
+    of a seed), and the component provenance chain (an assembled run).
+    ``reads``, when given, is told each as far as the reading goes.
+    """
+
+    attrs = group.attrs
+    _note_attrs(reads, "", attrs, ("method",))
+    if str(attrs.get("method") or "") == SEED_METHOD_NAMED_BY_ROW:
+        return True
+    record = attrs.get(EDITABLE_SEED_VALIDITY_ATTR)
+    _note_attrs(reads, "", attrs, (EDITABLE_SEED_VALIDITY_ATTR,))
+    if isinstance(record, Mapping) and str(record.get("source_method") or "") == SEED_METHOD_NAMED_BY_ROW:
+        return True
+    _note_attrs(reads, "", attrs, ("source_subject_mask_method",))
+    if str(attrs.get("source_subject_mask_method") or "") == SEED_METHOD_NAMED_BY_ROW:
+        return True
+    components = group.get("components") if hasattr(group, "get") else None
+    for name in mask_labels:
+        try:
+            payload: Any = dict(components[str(name)]["provenance"].attrs) if components is not None else None
+        except (KeyError, TypeError):
+            payload = None
+        if reads is not None:
+            if payload is None:
+                reads.note_absent(f"components/{name}/provenance")
+            else:
+                _note_attrs(reads, f"components/{name}/provenance", payload,
+                            ("source_method", "upstream_component_provenance"))
+        for _depth in range(17):
+            if not isinstance(payload, Mapping):
+                break
+            if str(payload.get("source_method") or "") == SEED_METHOD_NAMED_BY_ROW:
+                return True
+            payload = payload.get("upstream_component_provenance")
+    return False
+
+
+def _store_root_of(group: Any, *, stage_group: str) -> tuple[Any, Optional[str]]:
+    """``(root group, None)`` of the store a mask run's group is in, or ``(None, why not)``.
+
+    The run group must be ``<stage_group>/<run>`` of a Zarr store: the root is
+    the group's own store at the empty path, opened read-only with
+    unconsolidated metadata (the reopening leaves the caller's store object
+    as it was).
+    """
+
+    store_path = getattr(group, "store_path", None)
+    store = getattr(store_path, "store", None)
+    path = getattr(group, "path", None)
+    if store is None or not isinstance(path, str):
+        return None, "its group is not a group of a Zarr store, so the store root cannot be found"
+    parts = [part for part in path.split("/") if part]
+    if len(parts) != 2 or parts[0] != str(stage_group):
+        return None, (
+            f"its group path {path!r} is not {stage_group}/<run>, so the store root cannot be found from it"
+        )
+    import zarr
+
+    try:
+        return zarr.open_group(store=store, path="", mode="r", use_consolidated=False), None
+    except FileNotFoundError:  # zarr's GroupNotFoundError: no group at the store root
+        return None, "its store has no root group"
+
+
+def _seed_runs_of(
+    group: Any, root: Any, *, store_reads: Optional["SourceReadView"] = None, depth: int = 0
+) -> list[str]:
+    """Names of the ``subject_mask_runs`` a refined run's ``seed_validity`` record says it was made from.
+
+    An editable run names one (``source_stage`` ``subject_mask_runs``); an
+    assembled run names its component sources, each a seed run or a refined
+    run with a record of its own, which is followed. Empty for a run without
+    a record. ``store_reads`` is told the record of each refined run followed.
+    """
+
+    record = group.attrs.get(EDITABLE_SEED_VALIDITY_ATTR)
+    if not isinstance(record, Mapping) or depth > 8:
+        return []
+    if record.get("source_stage") == "subject_mask_runs":
+        return [str(record.get("source_run"))]
+    if record.get("source_stage") != ASSEMBLED_SOURCE_STAGE:
+        return []
+    names: list[str] = []
+    sources = record.get("component_sources")
+    for item in (sources.values() if isinstance(sources, Mapping) else ()):
+        if not isinstance(item, Mapping):
+            continue
+        stage, run = str(item.get("source_stage")), str(item.get("source_run"))
+        if stage == "subject_mask_runs":
+            found = [run]
+        elif stage == "refined_subject_masks_runs":
+            try:
+                source = root[stage][run]
+            except KeyError:
+                if store_reads is not None:
+                    store_reads.note_absent(f"{stage}/{run}")
+                continue
+            _note_attrs(store_reads, f"{stage}/{run}", source.attrs, (EDITABLE_SEED_VALIDITY_ATTR,))
+            found = _seed_runs_of(source, root, store_reads=store_reads, depth=depth + 1)
+        else:
+            found = []
+        names.extend(name for name in found if name not in names)
+    return names
+
+
+def _seed_can_hold_the_reason(
+    seed: Any, reasons: np.ndarray, *, reads: Optional["SourceReadView"] = None, path: str = ""
+) -> bool:
+    """Whether a seed run could have written ``SEED_REASON_CROP_PIXELS_NOT_NAMED``.
+
+    Decided on what the seed itself stores, any one of:
+
+    - it records how its crop run named its rows (``SEED_CROP_SOURCE_ATTR``
+      holding ``SEED_CROP_SOURCE_ROW_NAMING``): the record of having looked,
+      which the seed validator requires of every seed that may write the code;
+    - its ``method`` is ``SEED_METHOD_NAMED_BY_ROW``, so a seed of that
+      method whose record was removed is still held to its rows;
+    - its reasons hold the code.
+
+    A seed for which none holds (a ``promptable_subject_mask_seed_v3`` seed)
+    seeded a row cut from the full frame like any other row: its reasons say
+    nothing about which rows had named crop pixels, and that they hold no
+    such code is not a statement that every row was named. ``reads``, when
+    given, is told the two attributes at ``path``.
+    """
+
+    attrs = seed.attrs
+    _note_attrs(reads, path, attrs, (SEED_CROP_SOURCE_ATTR, "method"))
+    record = attrs.get(SEED_CROP_SOURCE_ATTR)
+    if isinstance(record, Mapping) and isinstance(record.get(SEED_CROP_SOURCE_ROW_NAMING), Mapping):
+        return True
+    if str(attrs.get("method") or "") == SEED_METHOD_NAMED_BY_ROW:
+        return True
+    return bool((np.asarray(reasons) == SEED_REASON_CROP_PIXELS_NOT_NAMED).any())
+
+
+def _seed_rows_without_named_crop_pixels(
+    group: Any, *, stage_group: str, rows: int, label: str,
+    reads: Optional["SourceReadView"] = None,
+    store_reads: Optional["SourceReadView"] = None,
+) -> tuple[list[str], np.ndarray, list[str]]:
+    """What the seed says: the rows it wrote as having no named crop pixels.
+
+    ``(seed runs the rows are taken from, (rows,) bool, what could not be
+    read)``. The seeds are the run itself when it is a mask seed storing its
+    reasons (``SEED_REASON_ARRAY``), else the seeds a refined run was made
+    from (:func:`_seed_runs_of`); a row is marked when a seed wrote
+    ``SEED_REASON_CROP_PIXELS_NOT_NAMED`` on any component of it. Only a seed
+    that could have written the code (:func:`_seed_can_hold_the_reason`) is
+    among the seeds the rows are taken from: a seed that could not says
+    nothing about them, and is neither named nor counted as unread. The
+    third value says, in words, each thing that kept a seed's reasons from
+    being read: a run under ``subject_mask_runs`` that stores no reasons, a
+    seed run that is no longer in the store or stores none, a store root
+    that cannot be found from the group. A refined run without a
+    ``seed_validity`` record gives no seed and nothing unread: it was never
+    seeded, as far as it says. A seed whose reasons do not have one row per
+    row of the run is refused.
+
+    ``reads`` (the run) and ``store_reads`` (the store root) are told each
+    reason array as read, what each seed stores of whether it could write
+    the code, and each seed run or reason array that is not there.
+    """
+
+    def marked(array: Any, seed_label: str) -> np.ndarray:
+        reasons = np.asarray(array)
+        if reasons.ndim != 2 or int(reasons.shape[0]) != int(rows):
+            raise SeedValidityError(
+                f"{label}: {seed_label}/{SEED_REASON_ARRAY} has shape {tuple(reasons.shape)}, not one row "
+                f"per row of the run ({int(rows)}), so the rows its seed left unnamed cannot be matched"
+            )
+        # ANY component, on purpose. The seed writer puts the code on every
+        # component of such a row and the seed validator refuses a seed that
+        # does otherwise, so in a seed as written the two readings agree. In
+        # a stored seed where they do not, a row carrying the code on some
+        # components only is taken as unnamed: read as named (ALL), it would
+        # agree with a crop run that does not leave it out, and be exported.
+        on_any_component = (reasons == SEED_REASON_CROP_PIXELS_NOT_NAMED).any(axis=1)
+        return on_any_component
+
+    unnamed = np.zeros((int(rows),), dtype=bool)
+    if stage_group == "subject_mask_runs":
+        if SEED_REASON_ARRAY not in group:
+            if reads is not None:
+                reads.note_absent(SEED_REASON_ARRAY)
+            return [], unnamed, [f"it stores no {SEED_REASON_ARRAY}"]
+        stored = np.asarray(group[SEED_REASON_ARRAY][:])
+        if reads is not None:
+            reads.note_array(SEED_REASON_ARRAY, stored)
+        rows_marked = marked(stored, label)
+        if not _seed_can_hold_the_reason(group, stored, reads=reads):
+            return [], unnamed, []
+        return [label], rows_marked, []
+    if stage_group != "refined_subject_masks_runs":
+        return [], unnamed, []
+    _note_attrs(reads, "", group.attrs, (EDITABLE_SEED_VALIDITY_ATTR,))
+    if not isinstance(group.attrs.get(EDITABLE_SEED_VALIDITY_ATTR), Mapping):
+        return [], unnamed, []
+    root, why_not = _store_root_of(group, stage_group=stage_group)
+    if root is None:
+        return [], unnamed, [f"the seed its {EDITABLE_SEED_VALIDITY_ATTR} record names cannot be looked up ({why_not})"]
+    names: list[str] = []
+    unread: list[str] = []
+    for name in _seed_runs_of(group, root, store_reads=store_reads):
+        path = f"subject_mask_runs/{name}"
+        try:
+            seed = root["subject_mask_runs"][name]
+        except KeyError:
+            if store_reads is not None:
+                store_reads.note_absent(path)
+            unread.append(f"its seed run {path} is no longer in the store")
+            continue
+        if SEED_REASON_ARRAY not in seed:
+            if store_reads is not None:
+                store_reads.note_absent(f"{path}/{SEED_REASON_ARRAY}")
+            unread.append(f"its seed run {path} stores no {SEED_REASON_ARRAY}")
+            continue
+        stored = np.asarray(seed[SEED_REASON_ARRAY][:])
+        if store_reads is not None:
+            store_reads.note_array(f"{path}/{SEED_REASON_ARRAY}", stored)
+        rows_marked = marked(stored, path)
+        if not _seed_can_hold_the_reason(seed, stored, reads=store_reads, path=path):
+            continue
+        unnamed |= rows_marked
+        names.append(path)
+    return names, unnamed, unread
+
+
+def _refuse_rows_the_seed_left_unnamed_and_the_crop_run_does_not(
+    exclusion: "UnnamedCropRowExclusion", group: Any, *, stage_group: str, mask_labels: Sequence[str],
+    rows: int, label: str,
+    reads: Optional["SourceReadView"] = None,
+    store_reads: Optional["SourceReadView"] = None,
+) -> "UnnamedCropRowExclusion":
+    """``exclusion``, unless the run's seed says other rows have no named crop pixels.
+
+    A seed that looks at how its crop run names its rows writes
+    ``crop_pixels_not_named`` on exactly the rows the crop run left unnamed
+    when it was written (the seed validator holds the two equal). The rows
+    the crop run excludes now must be those rows. When they are not, the crop
+    run's pixel evidence changed after seeding: with a piece of evidence lost
+    the crop run names no row, excludes nothing, and a mask drawn on a
+    fallback row would be exported again. That is refused, for the seed run
+    and for every run made from it.
+
+    Only a seed that could have written the reason is compared
+    (:func:`_seed_can_hold_the_reason`). A seed that could not (a
+    ``promptable_subject_mask_seed_v3`` seed) holds none on any row, whatever
+    its crop run: comparing its empty set with a crop run that leaves rows
+    out would refuse a run whose crop run is exactly as it was seeded. For
+    such a run the crop run's exclusion applies as for a run that was never
+    seeded: the rows are left out and recorded. A seed that could have
+    written the reason and holds none, on a crop run that leaves rows out,
+    is refused as before.
+
+    When a seed's reasons cannot be read (the seed run was removed from the
+    store, or stores no reason array), a run that is a
+    ``SEED_METHOD_NAMED_BY_ROW`` seed or was made from one is refused too
+    (:func:`_made_from_a_seed_named_by_row`, the predicate of the "crop run
+    cannot be resolved" refusal): the seed held the only record of which
+    rows were unnamed when it was written. Any other run is compared with
+    the seeds that can be read and could have written the reason, and is not
+    checked when there is none.
+    """
+
+    seed_runs, seed_rows, unread = _seed_rows_without_named_crop_pixels(
+        group, stage_group=stage_group, rows=rows, label=label, reads=reads, store_reads=store_reads)
+    if unread and _made_from_a_seed_named_by_row(group, mask_labels, reads):
+        raise SeedValidityError(
+            f"{label} comes from a {SEED_METHOD_NAMED_BY_ROW} mask seed but {'; '.join(unread)}: the seed "
+            "held the only record of the rows that had no named crop pixels when it was written, so the rows "
+            f"its crop run crop_runs/{exclusion.crop_run} leaves out now cannot be checked against it"
+        )
+    if not seed_runs:
+        return exclusion
+    if np.array_equal(seed_rows, np.asarray(exclusion.excluded_rows, dtype=bool)):
+        return exclusion
+
+    def listed(flags: np.ndarray) -> str:
+        found = [int(row) for row in np.flatnonzero(flags)]
+        return f"{found[:20]}{' ...' if len(found) > 20 else ''} ({len(found)} of {int(rows)})"
+
+    made_from = "is a mask seed that" if stage_group == "subject_mask_runs" else (
+        f"was made from mask seed {', '.join(seed_runs)}, which")
+    raise SeedValidityError(
+        f"{label} {made_from} wrote rows {listed(seed_rows)} as having no named crop pixels, but its crop "
+        f"run crop_runs/{exclusion.crop_run} now leaves out rows {listed(exclusion.excluded_rows)}: the crop "
+        "run's pixel evidence (or the run's pairing with its crop rows) changed since the seed was written, "
+        "so the rows without named crop pixels cannot be told from the others"
+    )
+
+
+def _crop_run_group_of(
+    group: Any, *, stage_group: str,
+    reads: Optional["SourceReadView"] = None,
+    store_reads: Optional["SourceReadView"] = None,
+) -> tuple[Any, Optional[str], Optional[str]]:
+    """``(crop group, crop run name, None)`` for a mask run's group, or ``(None, name, why not)``.
+
+    The run group must be ``<stage_group>/<run>`` of a Zarr store: the store
+    root is the group's own store at the empty path, opened read-only with
+    unconsolidated metadata (the reopening leaves the caller's store object
+    as it was), and the crop run is ``crop_runs/<source_crop_run>`` under it.
+    Reads only. ``reads`` (the run) is told ``source_crop_run``; ``store_reads``
+    (the store root) a ``crop_runs`` or ``crop_runs/<name>`` that is not there.
+    """
+
+    name = group.attrs.get(SOURCE_CROP_RUN_ATTR)
+    _note_attrs(reads, "", group.attrs, (SOURCE_CROP_RUN_ATTR,))
+    if not isinstance(name, str) or not name.strip():
+        return None, None, f"it has no {SOURCE_CROP_RUN_ATTR} attribute"
+    name = name.strip()
+    root, why_not = _store_root_of(group, stage_group=stage_group)
+    if root is None:
+        return None, name, why_not
+    import zarr
+
+    crop_parent = root.get("crop_runs")
+    if not isinstance(crop_parent, zarr.Group) or name not in crop_parent:
+        if store_reads is not None:
+            store_reads.note_absent(f"crop_runs/{name}")
+        return None, name, f"crop_runs/{name} is absent from its store"
+    crop_group = crop_parent[name]
+    if not isinstance(crop_group, zarr.Group):
+        return None, name, f"crop_runs/{name} is not a group"
+    return crop_group, name, None
+
+
+def _mask_rows_excluded(
+    group: Any, crop_excluded: np.ndarray, *, rows: int, reads: Optional["SourceReadView"] = None
+) -> Optional[np.ndarray]:
+    """The crop run's excluded rows in the mask run's row order; ``None`` when the rows cannot be matched.
+
+    Through the run's ``source_crop_row_ids`` (one crop row per mask row) when
+    it holds them for every row and they are rows of the crop run; otherwise
+    row for row when the two runs have the same number of rows. ``reads``,
+    when given, is told ``source_crop_row_ids`` as read, or that it is absent.
+    """
+
+    total = int(crop_excluded.shape[0])
+    has_ids = hasattr(group, "__contains__") and "source_crop_row_ids" in group
+    if reads is not None and not has_ids:
+        reads.note_absent("source_crop_row_ids")
+    if has_ids:
+        ids = np.asarray(group["source_crop_row_ids"][:])
+        if reads is not None:
+            reads.note_array("source_crop_row_ids", ids)
+        if (
+            ids.ndim == 1 and int(ids.shape[0]) == int(rows) and np.issubdtype(ids.dtype, np.integer)
+            and (ids.size == 0 or (int(ids.min()) >= 0 and int(ids.max()) < total))
+        ):
+            return np.asarray(crop_excluded[ids.astype(np.int64)], dtype=bool)
+    if total == int(rows):
+        return np.asarray(crop_excluded, dtype=bool).copy()
+    return None
+
+
+def rows_excluded_for_unnamed_crop_pixels(
+    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str,
+    reads: Optional["SourceReadView"] = None,
+    store_reads: Optional["SourceReadView"] = None,
+    crop_group: Any = None,
+    crop_run: Optional[str] = None,
+) -> UnnamedCropRowExclusion:
+    """The rows of a mask run whose crop pixels have no named format, from its crop run only.
+
+    ``group`` is the run's own group under ``subject_mask_runs`` or
+    ``refined_subject_masks_runs`` (any other ``stage_group`` excludes
+    nothing). The crop run is the one the run names in ``source_crop_run``,
+    under the same store root; the excluded rows are
+    ``crop_consumer.crop_run_rows_excluded_for_unnamed_pixels`` of it. Of its
+    errors only the reader's refusal of the crop run's declared state is
+    handled (below); any other is raised as it is. Seed reasons are not
+    read. A crop run with no named row excludes nothing.
+
+    When the crop run cannot be resolved (no ``source_crop_run``, the store
+    root cannot be found from the group, the crop run is absent, or its
+    excluded rows cannot be matched to the mask rows), a run that is a
+    ``SEED_METHOD_NAMED_BY_ROW`` seed or was made from one is refused
+    (``SeedValidityError``); any other run excludes nothing and says why in
+    ``not_resolved_reason``.
+
+    When the crop run resolves and the crop pixel reader refuses what it
+    declares about itself (``crop_consumer.CropRunDeclaredStateRefusal``: a
+    declared pixel contract that contradicts its source profile, a
+    ``run_manifest`` of another schema, ...), its pixel naming cannot be
+    judged. What follows depends on the crop run (maintainer decision
+    2026-12-31):
+
+    - a crop run that can be named by row
+      (``crop_consumer.crop_run_can_be_named_by_row``: an acquisition-hybrid
+      run, the only kind that can hold rows cut from the full frame): every
+      mask run on it is refused (``SeedValidityError``, naming the run, the
+      crop run and the reader's text), seeded or not, until the crop run's
+      metadata is repaired. The same when that question is itself refused;
+    - any other crop run, which can never have an excluded row: nothing is
+      excluded, and ``not_judged_reason`` carries the reader's text, kept
+      apart from ``not_resolved_reason``. Crop runs written before pixel
+      formats were named can be in that state, and their labels are used
+      as before.
+
+    A run that is a ``SEED_METHOD_NAMED_BY_ROW`` seed or was made from one is
+    refused on either kind of crop run, with its own message. No other
+    error of the reader is caught.
+
+    When the crop run is judged, its answer is held to the seed's (review of
+    PR #714, S2). A seed run that stores its reasons wrote
+    ``crop_pixels_not_named`` on exactly the rows its crop run left unnamed;
+    for that seed run and for a refined run made from it (an editable run,
+    or an assembled run through its component sources), the rows the crop
+    run excludes now must be those rows. Otherwise the run is refused
+    (``SeedValidityError`` naming the run, both sets of rows and that the
+    crop run's evidence changed since seeding): a crop run that loses a
+    piece of its evidence names no row and excludes nothing, and a mask
+    drawn on a fallback row would be exported again. When the seed run or
+    its reasons are no longer in the store, a run that is a
+    ``SEED_METHOD_NAMED_BY_ROW`` seed or was made from one is refused as
+    well (the seed held the only record of the rows unnamed at seeding);
+    any other run is not checked, and neither is a run that was never
+    seeded.
+
+    ``reads`` (a view of the run, as for :func:`training_row_validity`) is
+    told what is read of the mask run: ``source_crop_run``, and
+    ``source_crop_row_ids`` when rows are excluded and have to be matched.
+    ``store_reads`` (a view of the same log at the store root) is told what is
+    read of the crop run. Both default to ``None`` and change no result.
+
+    ``crop_group`` with ``crop_run`` (its name under ``crop_runs``) gives the
+    crop run to read in place of the one ``source_crop_run`` names: for a
+    reader that has already resolved the crop run whose pixels it takes (the
+    merged export, which may be told another crop run than the mask run's
+    own). ``source_crop_run`` is then not read and nothing is reopened.
+    """
+
+    if stage_group not in ("subject_mask_runs", "refined_subject_masks_runs"):
+        return _nothing_excluded(rows, reason=f"{stage_group} is not a mask run stage")
+    reason: Optional[str] = None
+    if crop_group is None or crop_run is None:
+        crop_group, crop_run, reason = _crop_run_group_of(
+            group, stage_group=str(stage_group), reads=reads, store_reads=store_reads)
+    if crop_group is not None:
+        from fisheye.shared.zarr.crop_consumer import (
+            CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE,
+            CropRunDeclaredStateRefusal,
+            crop_run_can_be_named_by_row,
+            crop_run_rows_excluded_for_unnamed_pixels,
+        )
+
+        # The one read of the crop run. The helper notes what it reads itself, as it
+        # reads it, in ``store_reads`` seen from the crop run.
+        crop_reads = store_reads.view(prefix=f"crop_runs/{crop_run}") if store_reads is not None else None
+        try:
+            found = crop_run_rows_excluded_for_unnamed_pixels(
+                crop_group, run_id=str(crop_run), reads=crop_reads)
+        except CropRunDeclaredStateRefusal as refusal:
+            # The reader refuses what the crop run declares about itself, so which of
+            # its rows are named cannot be judged. Only this type is caught: a wrong
+            # argument, an internal inconsistency or a read error is raised as it is.
+            if _made_from_a_seed_named_by_row(group, mask_labels, reads):
+                raise SeedValidityError(
+                    f"{label} comes from a {SEED_METHOD_NAMED_BY_ROW} mask seed but the pixel naming of "
+                    f"its crop run crop_runs/{crop_run} cannot be judged ({refusal}), so its rows without "
+                    "named crop pixels cannot be told from the others"
+                ) from refusal
+            # Maintainer decision 2026-12-31 ("I agree with mask export waiting"). Only a
+            # crop run that can be named by row (an acquisition-hybrid run) can hold rows
+            # cut from the full frame. While the reader refuses such a run those rows
+            # cannot be told from the others, so every mask run on it is refused, seeded
+            # or not. A crop run of any other kind can never have an excluded row: its
+            # naming is "not judged" and its masks are used as before. When the question
+            # itself is refused the run is treated as one that can: never "not judged"
+            # on uncertainty.
+            try:
+                can_hold_fallback_rows = crop_run_can_be_named_by_row(crop_group, reads=crop_reads)
+            except CropRunDeclaredStateRefusal:
+                can_hold_fallback_rows = True
+            if can_hold_fallback_rows:
+                raise SeedValidityError(
+                    f"{label}: the pixel naming of its crop run crop_runs/{crop_run} cannot be judged "
+                    f"({refusal}). A crop run of this kind can hold rows cut from the full frame, and while "
+                    "the reader refuses the run they cannot be told from the others; the crop run's metadata "
+                    "must be repaired before its masks are exported"
+                ) from refusal
+            return _nothing_excluded(
+                rows, crop_run=crop_run, crop_rule=CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE,
+                not_judged_reason=str(refusal),
+            )
+        # What the crop run says now is held to what the run's seed said when it was written.
+        same_as_seed = dict(group=group, stage_group=str(stage_group), mask_labels=mask_labels,
+                            rows=int(rows), label=label, reads=reads, store_reads=store_reads)
+        if not int(found["excluded_row_count"]):
+            return _refuse_rows_the_seed_left_unnamed_and_the_crop_run_does_not(
+                _nothing_excluded(rows, crop_run=crop_run, crop_rule=str(found["rule"])), **same_as_seed)
+        excluded = _mask_rows_excluded(
+            group, np.asarray(found["excluded_rows"], dtype=bool), rows=int(rows), reads=reads)
+        if excluded is not None:
+            # Counted over the mask run's rows; the reasons are the crop run's own.
+            return _refuse_rows_the_seed_left_unnamed_and_the_crop_run_does_not(UnnamedCropRowExclusion(
+                excluded_rows=excluded, excluded_row_count=int(np.count_nonzero(excluded)),
+                excluded_row_reasons=dict(found["excluded_row_reasons"]),
+                crop_run=crop_run, crop_rule=str(found["rule"]), resolved=True,
+                crop_excluded_rows=np.array(found["excluded_rows"], dtype=bool, copy=True),
+            ), **same_as_seed)
+        reason = (
+            f"crop_runs/{crop_run} excludes {int(found['excluded_row_count'])} of its "
+            f"{int(found['row_count'])} rows and they cannot be matched to the run's {int(rows)} rows"
+        )
+    if _made_from_a_seed_named_by_row(group, mask_labels, reads):
+        raise SeedValidityError(
+            f"{label} comes from a {SEED_METHOD_NAMED_BY_ROW} mask seed but its crop run cannot be "
+            f"resolved ({reason}), so its rows without named crop pixels cannot be told from the others"
+        )
+    return _nothing_excluded(rows, crop_run=crop_run, reason=reason)
+
+
+def exclude_rows_without_named_crop_pixels(
+    written: Optional[np.ndarray],
+    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str,
+    reads: Optional["SourceReadView"] = None,
+    store_reads: Optional["SourceReadView"] = None,
+    crop_group: Any = None,
+    crop_run: Optional[str] = None,
+) -> TrainingRowValidity:
+    """Apply the exclusion to a written validity (``training_row_validity(..., exclude_unnamed_crop_rows=False)``).
+
+    For a caller that needs the written validity, the exclusion and the
+    result (the merged export). ``reads``, ``store_reads``, ``crop_group``
+    and ``crop_run`` are as in :func:`rows_excluded_for_unnamed_crop_pixels`.
+    """
+
+    if stage_group not in ("subject_mask_runs", "refined_subject_masks_runs"):
+        return TrainingRowValidity(written, written, _nothing_excluded(rows, reason=f"{stage_group} is not a mask run stage"))
+    exclusion = rows_excluded_for_unnamed_crop_pixels(
+        group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label,
+        reads=reads, store_reads=store_reads, crop_group=crop_group, crop_run=crop_run,
+    )
+    if not exclusion.excluded_row_count:
+        # Nothing excluded: the very object the written rule gave, ``None`` included.
+        return TrainingRowValidity(written, written, exclusion)
+    if written is None:
+        valid = np.ones((int(rows), len(mask_labels)), dtype=bool)
+    else:
+        valid = np.array(written, dtype=bool, copy=True)
+    valid[exclusion.excluded_rows] = False
+    return TrainingRowValidity(valid, written, exclusion)
+
+
+def training_row_validity_detail(
+    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str,
+    reads: Optional["SourceReadView"] = None,
+    store_reads: Optional["SourceReadView"] = None,
+) -> TrainingRowValidity:
+    """:func:`training_row_validity` with the written validity and the exclusion it was made of."""
+
+    written = _written_row_validity(
+        group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label, reads=reads)
+    return exclude_rows_without_named_crop_pixels(
+        written, group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label,
+        reads=reads, store_reads=store_reads,
+    )
+
+
+def training_row_validity(
+    group: Any, *, stage_group: str, mask_labels: Sequence[str], rows: int, label: str,
+    reads: Optional["SourceReadView"] = None,
+    store_reads: Optional["SourceReadView"] = None,
+    exclude_unnamed_crop_rows: bool = True,
+) -> Optional[np.ndarray]:
+    """Per row and component, whether the export may supervise it; ``None`` when unrestricted.
+
+    What was written (``seed_valid`` for a seed run, ``seed_valid |
+    edit_applied | marked_absent`` for an editable run, every row for a run
+    without seed validity) AND "the row's crop pixels are not excluded"
+    (:func:`rows_excluded_for_unnamed_crop_pixels`). When the crop run
+    excludes no row the result is exactly the written one, ``None`` included.
+    When it excludes rows, a run that restricted nothing returns all true
+    with the excluded rows false, and a restricted run its matrix with the
+    excluded rows false on every component.
+
+    ``reads``, when given, is told what was read to decide it (see the
+    module); ``store_reads`` what the exclusion reads of the crop run.
+    ``exclude_unnamed_crop_rows=False`` returns the written validity alone,
+    for a caller that applies the exclusion itself
+    (:func:`exclude_rows_without_named_crop_pixels`) and must not skip it.
+    """
+
+    if not exclude_unnamed_crop_rows:
+        return _written_row_validity(
+            group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label, reads=reads)
+    return training_row_validity_detail(
+        group, stage_group=stage_group, mask_labels=mask_labels, rows=rows, label=label,
+        reads=reads, store_reads=store_reads,
+    ).valid
+
+
+def refined_run_rows_excluded_for_unnamed_crop_pixels(
+    store_or_root: Any, refined_run: str | None = None,
+) -> UnnamedCropRowExclusion:
+    """:func:`rows_excluded_for_unnamed_crop_pixels` for a refined run, addressed as in :func:`refined_run_row_validity`."""
+
+    group, label, labels, rows = _refined_run_group(store_or_root, refined_run)
+    return rows_excluded_for_unnamed_crop_pixels(
+        group, stage_group="refined_subject_masks_runs", mask_labels=labels, rows=rows, label=label,
+    )
+
+
 def refined_run_row_validity(
     store_or_root: Any,
     refined_run: str | None = None,
@@ -497,7 +1294,9 @@ def refined_run_row_validity(
     marked_absent`` for a run that carries seed validity, whether made by ``prepare_refined_subject_run``
     or by assembly; ``None`` for a run with no seed validity and no seed in its
     provenance; refused, ``SeedValidityError``, for a seed-derived run without
-    validity or with validity that does not match its record). Returns
+    validity or with validity that does not match its record), less the rows
+    its crop run excludes for unnamed pixels (false on every component; a run
+    that would return ``None`` then returns all true but those rows). Returns
     ``(N, len(component_names))`` in ``component_names`` order, every run label
     when ``component_names`` is ``None``. A store path is opened read-only with
     unconsolidated metadata (a training store is a mutable archive). With
@@ -518,17 +1317,25 @@ def refined_run_row_validity_terms(
     refined_run: str | None = None,
     component_names: Sequence[str] | None = None,
 ) -> Optional[RowValidityTerms]:
-    """The terms of :func:`refined_run_row_validity`, same arguments, same refusals.
+    """What was written on the rows of a refined run: the terms, same arguments.
 
-    ``None`` exactly where that function returns ``None`` (a run with no seed
-    validity and no seed in its provenance). Otherwise ``.seed_valid``,
-    ``.edit_applied``, ``.marked_absent`` and ``.valid`` (their OR), each
-    ``(N, len(component_names))`` bool. A run without the ``marked_absent``
-    array gives all false for that term.
+    ``None`` for a run with no seed validity and no seed in its provenance.
+    Otherwise ``.seed_valid``, ``.edit_applied``, ``.marked_absent`` and
+    ``.valid`` (their OR), each ``(N, len(component_names))`` bool. A run
+    without the ``marked_absent`` array gives all false for that term. The
+    refusals are those of the written rule (a seed-derived run without
+    validity, validity that does not match its record).
+
+    Terms are not validity. ``.valid`` here means "something was written on
+    this row" and does not read the crop run: a row without named crop pixels
+    that a person drew on is ``.valid`` true here (the labeling approval
+    refusal relies on that) and false in :func:`refined_run_row_validity`,
+    which says what may be supervised. The excluded rows are
+    :func:`refined_run_rows_excluded_for_unnamed_crop_pixels`.
     """
 
     group, label, labels, rows = _refined_run_group(store_or_root, refined_run)
-    if training_row_validity(
+    if _written_row_validity(
         group, stage_group="refined_subject_masks_runs", mask_labels=labels, rows=rows, label=label,
     ) is None:
         return None
@@ -877,10 +1684,24 @@ def refuse_marked_nonempty_masks(
     return marked
 
 
-def validity_export_rule(marked: np.ndarray | None) -> str:
-    """The rule a reader records for a seeded run: unchanged unless the run holds a mark."""
+def validity_export_rule(
+    marked: np.ndarray | None,
+    exclusion: UnnamedCropRowExclusion | None = None,
+    *,
+    seed_validity: bool = True,
+) -> str:
+    """The rule a reader records for a seeded run: unchanged unless the run holds a mark.
 
-    return EXPORT_RULE if marked is None else MARKED_ABSENT_RULE
+    With an ``exclusion`` that excludes at least one row the rule is
+    ``<rule>+crop_rows_with_unnamed_pixels_excluded``, or that suffix alone
+    for a run that carries no seed validity (``seed_validity=False``). With no
+    excluded row the string is exactly the one without the argument.
+    """
+
+    rule = EXPORT_RULE if marked is None else MARKED_ABSENT_RULE
+    if exclusion is None or not exclusion.excluded_row_count:
+        return rule
+    return f"{rule}+{UNNAMED_CROP_ROWS_EXCLUDED_RULE}" if seed_validity else UNNAMED_CROP_ROWS_EXCLUDED_RULE
 
 
 def assembled_run_marked_absent(
@@ -948,8 +1769,18 @@ __all__ = [
     "MARKED_ABSENT_SCHEMA",
     "MarkedAbsentError",
     "RowValidityTerms",
+    "SEED_METHOD_NAMED_BY_ROW",
+    "TrainingRowValidity",
+    "UNNAMED_CROP_ROWS_EXCLUDED_RULE",
+    "UnnamedCropRowExclusion",
+    "exclude_rows_without_named_crop_pixels",
+    "refined_run_rows_excluded_for_unnamed_crop_pixels",
+    "rows_excluded_for_unnamed_crop_pixels",
+    "training_row_validity_detail",
     "assembled_run_marked_absent",
     "carried_marked_absent_flags",
+    "check_editable_run_trained_on_override",
+    "editable_run_trained_on_override_attrs",
     "check_marked_absent_target",
     "check_marked_absent_flags",
     "marked_absent_cells",
@@ -965,6 +1796,8 @@ __all__ = [
     "EDITABLE_SEED_VALIDITY_ATTR",
     "EDITABLE_SEED_VALIDITY_SCHEMA",
     "EXPORT_RULE",
+    "SEED_TRAINED_ON_OVERRIDE_ATTR",
+    "SEED_TRAINED_ON_OVERRIDE_SOURCE_ATTR",
     "SEED_VALID_ARRAY",
     "SeedValidityError",
     "check_editable_run_seed_validity",

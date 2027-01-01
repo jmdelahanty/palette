@@ -82,6 +82,7 @@ from ..shared.subject_mask_seed_validity import (
     check_marked_absent_flags,
     check_marked_absent_target,
     editable_run_seed_validity,
+    editable_run_trained_on_override_attrs,
     write_marked_absent,
 )
 from ..shared.run_provenance import build_run_provenance_from_stage_record
@@ -2394,6 +2395,8 @@ def _open_or_create_refined_subject_run(
         source_keypoints_run=source.source_keypoints_run,
         source_keypoint_group=source.source_keypoint_group,
         seed_validity=seed_validity,
+        # Empty unless the seed was sealed with the recorded trained-on override.
+        extra_attrs=editable_run_trained_on_override_attrs(source.group, source_run=source.run_name),
         publish_latest=publish_latest,
     )
 

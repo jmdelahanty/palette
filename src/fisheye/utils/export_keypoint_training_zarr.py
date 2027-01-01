@@ -73,7 +73,15 @@ from fisheye.shared.zarr.merged_keypoint_visibility import (
     storage_requires_visibility,
     visibility_errors,
 )
-from fisheye.shared.zarr.crop_consumer import authoritative_crop_roi_pixel_contract
+from fisheye.shared.training_zarr_helpers import (
+    ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY,
+    rows_left_out_record,
+)
+from fisheye.shared.zarr.crop_consumer import (
+    authoritative_crop_roi_pixel_contract,
+    crop_run_can_be_named_by_row,
+    crop_run_rows_excluded_for_unnamed_pixels,
+)
 from fisheye.shared.zarr.training_crop_materialization import (
     SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER,
 )
@@ -179,6 +187,11 @@ class PoseMergeSourceSpec:
     # What discovery read from this source; the copy adds its reads
     # (training_export.source_run_digests).
     source_reads: Optional[source_digests.KeypointSourceReads] = None
+    # Set only when rows of the crop run are excluded because their pixels have
+    # no named format: the source's entry of
+    # training_export[ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY]. The rows it names
+    # as left out are not in ``selected_indices``.
+    rows_left_out: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -289,7 +302,16 @@ def _read_reason_labels_safe(
 
 def _resolve_roi_pixel_contract(
     crop_group: zarr.Group,
+    *,
+    run_id: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """The pixel contract a source's crop run is exported under, and its name.
+
+    ``run_id`` is the crop run's name under ``crop_runs``. The export opens
+    each run at its own path, where the group has no name of its own; without
+    ``run_id`` the group's ``basename`` is used.
+    """
+
     raw_contract = crop_group.attrs.get("roi_pixel_contract")
     contract = dict(raw_contract) if isinstance(raw_contract, Mapping) else None
     contract_name = _as_text(crop_group.attrs.get("roi_pixel_contract_name")) or (
@@ -307,7 +329,7 @@ def _resolve_roi_pixel_contract(
         == SAMPLED_ACQUISITION_CROP_HYBRID_MATERIALIZATION_PROVIDER
     ):
         authoritative = authoritative_crop_roi_pixel_contract(
-            crop_group, run_id=str(crop_group.basename)
+            crop_group, run_id=str(run_id or crop_group.basename)
         )
         if authoritative is not None:
             return dict(authoritative), str(authoritative["name"])
@@ -2098,7 +2120,7 @@ def _discover_merge_sources(
             source_zarr, f"crop_runs/{source_crop_run}"
         )
         roi_pixel_contract, roi_pixel_contract_name = _resolve_roi_pixel_contract(
-            crop_group
+            crop_group, run_id=source_crop_run
         )
         reads.note_attributes(
             f"crop_runs/{source_crop_run}",
@@ -2197,6 +2219,48 @@ def _discover_merge_sources(
                 refined_store=annotation_store,
             )
         )
+        # Rows whose crop pixels have no named format stay out of the export
+        # (maintainer decision 2026-12-24), whatever label the row gate found
+        # on them. Only a crop run of the acquisition-hybrid provider names
+        # its rows one by one; for any other the one attribute that says so,
+        # already noted with the pixel contract above, is all that is read.
+        rows_left_out: Optional[Dict[str, Any]] = None
+        crop_run_path = f"crop_runs/{source_crop_run}"
+        if crop_run_can_be_named_by_row(
+            crop_group, reads=reads.view(prefix=crop_run_path, parts=(source_digests.IMAGES,))
+        ):
+            # What the rule reads decides which label rows and which image
+            # rows are exported: it is noted in both parts.
+            excluded = crop_run_rows_excluded_for_unnamed_pixels(
+                crop_group,
+                run_id=source_crop_run,
+                reads=reads.view(
+                    prefix=crop_run_path, parts=(source_digests.LABELS, source_digests.IMAGES)
+                ),
+            )
+            if int(excluded["excluded_row_count"]):
+                excluded_rows = np.asarray(excluded["excluded_rows"], dtype=np.bool_)
+                if excluded_rows.shape != (source_sample_count,):
+                    raise ValueError(
+                        f"{source_zarr}: crop run '{source_crop_run}' names "
+                        f"{excluded_rows.shape[0]} rows by their pixels, not {source_sample_count}."
+                    )
+                kept = ~excluded_rows[selected_indices]
+                rows_left_out = rows_left_out_record(
+                    source_index=ordinal,
+                    source_crop_run=source_crop_run,
+                    rule=str(excluded["rule"]),
+                    excluded_rows=excluded_rows,
+                    excluded_row_reasons=excluded["excluded_row_reasons"],
+                    # Of the excluded rows, the ones the row gate had selected.
+                    left_out_rows=selected_indices[~kept],
+                )
+                selected_indices = selected_indices[kept]
+                selected_box_only_mask = selected_box_only_mask[kept]
+                # The counts recorded as selected are the rows exported; the
+                # record above says how many more the row gate had selected.
+                gate_stats["selected"] = int(selected_indices.shape[0])
+                gate_stats["box_only_selected"] = int(np.sum(selected_box_only_mask))
 
         if len(dataset_roi_shape) not in {2, 3}:
             raise ValueError(
@@ -2551,6 +2615,7 @@ def _discover_merge_sources(
                 rig_id=rig_id,
                 box_only_selected_mask=selected_box_only_mask,
                 source_reads=reads,
+                rows_left_out=rows_left_out,
             )
         )
 
@@ -4163,6 +4228,13 @@ def _export_merged(
             source_digest_records, export_tool=source_digests.EXPORT_TOOL
         ),
     }
+    # Written only when a source left rows out because their crop pixels have
+    # no named format, so other exports are unchanged.
+    rows_left_out_records = [
+        dict(spec.rows_left_out) for spec in source_specs if spec.rows_left_out is not None
+    ]
+    if rows_left_out_records:
+        training_export[ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY] = rows_left_out_records
     if has_materialized_sources:
         training_export["logical_dataset_hash"] = {
             "schema_id": "palette.logical_materialized_pose_training_dataset",
@@ -5667,6 +5739,14 @@ def _build_merged_manifest_payload(
                 "keypoint_run": spec.keypoint_run,
                 "roi_pixel_contract": spec.roi_pixel_contract,
                 "roi_pixel_contract_name": spec.roi_pixel_contract_name,
+                # Only for a source that left rows out because their crop pixels
+                # have no named format; sample_count and row_gate_selected count
+                # the rows exported, the row gate had selected left_out_row_count more.
+                **(
+                    {ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY: dict(spec.rows_left_out)}
+                    if spec.rows_left_out is not None
+                    else {}
+                ),
                 "keypoint_dtype": {
                     "source_dtype": str(spec.keypoint_dtype),
                     "output_dtype": str(spec.keypoint_output_dtype),

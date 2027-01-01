@@ -327,6 +327,33 @@ Required root attrs:
     Written by every export since 2026-12-24, without a contract version
     bump; absent on exports made before, and never added to them. The
     validator does not require it.
+  - `rows_left_out_for_unnamed_pixels` (only when a source left rows out):
+    one entry per source whose crop run names its rows one by one and has
+    rows that are not named. Those rows (full-frame fallback rows, or
+    crop-video rows whose own evidence contradicts their code) are not
+    exported: no crop, no mask, no validity, no `source_index` entry
+    (maintainer decision 2026-12-24). The entry holds `source_index`,
+    `source_crop_run`, `rule`
+    (`palette.crop_rows_unnamed_in_a_run_named_by_row.v1`),
+    `crop_row_count`, `excluded_row_count`, `excluded_row_reasons`,
+    `excluded_rows`, `left_out_row_count` and `left_out_rows` (stored row
+    indices of the crop run; for a mask export the two lists are equal).
+    `source_index/source_roi_idx` then holds the stored rows that remain for
+    that source, in order, in place of `0..N-1`. The validity rule recorded
+    for the source (`seed_validity[].rule`, `row_validity_rule`) carries no
+    exclusion suffix: no exported row is excluded. An export without such a
+    source has no such key. See "unnamed rows stay out of merged training
+    exports" in `docs/training_data_workflow.md`.
+  - `sources_whose_crop_pixel_naming_could_not_be_judged` (only when there
+    is such a source): one entry per source whose crop run the crop pixel
+    reader refused and that cannot be named by row (it is not an
+    acquisition-hybrid run, so it can hold no full-frame fallback row).
+    Every row of the source is exported, as before the rule. The entry
+    holds `source_index`, `source_crop_run`, `rule`, `outcome`
+    (`not_judged_every_row_exported`) and `reason` (the reader's refusal,
+    word for word). A source on a refused acquisition-hybrid crop run is
+    refused instead (maintainer decision 2026-12-31), and so is a source
+    from a `promptable_subject_mask_seed_v4` seed on any refused crop run.
 
 Required root groups:
 

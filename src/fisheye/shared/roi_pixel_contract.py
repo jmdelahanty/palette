@@ -8,6 +8,27 @@ from typing import Any
 
 from fisheye.shared.grayscale import UNWEIGHTED_MEAN
 
+
+class CropRunDeclaredStateRefusal(ValueError):
+    """The crop pixel readers refuse what a crop run declares about itself.
+
+    Raised by ``fisheye.shared.zarr.crop_consumer.crop_run_pixel_source`` /
+    ``crop_run_row_pixel_sources`` and the readers they call when the run's own
+    stored state cannot be read as a pixel naming: a declared pixel contract
+    that contradicts its source profile or its evidence, an invalid or
+    mismatching ``run_manifest``, a stamped compression record that disagrees
+    with the encoder contract, row-axis arrays that differ in length or have
+    no row axis. It says the run's metadata is defective, not that the
+    reader was called wrongly: a wrong argument stays a plain ``ValueError``
+    and an internal inconsistency an ``AssertionError``.
+
+    A ``ValueError``, so every caller that caught or expected one is
+    unchanged. A consumer that must go on when a run's naming cannot be
+    judged catches this type and nothing wider. Imported by consumers from
+    ``fisheye.shared.zarr.crop_consumer``; defined here so that the readers
+    ``crop_consumer`` calls can raise it too.
+    """
+
 ROI_PIXEL_CONTRACT_SCHEMA = "palette_roi_pixel_contract_v1"
 ROI_IMAGE_REPRESENTATION = "uint8_grayscale_roi_v1"
 ORANGE_MONO_PYNVVC_LUMA_CONTRACT_NAME = "orange_mono_pynvvc_luma_uint8_v1"
