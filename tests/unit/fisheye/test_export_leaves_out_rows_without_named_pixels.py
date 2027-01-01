@@ -1333,3 +1333,106 @@ def test_the_seed_method_that_is_refused_is_exactly_v4_and_a_later_method_is_not
     _lose_pixel_verification(_open(store, "r+")[CROP])
     with pytest.raises(sv.SeedValidityError, match="changed since the seed was written"):
         sv.refined_run_row_validity(store, RUN)
+
+
+# --- the mask task planner: what is true today, and the follow-up's to change ---------------
+
+
+def _plan_mask_tasks(store: Path, out: Path, name: str, *extra: str) -> tuple[dict, list[dict]]:
+    import contextlib
+    import io
+
+    from fisheye.labeling.selection import __main__ as planner
+
+    out.mkdir(parents=True, exist_ok=True)
+    record, tasks = out / f"{name}.selection.json", out / f"{name}.tasks.json"
+    with contextlib.redirect_stdout(io.StringIO()) as buffer:
+        assert planner.main([
+            "plan-masks", "--source", str(store), "--component", "subject_body", "--count", str(ROWS),
+            "--no-swim-bouts", "--output", str(record), "--tasks-output", str(tasks), *extra,
+        ]) == 0
+    return json.loads(buffer.getvalue()), json.loads(tasks.read_text())["tasks"]
+
+
+def _never_seeded_complete(store: Path) -> None:
+    """``older_001`` / ``refined_older``: never seeded, and complete as the planner requires of a subject run."""
+
+    _unseeded_editable(store)
+    root = _open(store, "r+")
+    seed, older = root["subject_mask_runs/seed_001"], root["subject_mask_runs/older_001"]
+    older.attrs.update({key: value for key, value in seed.attrs.items() if key.startswith("palette_run")})
+    older.attrs["palette_run_name"] = "older_001"
+
+
+def test_known_gap_the_planner_offers_the_excluded_rows_of_a_never_seeded_run(tmp_path: Path) -> None:
+    """PINS A KNOWN GAP. This is the follow-up's to change, not a behaviour to keep.
+
+    For a run that was never seeded, over a crop run with fallback rows, the
+    planner takes the rows to leave out from seed reasons only, so it leaves
+    out none: the rows go into the tasks, and with ``--split-empty-seed``
+    into the priority "draw missing" task, although the export leaves out
+    whatever is drawn on them. The fix (leave out the rows row validity
+    excludes, for any run) was built and reverted on this branch (c3c6ffa43,
+    1b33946b4): it has to land together with the labeling review coverage
+    (``labeling/partial_task_review.unreviewable_rows_for``), which also
+    reads seed reasons only and would otherwise wait for rows no task holds.
+    Owners of the follow-up: the row-validity guard's owner and the labeling
+    session. When it lands, this test changes to: the rows are in no task.
+    """
+
+    store = _hybrid_seeded(tmp_path)
+    _never_seeded_complete(store)
+    excluded = sv.refined_run_rows_excluded_for_unnamed_crop_pixels(store, "refined_older")
+    assert np.flatnonzero(excluded.excluded_rows).tolist() == UNNAMED  # row validity excludes them
+
+    run = ("--subject-run", "older_001", "--refined-run", "refined_older")
+    summary, tasks = _plan_mask_tasks(store, tmp_path / "plans", "editable", *run)
+    assert summary["rows_without_named_crop_pixels"] == []  # the gap: none is left out
+    assert sorted(row for task in tasks for row in task["scope"]["target_roi_indices"]) == list(range(ROWS))
+    assert all("no named format" not in (task.get("notes") or "") for task in tasks)
+
+    summary, tasks = _plan_mask_tasks(store, tmp_path / "plans", "split", *run, "--split-empty-seed")
+    assert summary["rows_without_named_crop_pixels"] == []
+    assert summary["empty_seed_rows"] == UNNAMED  # the gap: offered first, as rows a model left empty
+    draw_missing = [task for task in tasks if sorted(task["scope"]["target_roi_indices"]) == UNNAMED]
+    assert len(draw_missing) == 1 and draw_missing[0]["priority"] == 70
+    assert sorted(row for task in tasks for row in task["scope"]["target_roi_indices"]) == list(range(ROWS))
+
+    # A seeded run on the same crop run is not in the gap: its seed reasons name the rows.
+    _editable(store)
+    summary, tasks = _plan_mask_tasks(store, tmp_path / "plans", "seeded", "--subject-run", "seed_001",
+                                      "--refined-run", RUN, "--split-empty-seed")
+    assert summary["rows_without_named_crop_pixels"] == UNNAMED
+    assert not set(summary["empty_seed_rows"]) & set(UNNAMED)
+    assert sorted(row for task in tasks for row in task["scope"]["target_roi_indices"]) == NAMED
+
+
+def test_the_planner_stops_only_with_split_empty_seed_and_only_for_a_v4_made_run(tmp_path: Path) -> None:
+    """When the planner can raise where origin/main's does not.
+
+    Only ``--split-empty-seed`` reads row validity, which on this branch asks
+    the crop run. It raises row validity's refusal for a v4-made editable run
+    whose crop run the reader refuses (likewise: whose crop run cannot be
+    resolved, no longer agrees with its seed, or whose seed record is gone).
+    Without that option, and for a run that is not v4-made, it plans as before.
+    """
+
+    store = _hybrid_seeded(tmp_path)
+    _editable(store)
+    _never_seeded_complete(store)
+    _refuse(store, CROP, "run_manifest of another schema")
+    seeded = ("--subject-run", "seed_001", "--refined-run", RUN)
+    never_seeded = ("--subject-run", "older_001", "--refined-run", "refined_older")
+    plans = tmp_path / "plans"
+    # Without --split-empty-seed: planned, for both runs, from seed reasons alone.
+    summary, _tasks = _plan_mask_tasks(store, plans, "seeded_plain", *seeded)
+    assert summary["rows_without_named_crop_pixels"] == UNNAMED
+    summary, _tasks = _plan_mask_tasks(store, plans, "older_plain", *never_seeded)
+    assert summary["rows_without_named_crop_pixels"] == []
+    # With it: the never-seeded run is planned (its naming is "not judged": nothing is excluded) ...
+    summary, tasks = _plan_mask_tasks(store, plans, "older_split", *never_seeded, "--split-empty-seed")
+    assert summary["empty_seed_rows"] == []
+    assert sorted(row for task in tasks for row in task["scope"]["target_roi_indices"]) == list(range(ROWS))
+    # ... and the v4-made run stops with row validity's refusal.
+    with pytest.raises(sv.SeedValidityError, match="cannot be judged"):
+        _plan_mask_tasks(store, plans, "seeded_split", *seeded, "--split-empty-seed")

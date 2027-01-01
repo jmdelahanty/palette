@@ -193,9 +193,9 @@ Who calls it, as of 2026-12-25:
   the excluded rows out of the rows its row gate selected, so they are in no
   array either.
 - **The mask task planner** (`fisheye.labeling.selection plan-masks`) puts
-  no excluded row into a labeling task, for a seeded run (from the seed's
-  reasons) and for a run that was never seeded (from the same exclusion),
-  and says so in each task's note.
+  no such row of a *seeded* run into a labeling task: it takes the rows to
+  leave out from the seed's reasons, and says so in each task's note. It
+  does not yet do so for a run that was never seeded (known gap, below).
 - **The keypoint-from-masks plan** (`native_mask_tail_review`) refuses such
   rows, or keeps them unsupervised with `--keep-partially-supervised-rows`,
   and names them as rows without a named pixel format, not as empty seed
@@ -204,6 +204,23 @@ Who calls it, as of 2026-12-25:
   was written on the run (a never-seeded run with excluded rows is
   `not_from_a_seed`) and names the excluded rows in
   `mask_seed_validity_reason`.
+
+Known gap, a named follow-up (owners: the row-validity guard's owner and the
+labeling session). For a run that was never seeded, over a crop run with
+fallback rows, the task planner still takes the rows to leave out from seed
+reasons only, so it leaves out none: those rows are offered to a labeler,
+and with `--split-empty-seed` they go to the priority "Draw missing" task
+(row validity reports them as not valid), although the export will leave
+out whatever is drawn on them. The planner cannot be changed alone: the
+labeling review coverage (`labeling/partial_task_review.py`,
+`unreviewable_rows_for`) also takes the rows it does not wait for from seed
+reasons only, so a planner that left those rows out of every task would
+leave a run that could never be approved through partial tasks. The two
+change together in the follow-up. A test pins today's behaviour
+(`tests/unit/fisheye/test_export_leaves_out_rows_without_named_pixels.py`).
+With `--split-empty-seed` the planner reads row validity, so it stops with
+row validity's refusal for a v4-made run whose crop run cannot be judged or
+no longer agrees with its seed; it does not stop for any other run.
 
 Both exports say so in the set, once per source and only for a source that
 left rows out: root attribute
