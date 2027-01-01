@@ -61,6 +61,7 @@ from fisheye.shared.reviewed_mask_rows import (
     approved_mask_run,
     dense_masks,
     row_supervision,
+    rows_marked_absent,
     rows_sha256,
     valid_mask_rows,
 )
@@ -343,6 +344,27 @@ def _derived_from_masks(refined_run: Any, root: Any) -> dict[str, Any]:
     names must still have the component approved, and every mask row a box
     was placed on must still be a reviewed row with the pixels the tool read.
     A run seeded from keypoints carries no mask record and is refused.
+
+    What is compared about the mask rows, for the recorded rows only:
+
+    - each is a reviewed row of the component today: the component's column
+      of ``refined_run_row_validity``, and of the run's own
+      ``target_valid_channels`` when it has one (``row_supervision``);
+    - each has the pixels the tool read (the recorded row digests);
+    - none is marked absent. A person who marks a swim bladder absent has
+      erased its mask, so such a row is already refused on its pixels; a
+      mark on a row whose pixels are as recorded says two things at once and
+      is refused as well.
+
+    The NAME of the rule (``mask_row_validity_rule``) is not compared. The
+    record keeps it as a statement of what was true of the mask run when the
+    boxes were placed. The name is the run's (it says whether the run holds
+    an absent mark on any part, or restricts rows itself), so it changes
+    when a person marks an eye absent on one row, or clears such a mark,
+    although no swim-bladder row or pixel changed; a box run accepted on the
+    masks must not stop being one for that. A rule that changes in a way
+    that matters makes a recorded row no longer a reviewed row, and that is
+    what the first comparison refuses.
     """
 
     record = _record(refined_run, SOURCE_MASK_ANCHOR_ATTR, MASK_ANCHOR_BOXES_SCHEMA_ID)
@@ -360,6 +382,9 @@ def _derived_from_masks(refined_run: Any, root: Any) -> dict[str, Any]:
         or used[0] == []
         or record.get("mask_rows_sha256") != rows_sha256(used[0], used[1])
         or record.get("box_count") != len(used[0])
+        # Kept as written, not compared: the tool always records one.
+        or not isinstance(record.get("mask_row_validity_rule"), str)
+        or not record.get("mask_row_validity_rule")
     ):
         raise ReviewBasisError(
             "The run's record does not show boxes placed on the centres of a "
@@ -388,14 +413,11 @@ def _derived_from_masks(refined_run: Any, root: Any) -> dict[str, Any]:
         raise ReviewBasisError(
             f"{mask_path} now has {total} rows; the record names row {max(rows)}."
         )
+    # ``rule`` names how the run's rows are told apart today. It is reported,
+    # and not compared with the name the record holds (docstring).
     supervised, rule = row_supervision(
         mask, labels, str(component), total, label=mask_path, error=ReviewBasisError
     )
-    if rule != record.get("mask_row_validity_rule"):
-        raise ReviewBasisError(
-            f"Which rows of {mask_path} count as reviewed is now decided by {rule}, "
-            f"not by {record.get('mask_row_validity_rule')} as when the boxes were placed."
-        )
     unreviewed = [row for row in rows if not supervised[row]]
     if unreviewed:
         raise ReviewBasisError(
@@ -413,6 +435,15 @@ def _derived_from_masks(refined_run: Any, root: Any) -> dict[str, Any]:
             "The boxes are centred on the masks as they were. Seed the run again "
             "from the corrected masks, or accept it after a review session."
         )
+    absent = rows_marked_absent(mask, str(component), rows, label=mask_path, error=ReviewBasisError)
+    if absent:
+        raise ReviewBasisError(
+            f"{len(absent)} {component!r} mask row(s) of {mask_path} the boxes were placed "
+            f"on are marked absent although their pixels are as recorded: rows "
+            f"{absent[:_REPORTED_ROWS]}. A part marked absent has no centre to place a "
+            "box on. Correct the mask run, then seed the run again or accept it after "
+            "a review session."
+        )
     return {
         "run_record": SOURCE_MASK_ANCHOR_ATTR,
         "anchor": record.get("anchor"),
@@ -421,6 +452,8 @@ def _derived_from_masks(refined_run: Any, root: Any) -> dict[str, Any]:
         "mask_component": component,
         "mask_component_review_status_when_seeded": record.get("mask_component_review_status"),
         "mask_component_review_status_at_acceptance": status,
+        # The name recorded when the boxes were placed, and the name today.
+        "mask_row_validity_rule_when_seeded": record.get("mask_row_validity_rule"),
         "mask_row_validity_rule": rule,
         "centroid_rule": record.get("centroid_rule"),
         "crop_run": record.get("crop_run"),

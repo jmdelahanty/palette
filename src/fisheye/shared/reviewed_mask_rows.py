@@ -28,7 +28,11 @@ export and the crop gate read the masks the same way the tool did.
   holds no absent mark, ``..._or_marked_absent`` for one that holds a mark on
   any component. No rule name is written out here. A marked row is a reviewed
   row with an empty mask, so it has no centre and gives no box; the name says
-  by which rule the rows were told apart.
+  by which rule the rows were told apart. The record keeps the name as what
+  was true of the mask run when the boxes were placed. It is the run's name,
+  not the component's, so a mark on another part changes it; the basis
+  re-check therefore does not compare it, and compares the recorded rows
+  themselves (``fisheye.shared.detect_review_basis``).
 - **The rows used** are recorded with ``ROW_PIXEL_DIGEST_RULE`` digests of
   the component's pixels (``fisheye.shared.mask_row_pixel_digest``).
 - **The centre rule** id is ``MASK_CENTROID_POINT_RULE``; the rule itself is
@@ -46,6 +50,7 @@ import numpy as np
 from fisheye.shared.mask_row_pixel_digest import ROW_PIXEL_DIGEST_RULE
 from fisheye.shared.subject_mask_seed_validity import (
     SeedValidityError,
+    marked_absent_cells,
     marked_absent_matrix,
     refined_run_row_validity,
     validity_export_rule,
@@ -149,6 +154,18 @@ def row_supervision(
     return supervised, rule
 
 
+def rows_marked_absent(
+    mask: Any, component: str, rows: Sequence[int], *, label: str, error: type[Exception]
+) -> list[int]:
+    """Which of these rows of the mask run have the component marked absent."""
+
+    try:
+        flags = marked_absent_cells(mask, None, component, rows)
+    except SeedValidityError as exc:
+        raise error(f"{label}: its absent marks cannot be read ({exc})") from exc
+    return [int(row) for row, flag in zip(rows, flags) if flag]
+
+
 def dense_masks(mask: Any, labels: Sequence[str], *, label: str, error: type[Exception]) -> Any:
     if "masks_roi" not in mask:
         raise error(f"{label} has no dense masks_roi.")
@@ -219,6 +236,7 @@ __all__ = [
     "dense_masks",
     "mask_rows_record",
     "row_supervision",
+    "rows_marked_absent",
     "rows_sha256",
     "valid_mask_rows",
 ]

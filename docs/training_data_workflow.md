@@ -845,11 +845,14 @@ swim bladder has its own mask channel. What the mask source needs:
   for a seeded run that holds no absent mark, and
   `supervised_where_seed_valid_or_edit_applied_or_marked_absent` for a run
   that holds a mark on any part (`+target_valid_channels` is added when the
-  run restricts rows itself). The basis check compares the name: a mark
-  added to the mask run after the boxes were placed, on any part, changes it
-  and the run is then seeded again. A record written before 2026-12-25 always
-  named the rule without the mark; on a mask run that holds no mark that is
-  still the name, and such a record is checked as before.
+  run restricts rows itself). The name says what was true of the mask run
+  when the boxes were placed. It is the run's name, not the swim bladder's:
+  marking an eye absent on one row, or clearing such a mark, changes it
+  although no swim-bladder row or pixel changed. So it is kept for the
+  record and is **not compared** when the basis is checked again; an
+  acceptance records both the name in the record
+  (`mask_row_validity_rule_when_seeded`) and the name at acceptance. A record
+  written before 2026-12-25 always named the rule without the mark.
 - **The point** is the centre of that row's swim-bladder pixels by the rule
   `native_mask_tail_review --head-source masks` uses for the same point
   (`mask_pixel_centroid_plus_half_pixel_continuous_edge_v1`: the mean of the
@@ -920,7 +923,23 @@ on every frame; its boxes are the boxes the tool wrote; the named mask run's
 `swim_bladder` component is still approved for training; and every mask row a
 box was placed on is still a reviewed row whose swim-bladder pixels have the
 recorded digest. Masks corrected after the boxes were made are refused with
-the rows named: seed the run again from the corrected masks. A mask-derived
+the rows named: seed the run again from the corrected masks.
+
+What is compared about the masks is the recorded rows, each of them:
+
+- it is a reviewed row of the swim bladder today (the swim bladder's column
+  of `refined_run_row_validity`, and of the run's own
+  `target_valid_channels` when it has one). A rule that changes so that a
+  recorded row no longer counts is refused here, with the rows named;
+- it has the pixels the tool read (the recorded row digests);
+- it is not marked absent. A person who marks a swim bladder absent has
+  erased its mask, so that row is refused on its pixels; a mark on a row
+  whose pixels are as recorded is refused as a row that says two things.
+
+A change to the mask run that touches none of the recorded rows leaves the
+acceptance standing for the admission, the export's re-check and the crop
+gate: an eye marked absent or a mark cleared on any row, or a row restriction
+that keeps every recorded row. A mask-derived
 run is refused on `derived_from_reviewed_keypoints` and a keypoint-derived
 run on `derived_from_reviewed_masks`, because each basis reads only its own
 record.

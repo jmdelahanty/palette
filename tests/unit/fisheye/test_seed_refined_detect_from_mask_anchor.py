@@ -839,22 +839,28 @@ def test_a_mark_on_another_part_names_the_rule_and_the_run_is_accepted_on_the_ma
     assert evidence["mask_row_validity_rule"] == seed_validity.MARKED_ABSENT_RULE
     _crop_gate(store)
 
-    # A record that names the rule without the mark, as one written before
-    # the record took the name from subject_mask_seed_validity would on this
-    # run: the basis no longer holds for it.
+    # The name in the record says what was true of the mask run when the boxes
+    # were placed. It is not compared when the basis is checked: a record
+    # that names the rule without the mark is checked by its rows all the same.
     record = _record(store)
     _write_record(store, {**record, "mask_row_validity_rule": seed_validity.EXPORT_RULE})
-    with pytest.raises(ReviewBasisError, match=(
-        "is now decided by supervised_where_seed_valid_or_edit_applied_or_marked_absent, "
-        "not by supervised_where_seed_valid_or_edit_applied as when the boxes were placed"
-    )):
-        review_basis_evidence(
-            _open(store)["refined_detect_runs"][NEW_RUN], REVIEW_BASIS_DERIVED_FROM_MASKS,
-            root=_open(store),
-        )
+    evidence = review_basis_evidence(
+        _open(store)["refined_detect_runs"][NEW_RUN], REVIEW_BASIS_DERIVED_FROM_MASKS,
+        root=_open(store),
+    )
+    assert evidence["mask_row_validity_rule_when_seeded"] == seed_validity.EXPORT_RULE
+    assert evidence["mask_row_validity_rule"] == seed_validity.MARKED_ABSENT_RULE
+    # A record without a name is not the tool's record.
+    for value in (None, "", 7):
+        _write_record(store, {**record, "mask_row_validity_rule": value})
+        with pytest.raises(ReviewBasisError, match="does not show boxes placed on the centres"):
+            review_basis_evidence(
+                _open(store)["refined_detect_runs"][NEW_RUN], REVIEW_BASIS_DERIVED_FROM_MASKS,
+                root=_open(store),
+            )
 
 
-def test_a_mark_added_after_the_boxes_were_placed_changes_the_rule_and_is_refused(
+def test_a_mark_on_another_part_added_after_the_boxes_were_placed_does_not_stop_the_acceptance(
     chain_store, capsys
 ) -> None:
     store = _mask_store(chain_store, empty=[(1, "eye_left")])
@@ -863,9 +869,14 @@ def test_a_mark_added_after_the_boxes_were_placed_changes_the_rule_and_is_refuse
 
     _mark_absent(store, "eye_left", 1)
 
+    # No swim-bladder row or pixel changed. The record keeps the name it was
+    # written with; the acceptance records that name and the name today.
     code, out = _accept(store, capsys)
-    assert code == 1 and _status(store) is None
-    assert "is now decided by supervised_where_seed_valid_or_edit_applied_or_marked_absent" in out["error"]
+    assert code == 0, out
+    assert _record(store)["mask_row_validity_rule"] == seed_validity.EXPORT_RULE
+    evidence = _status(store)["review_basis_evidence"]
+    assert evidence["mask_row_validity_rule_when_seeded"] == seed_validity.EXPORT_RULE
+    assert evidence["mask_row_validity_rule"] == seed_validity.MARKED_ABSENT_RULE
 
 
 def test_target_valid_channels_of_another_shape_is_refused(chain_store) -> None:
@@ -925,15 +936,33 @@ def _write_record(store: Path, record: dict) -> None:
     _open(store, "r+")["refined_detect_runs"][NEW_RUN].attrs[SOURCE_MASK_ANCHOR_ATTR] = record
 
 
-def test_a_row_validity_rule_that_changed_since_seeding_is_refused(chain_store, capsys) -> None:
+def test_a_row_rule_that_changed_since_seeding_is_judged_by_the_recorded_rows(
+    chain_store, capsys
+) -> None:
     store = _seeded(chain_store)
-    # Every row still reviewed, but now by another rule than the one recorded.
-    _add_target_valid(store, np.ones((3, len(mask_fx.SEED_LABELS)), dtype=bool))
+    # The mask run now restricts its rows itself, and leaves out a row a box
+    # was placed on: that row is no longer a reviewed row.
+    valid = np.ones((3, len(mask_fx.SEED_LABELS)), dtype=bool)
+    valid[1, SWIM] = False
+    _add_target_valid(store, valid)
 
     code, out = _accept(store, capsys)
 
     assert code == 1 and _status(store) is None
-    assert "is now decided by supervised_where_seed_valid_or_edit_applied+target_valid_channels" in out["error"]
+    assert "1 mask row(s) the boxes were placed on are no longer reviewed rows" in out["error"]
+    assert "rows [1]" in out["error"]
+
+    # The same restriction with every recorded row inside it: the rule has
+    # another name than the one recorded, and every row is still a reviewed
+    # row with its pixels, which is what is compared.
+    _mask_group(store)["target_valid_channels"][:] = np.ones_like(valid)
+
+    code, out = _accept(store, capsys)
+
+    assert code == 0, out
+    evidence = _status(store)["review_basis_evidence"]
+    assert evidence["mask_row_validity_rule_when_seeded"] == seed_validity.EXPORT_RULE
+    assert evidence["mask_row_validity_rule"] == f"{seed_validity.EXPORT_RULE}+target_valid_channels"
 
 
 def test_an_incomplete_or_unavailable_mask_run_is_refused_at_acceptance(chain_store, capsys) -> None:
@@ -1110,8 +1139,39 @@ def _every_mask_replaced(store: Path) -> None:
         masks[row, SWIM] = _blobs((40 + 10 * row, 50))
 
 
+def _swim_bladder_erased_and_marked_absent(store: Path) -> None:
+    """A person states that row 1's swim bladder is out of view: erased, applied, marked."""
+
+    _draw_swim(store, 1, None)
+    _mark_absent(store, "swim_bladder", 1)
+
+
+def _swim_bladder_marked_absent_with_its_pixels_kept(store: Path) -> None:
+    # No Palette writer does this (write_marked_absent refuses a drawn mask);
+    # the array is written directly.
+    edit = _mask_group(store)
+    marked = np.zeros(edit["edit_applied"].shape, dtype=bool)
+    marked[1, SWIM] = True
+    edit.create_array("marked_absent", data=marked)
+    edit.attrs["marked_absent_contract"] = seed_validity.marked_absent_contract(mask_fx.SEED_LABELS)
+
+
+def _recorded_row_left_out_of_target_valid(store: Path) -> None:
+    valid = np.ones((3, len(mask_fx.SEED_LABELS)), dtype=bool)
+    valid[1, SWIM] = False
+    _add_target_valid(store, valid)
+
+
 AFTER_ACCEPTANCE = [
     (_pixel_changed, "mask rows of .* were changed after the boxes were placed on them: rows .2."),
+    # A recorded row marked absent has an empty mask: refused on its pixels.
+    (_swim_bladder_erased_and_marked_absent,
+     "1 of 3 'swim_bladder' mask rows of .* were changed after the boxes were placed on them: rows .1."),
+    (_swim_bladder_marked_absent_with_its_pixels_kept,
+     "1 'swim_bladder' mask row.s. of .* the boxes were placed on are marked absent although "
+     "their pixels are as recorded: rows .1."),
+    (_recorded_row_left_out_of_target_valid,
+     "1 mask row.s. the boxes were placed on are no longer reviewed rows of .*, starting with rows .1."),
     (_needs_review, "not approved by a person for training .state needs_review"),
     # The box binding made at acceptance is checked before the basis.
     (_box_moved, "its boxes are not the boxes bound to its approval: 1 of 3 rows differ"),
@@ -1156,6 +1216,95 @@ def test_a_change_after_acceptance_is_refused_by_admission_export_and_the_crop_g
     # The crop gate's validator.
     with pytest.raises(TrainingDatasetCompositionError, match=message):
         _crop_gate(store)
+
+
+def _eye_marked_absent_on_one_row(store: Path) -> None:
+    _mark_absent(store, "eye_left", 1)
+
+
+def _eye_mark_cleared(store: Path) -> None:
+    # A writer that rewrites the row and says nothing of a mark clears it.
+    assert seed_validity.write_marked_absent(
+        _mask_group(store), component_name="eye_left", rows=[1]
+    ) is True
+
+
+def _every_row_kept_by_target_valid(store: Path) -> None:
+    _add_target_valid(store, np.ones((3, len(mask_fx.SEED_LABELS)), dtype=bool))
+
+
+# (marked before seeding, the change after acceptance, the name recorded, the name afterwards)
+STILL_HOLDS_AFTER_ACCEPTANCE = [
+    (False, _eye_marked_absent_on_one_row, seed_validity.EXPORT_RULE, seed_validity.MARKED_ABSENT_RULE),
+    (True, _eye_mark_cleared, seed_validity.MARKED_ABSENT_RULE, seed_validity.EXPORT_RULE),
+    (False, _every_row_kept_by_target_valid, seed_validity.EXPORT_RULE,
+     f"{seed_validity.EXPORT_RULE}+target_valid_channels"),
+]
+
+
+@pytest.mark.parametrize(
+    ("marked_before", "change", "recorded", "afterwards"), STILL_HOLDS_AFTER_ACCEPTANCE,
+    ids=[case[1].__name__.strip("_") for case in STILL_HOLDS_AFTER_ACCEPTANCE],
+)
+def test_a_change_to_the_mask_run_that_touches_no_recorded_row_leaves_the_acceptance_standing(
+    chain_store, tmp_path, capsys, marked_before: bool, change, recorded: str, afterwards: str
+) -> None:
+    """An eye marked absent on one row after acceptance, or such a mark cleared.
+
+    Ordinary mask editing. No swim-bladder row or pixel changes, so a box run
+    accepted on the masks is still taken by the admission, by the export's
+    re-admission and by the crop gate, and can be accepted again on the masks.
+    Only the name of the run's row rule changed, and that is not compared.
+    """
+
+    from fisheye.shared.zarr.detect_training_box_source import (
+        BOX_SOURCE_KEY,
+        BOX_SOURCES_KEY,
+        admit_named_refined_detect_run,
+    )
+    from tests.unit.fisheye import test_prepare_detect_training_named_run as named_fx
+
+    store = _mask_store(chain_store, empty=[(1, "eye_left")], approve=False)
+    if marked_before:
+        _mark_absent(store, "eye_left", 1)
+    mask_fx.approve_all(store)
+    _seed(store, apply=True)
+    code, out = _accept(store, capsys)
+    assert code == 0, out
+    assert _record(store)["mask_row_validity_rule"] == recorded
+    manifest_path = named_fx._prepare(tmp_path, [store], "--refined-run", NEW_RUN, out="before")
+    record_before = json.loads(manifest_path.read_text())["datasets"][0][BOX_SOURCE_KEY]
+    swim_before = np.asarray(_mask_group(store)["masks_roi"][:, SWIM]).copy()
+
+    change(store)
+
+    # The rule of the run has another name now; the swim bladder is as it was.
+    source = mask_centroid_anchor.read_mask_anchors(
+        _open(store), mask_run=MASK_RUN, component="swim_bladder"
+    )
+    assert source["validity_rule"] == afterwards != recorded
+    assert np.array_equal(np.asarray(_mask_group(store)["masks_roi"][:, SWIM]), swim_before)
+    # The record keeps the name it was written with.
+    assert _record(store)["mask_row_validity_rule"] == recorded
+
+    # The named-run admission gives the record it gave before.
+    assert admit_named_refined_detect_run(_open(store), NEW_RUN, archive_path=store) == record_before
+    assert record_before["box_rule"]["mask_row_validity_rule"] == recorded
+    after_path = named_fx._prepare(tmp_path, [store], "--refined-run", NEW_RUN, out="after")
+    assert json.loads(after_path.read_text())["datasets"][0][BOX_SOURCE_KEY] == record_before
+    # The export's re-admission of the manifest made before the change.
+    merged = named_fx._export(tmp_path, manifest_path)
+    exported = merged.attrs["training_export"][BOX_SOURCES_KEY]["sources"][0]
+    assert exported["refined_run"] == NEW_RUN
+    assert exported["box_rule"]["mask_row_validity_rule"] == recorded
+    # The crop gate's validator.
+    assert _crop_gate(store).refined_run_id == NEW_RUN
+    # And it can be accepted again on the masks; the acceptance records both names.
+    code, out = _accept(store, capsys)
+    assert code == 0, out
+    evidence = _status(store)["review_basis_evidence"]
+    assert evidence["mask_row_validity_rule_when_seeded"] == recorded
+    assert evidence["mask_row_validity_rule"] == afterwards
 
 
 def test_a_mask_basis_run_with_its_basis_removed_from_the_status_is_not_an_ordinary_candidate(
