@@ -805,6 +805,210 @@ row is refused, and so is an anchor run made before that digest was recorded
 (seed it again). A run a person edited is accepted the usual way, after a
 review session in the box app.
 
+A limit of the `derived_from_reviewed_keypoints` check, at acceptance and at
+every later re-check: it reads the box run's own record and the box run's
+boxes and does not read the keypoint run again, so keypoints edited, or a
+keypoint review withdrawn, after the box run was accepted are not seen by it.
+
+### The box binding: which boxes an approval is of
+
+An approval is a status on the run. For a training candidate the status holds
+an acceptance receipt, and the receipt binds the frame decisions and the row
+and frame counts. Neither holds the box coordinates. Decision of 2026-12-24:
+"record a fingerprint of the boxes at approval, backfill existing sets only where the crop version proves the boxes, and put a set back to 'needs review' when a box is edited." Maintainer, 2026-12-24: "I agree".
+
+**Going forward.** Every approval `accept_detect_review` writes on a run with
+the `instances` surface also writes one attribute on the run,
+`detect_review_box_binding` (`fisheye.shared.detect_review_box_binding`):
+
+- `boxes`: the digest of the run's boxes by the rule
+  `review_basis_evidence.boxes_at_acceptance` already uses
+  (`written_boxes_record`): the instance `frame_indices` as `<i8` and
+  `bbox_norm_coords` as `<f4`, each whole and in row order, and the row count.
+  Nothing else: no class ids, no instance keys, no confidences. A frame with
+  no box is not a row; that such a frame was reviewed as negative is covered
+  by the receipt's frame-decision digest, not by the box binding.
+- `row_sha256_16`: one short digest per row, so a refusal can say how many
+  rows differ.
+- `review_status_sha256`, `candidate_receipt_sha256`,
+  `frame_decision_digest`: the review the binding was made for. A binding is
+  good only for that review. Once the status is reopened, redone or edited,
+  every check refuses the binding, although the attribute is still in the
+  store; a run reopened and then approved again by anything but
+  `accept_detect_review` is refused until it is accepted again.
+- `bound_by`: `acceptance`, or `crop_run_evidence` with `evidence`.
+
+The binding is beside `detect_review_status`, never inside it. A crop run's
+composition record, the review gate and the crop gate record the digest of
+the whole `detect_review_status` attribute; anything added inside the status
+of an accepted run would change that digest and orphan every crop run and
+mask-seed chain built on it. An attribute beside it changes none of them.
+
+The status says that its approval was made with a binding. An acceptance that
+writes the binding writes one field in the status it is writing,
+`box_binding_schema_version` (the binding's schema version, `1`). It is
+written with the status, by `accept_detect_review` only, so no status that
+already exists changes and no digest recorded of one changes. It is not the
+binding's digest: the binding holds the status digest, so the status cannot
+hold the binding's. What follows from it:
+
+- a run whose status has the field and which carries no binding had its
+  binding removed. The crop gate's validator, the named-run admission and the
+  crop-run backfill all refuse it; it is reviewed and accepted again;
+- a run whose status has the field and whose binding was added later on
+  crop-run evidence, or names another schema version, is refused the same way;
+- a status without the field is a run accepted before bindings existed, or
+  approved by a tool that binds nothing (the labeling app's own approval,
+  `set_detect_review_status`). A tool that rewrites a status and writes no
+  binding does not keep the field: `backfill_detect_review_status`, the one
+  tool that copies an existing status, drops it.
+
+What takes the run for training compares it:
+
+- the named-run admission (`prepare_detect_training --refined-run`, and the
+  merged export's re-check): a session-reviewed run without a binding is
+  refused;
+- the crop gate's validator (`validate_training_detection_review_base`, so
+  also the review gate and the crop step): it compares when a binding is
+  there. A run without one passes as before when its status does not say one
+  was written, because every store accepted before 2026-12-24 is in that
+  state; for such a session-reviewed run the crop gate shows nothing about
+  its boxes. A run without one whose status has `box_binding_schema_version`
+  is refused.
+
+A run accepted on a review basis is checked a second way, by both of them:
+the basis itself is checked again, through one function
+(`fisheye.shared.detect_review_basis.recheck_accepted_review_basis`). It runs
+the evidence check of whichever basis the run's status names, against the
+run and the store as they are now, and requires the boxes to be the ones the
+status recorded at acceptance. A basis the code does not know is refused by
+name. Before 2026-12-24 only the named-run admission made this check; a
+review-basis run without a box binding whose boxes had been changed still
+passed the crop gate. What the check covers is what the basis's own check
+reads: for `derived_from_reviewed_keypoints`, the run's record and the run's
+boxes. It does not read the keypoint run again, so keypoints edited, or a
+keypoint review withdrawn, after the box run was accepted are not seen by
+either consumer.
+
+Three kinds of run accepted on `derived_from_reviewed_keypoints` by earlier
+code pass the crop gate on main and are refused by it since this check, each
+with its own message. None of them carries what the check compares, so the
+refusals are kept:
+
+- the status evidence holds no `boxes_at_acceptance` (acceptance did not yet
+  record the boxes): "its review status records no boxes for its acceptance
+  (review_basis_evidence.boxes_at_acceptance is absent)". Nothing was
+  recorded, so the message does not say the boxes differ;
+- the anchor record holds no `written_boxes` (the anchor tool did not yet
+  record a digest of the boxes it wrote): "The run's record holds no digest
+  of the boxes its tool wrote (written_boxes)";
+- the status names a basis the code does not know: "Unknown review basis".
+
+Such a run is accepted again on its basis (the second kind is seeded again
+first). Accepting again writes a new review status, so crop runs cut from the
+earlier approval do not bind to it and are cut again. Whether any real store
+holds such a run has not been counted here.
+
+An acceptance and the store's root file. The status, the box binding and the
+frame decisions are written on the run and beside it. The one root attribute
+an acceptance sets is the store's `training_artifact_status: review_complete`,
+and it is written only when the value changes. Writing a root attribute
+through a store opened without consolidated metadata makes zarr rewrite the
+root `zarr.json` without its consolidated metadata, even for an unchanged
+value; a published crop run is read through that metadata
+(`bind_training_crop_materialization`), so the crop gate and keypoint and mask
+inference on the crops would then refuse a store whose crop run was not
+touched. The first acceptance of a store writes the attribute, before any
+crops exist. Accepting again after a reopened review, or accepting a second
+run, on a store that is already `review_complete` leaves the root file byte
+for byte as it was.
+
+What the binding is not: it is not signed. A box changed by a tool that does
+not also accept the run again is caught; a box changed together with a
+recomputed binding is not. A run accepted with a binding whose binding was
+removed is refused, because its status says a binding was written. If the
+field is removed from the status as well, the run reads as accepted before
+bindings existed: that changes the status digest, so crop runs already cut
+from the review stop binding to it, but crops cut afterwards bind.
+
+**Runs accepted before 2026-12-24.** They have no binding, and their status
+says nothing of one. One is added to ONE named run of ONE store only when the
+store itself proves the boxes:
+
+```bash
+# Dry run: reports the approval time, the run's last save, the rows marked as
+# edited, the crop run found and when it was completed, the rows compared and
+# the binding.
+scripts/py -m fisheye.utils.bind_detect_review_boxes_from_crop_run "$TRAINING_ZARR" \
+  --refined-run refined_detect_review_YYYYMMDD
+# Add --apply to write. --crop-run NAME takes one crop run as the proof;
+# without it every crop run is tried in name order.
+```
+
+The run must not have been saved after its approval. The crop gate takes a
+run that has no binding, so crops can be cut from a run whose box was moved
+after it was approved, and that crop run holds the moved box. Two things in
+the store record a save, and the command reads both:
+
+- `curation_updated_at_utc` on the run, the time of the last write through
+  the curated-surface writer (`write_curated_refined_detect_surfaces`, which
+  the box review web app, the video box review and the desktop review save
+  through, and which `refine_detect`, the seed tools, the box import, the
+  migrations and the merged export write runs through). One function sets
+  it, `_refresh_curated_refined_detect_metadata`.
+- `instances/manual_edit_flags`, one flag per row. A review save sets it on a
+  row it adds or changes. Nothing clears it and it holds no time.
+
+The time can be absent on a run the curated writer wrote: an attribute
+written later through a store handle opened before that write replaces the
+run's attributes with the older set. `refine_detect` does this to its own
+run, so a run seeded for review has no `curation_updated_at_utc` until
+someone saves a box. The flags are an array and are not lost that way.
+
+The rule:
+
+- the approval's `timestamp_utc` must be a time with a UTC offset;
+- a recorded last save must be such a time and not later than the approval.
+  A save after the approval is refused even if it changed nothing: the time
+  does not say what the save changed;
+- with no recorded last save, no row may be flagged, and the flags must be
+  there, one per row. Flagged rows without a save time are edits of unknown
+  date and are refused.
+
+The report (dry run and `--apply`, text and `--json`) prints the approval
+time, the run's last save, the count of flagged rows and when the crop run
+was completed; a refusal prints the first three.
+
+**What this cannot see.** A box changed by writing the array directly
+(anything but the writers above) leaves no save time and no flag. If the
+crops were cut after such a change, the crop run holds the changed box, every
+comparison passes and the binding is written. The binding made this way shows
+that the boxes are the ones the crops were cut from, for the review on the
+run now, and that the store records no save after the approval. It does not
+show that they are the boxes that were approved: the crop run shows the boxes
+at crop time, not at approval time. The command's report says so.
+
+The proof is a crop run of the store that is marked complete, names this
+refined run and the receipt's frame-decision digest as its source, binds to
+the store's review as the crop gate requires (the same review status digest
+and the same digest of the run's stored box array as when the crops were
+published), and holds, for every row of the run, exactly one crop row with the
+same `instance_key` whose frame and `bbox_norm_coords` equal the run's bit for
+bit as float32. Float32 is what the crop step wrote (the run's boxes cast to
+float32) and what the binding digests. The crop run's `bbox_img_xyxy` is not
+compared: the crop step derives it from its `bbox_norm_coords`.
+
+The binding is then written with `bound_by: crop_run_evidence` and `evidence`
+(the crop run, its binding digest, the composition digest, the row count, when
+the crops were completed). Nothing else is written: not the review status, not
+the receipt, not a selector, not the crop run. If no crop run proves the
+boxes, one row differs, or the run was saved after its approval, the command
+refuses and the run must be reviewed and accepted again with
+`accept_detect_review`. A new approval is a new review status: crop runs cut
+from the present one do not bind to it and are cut again. The command also
+refuses a run whose status says its approval was made with a binding: such a
+run was not accepted before bindings existed.
+
 ### Tail keypoints from reviewed masks: where the head points come from
 
 `fisheye.training.native_mask_tail_review` seeds a 19-point annotation version
@@ -1164,6 +1368,40 @@ frames.
 The archive must be a published sampled training base that is still a
 selector-ineligible candidate, as for `import_refined_detect_boxes`.
 
+#### A detection set from recovered stores
+
+A recovered store's two box runs are accepted and never selected, so a
+detection set names the run it wants (section 5, "Which box run a store
+contributes"). For a set of swim-bladder boxes:
+
+```bash
+scripts/py -m fisheye.diagnostics.prepare_detect_training \
+  /path/to/*_recovered_training.zarr \
+  --refined-run refined_swim_bladder_boxes_YYYYMMDD \
+  --skip-stores-without-refined-run \
+  --no-registry --set-name swim_bladder_trial --set-version 1 \
+  --out-config "$OUT/source/swim_bladder_trial_v001.yaml"
+
+scripts/py -m fisheye.utils.export_detect_training_zarr \
+  --manifest "$OUT/source/swim_bladder_trial_v001.manifest.json" \
+  --merge --out-dir "$OUT"
+```
+
+A store without a swim-bladder run (one with a frame that has no reviewed
+point) is refused by name, or left out and listed with
+`--skip-stores-without-refined-run`. It never contributes its head-centred
+`refined_recovered_boxes_*` run instead: that run enters a set only when it is
+the run named. The merged set records, per source, that its boxes are the
+swim-bladder run and the rule that placed them
+(`training_export.box_sources`).
+
+Both runs of a recovered store were accepted on a review basis, so their
+approval is tied to their boxes: each is admitted only while its boxes are
+the ones recorded at acceptance. A run on a recovered store that was instead
+accepted after a review session needs the box binding its acceptance writes
+(section 5, "What approved covers"); a recovered store has no crop run to
+add one from.
+
 ### Detection boxes vs acquisition crop-video review
 
 Do not treat acquisition crop-video review readiness as detection-box review
@@ -1333,9 +1571,12 @@ scripts/py -m fisheye.diagnostics.prepare_detect_training \
   --register
 ```
 
-This writes:
+This writes, under the **current directory**:
 - `runs/configs/detect/detect_base_v###.yaml`
-- `runs/manifests/detect/detect_base_v###.manifest.json`
+- `runs/configs/detect/detect_base_v###.manifest.json` (beside the config)
+
+and records the set in the registry; see "Where the preflight and the export
+write" below before running it anywhere but a scratch folder.
 
 List versions:
 
@@ -1343,6 +1584,189 @@ List versions:
 scripts/py -m fisheye.utils.list_training_versions
 scripts/py -m fisheye.utils.list_training_versions --name detect_base
 ```
+
+#### Which box run a store contributes, and naming it (`--refined-run`)
+
+By default the preflight takes a store's boxes from the refined run the store
+itself selects: `refined_detect_runs` `authoritative_run`, else a complete
+`latest`. It then requires that run's `detect_review_status.state` to be
+`approved` (unless `--allow-unapproved`).
+
+A training store built for review holds box runs that are approved for
+training and deliberately never selected: runs accepted with
+`accept_detect_review --selector-ineligible-candidate`
+(`refined_detect_review_*` on a chain-built store; `refined_recovered_boxes_*`
+and `refined_<anchor>_boxes_*` on a recovered store). Nothing selects them, so
+the default route refuses such a store (`No crop_runs, detect_runs, or curated
+refined detect surface found`). Name the run instead:
+
+```bash
+scripts/py -m fisheye.diagnostics.prepare_detect_training \
+  "$STORE_A" "$STORE_B" \
+  --refined-run refined_swim_bladder_boxes_jan_20261223_v1 \
+  --out-config /path/to/out/train_detect.yaml
+```
+
+Rules, checked per store by `fisheye.shared.zarr.detect_training_box_source`
+before the store's frames or boxes are used:
+
+- The name applies to every store given. There is no per-store mapping; a set
+  whose stores name their run differently is not supported yet.
+- **Only a reviewed training candidate can be named.** The run's
+  `stage_selector_eligible` must be exactly `false`. A run the selectors may
+  choose (the marker is `true`, missing or not a boolean) is refused by name,
+  whatever its review says: it is exported by the default route, without
+  `--refined-run`.
+- The run must exist, be marked complete and hold the refined `instances`
+  surface, in a store whose `zarr_purpose` is `training`.
+- Its review must be `approved` with intended use `training` and authority
+  scope `selector_ineligible_training_candidate`, which is what
+  `accept_detect_review --selector-ineligible-candidate` writes.
+- That acceptance must still hold: the receipt is `complete` and equal, field
+  for field, to what the store gives today (the bound
+  `detect_frame_decision_runs/<run>` exists and digests to the recorded value,
+  every frame is decided, the store and the run are still selector-ineligible,
+  no selector names the run or its detector run). On a store with camera
+  frames this is `validate_training_detection_review_base`, the crop gate's
+  own validator.
+- A recovered frame base has no camera frames and no detector run, so that
+  validator cannot run on it. The same receipt check and the same box-table
+  checks are applied there: integer frame indices inside the base, one finite
+  `[cx, cy, w, h]` box per row with positive width and height, one unique
+  `instance_key` per row, rows ordered by frame then key. **One table check is
+  left out: that the whole box lies on the frame.** The reviewed boxes of a
+  recovered store are carried unchanged, and a fish at the dish edge was boxed
+  with its box running off the frame. Such a box is still required to have its
+  centre, width and height in `[0, 1]`, as the recovery tools require.
+- A store that does not hold the run is **refused by name**. It never falls
+  back to another run or to the selectors. With
+  `--skip-stores-without-refined-run` such a store is left out, printed under
+  `Skipped`, and listed in the manifest
+  (`box_source_selection.skipped_stores`).
+- `--refined-run` needs `--source-type refined` (the default) and cannot be
+  combined with `--allow-unapproved`.
+
+Without `--refined-run` nothing changes: same route, same refusals, same
+manifest.
+
+What "approved" covers. The acceptance receipt holds the frame decisions'
+digest and the row and frame counts; it holds no box coordinates. What ties
+the coordinates to the approval is one of three things, and the record's
+`boxes_bound_to_approval` says which:
+
+- **Accepted on a review basis** (`recovered_historical_review`,
+  `derived_from_reviewed_keypoints`). Acceptance compared the run's boxes with
+  what its tool wrote and recorded their digest in the status
+  (`review_basis_evidence.boxes_at_acceptance`). Admission makes that
+  comparison again and requires the recorded digest to equal the boxes as
+  stored now. A changed, added, removed or reordered row is refused. The
+  record says `compared_with_boxes_at_acceptance`. This is still not a claim
+  that a person looked at the run's frames; the review basis says what was
+  reviewed.
+- **A box binding made at acceptance.** Since 2026-12-24 every approval
+  `accept_detect_review` writes on a run with the `instances` surface also
+  writes `detect_review_box_binding` on the run ("The box binding" below).
+  Admission requires the binding to be of the review status that is on the
+  run now and its box digest to equal the boxes as stored now; a difference
+  is refused, naming the run and how many rows differ. The record says
+  `compared_with_boxes_at_acceptance`.
+- **A box binding added later on crop-run evidence**, for a run accepted
+  after a review session before bindings existed
+  (`bind_detect_review_boxes_from_crop_run`, below). Checked the same way.
+  The record says `compared_with_boxes_bound_from_crop_run_evidence`: the
+  boxes are the ones the store's crops were cut from, for the review on the
+  run. It cannot show that no box changed between the approval and the crop
+  step.
+
+A run accepted after a review session that carries no binding is **refused**:
+its approval does not say which boxes it is an approval of. The refusal says
+what to do, from what the store holds:
+
+- the store holds crop runs cut from the run: add the binding from a crop run
+  (`bind_detect_review_boxes_from_crop_run`, below), which changes neither
+  the approval nor the crops. Do not accept the run again to get a binding. A
+  new approval is a new review status, and the crop runs cut from the present
+  one, with everything made from them, no longer bind to it;
+- the store holds no crop run cut from the run: accept it again.
+
+A run whose status says its approval was made with a binding
+(`box_binding_schema_version`) and which carries none is refused whatever its
+basis: the binding was removed.
+
+Decision: "record a fingerprint of the boxes at approval, backfill existing sets only where the crop version proves the boxes, and put a set back to 'needs review' when a box is edited." Maintainer, 2026-12-24: "I agree". The third part, a saved box
+edit putting the review back to `needs_review`, belongs to the box review
+save path and is not part of this route. Until it exists, a box saved on an
+approved run leaves the status `approved`; the binding is what refuses it.
+
+What the manifest records when a run is named:
+
+- `box_source_selection`: the run name, whether stores without it were
+  `refused` or `skipped`, and the stores skipped. `query_filter` gains
+  `refined_run` and `skip_stores_without_refined_run`.
+- `datasets[].box_source`, per store: the run and its box array path;
+  `selector_eligible: false`; `review` (state, method, intended use, review
+  basis, reviewer, timestamp, authority scope, notes); `review_status_sha256`;
+  `candidate_receipt` (status and digest of the receipt); `frame_decision`
+  (path, digest and frame counts of the bound decision run, read from the
+  store); `boxes` (a digest of the frame indices and boxes as stored);
+  `boxes_bound_to_approval` (above); `box_binding` when the run carries one
+  (how it was bound, when, its digest and the crop run it cites);
+  `source_detect_run` when the run names
+  one; and `box_rule` when a tool placed the boxes: for a keypoint-anchor run
+  the anchor, the size rule and box size, the edge rule, the source run and
+  the keypoint source, from the run's `source_keypoint_anchor` record; for
+  recovered boxes that they are the recovered boxes unchanged, and from which
+  set.
+
+The merged export reads that record back (see "Which box run the set was made
+from" under "What a Merged Export Records About Its Sources").
+
+#### Where the preflight and the export write, and when a registry is opened
+
+`prepare_detect_training`:
+
+| Options | Files written | Registry |
+| --- | --- | --- |
+| `--out-config X` (optionally `--out-manifest Y`), no `--set-name` | `X`, the manifest beside it (`X` with `.manifest.json`) or `Y`, and empty `dummy_*.txt` files beside `X` when the base config names them | none opened |
+| `--dry-run` | nothing; config and manifest are printed | none opened, unless `--registry` or `--register` is given |
+| `--set-name N` | `runs/configs/detect/N_v###.yaml` and `.manifest.json` **under the current directory**, unless `--out-config` is given. Without `--set-version` the version is counted from `runs/configs/detect` and `runs/manifests/detect` under the current directory | opened (`--registry`, else `PALETTE_REGISTRY_PATH`, else the configured default) and a `training_sets` row is upserted |
+| `--registry P` or `--register` | as above | opened; every store is scanned into it |
+| `--no-registry` | as the row it is combined with | never opened: no `training_sets` row, no dataset scan. With `--set-name` it requires `--set-version` and `--out-config`, so nothing is counted from or written to `runs/` under the current directory. Refused with `--registry` or `--register` |
+
+A store that declares the current source-recording identity profile still
+needs a registry to verify its identity; `--no-registry` refuses it with that
+reason.
+
+`export_detect_training_zarr --merge`:
+
+- `--out-dir D` receives `D/zarr/<set_id>_merged.zarr`, its `.summary.json`,
+  `D/<set_id>.manifest.json`, `D/<set_id>.yaml`, `D/export_invocation.json`
+  and the config's empty `dummy_*.txt` files. `--out-zarr` moves the Zarr and
+  its summary only.
+- Without `--out-dir` the root is `PALETTE_TRAINING_DATASETS_ROOT`, else
+  `/nvme1/training/datasets` when that folder exists, else `datasets/detect`
+  under the current directory; the set gets `<root>/<set_id>`.
+- A registry is opened only with `--registry`.
+
+So a set built without any registry, with every output in one stated folder:
+
+```bash
+OUT=/path/to/out/detect_swim_bladder_trial_v001
+scripts/py -m fisheye.diagnostics.prepare_detect_training \
+  "$STORE_A" "$STORE_B" \
+  --refined-run refined_swim_bladder_boxes_jan_20261223_v1 \
+  --no-registry --set-name swim_bladder_trial --set-version 1 \
+  --out-config "$OUT/source/swim_bladder_trial_v001.yaml"
+
+scripts/py -m fisheye.utils.export_detect_training_zarr \
+  --manifest "$OUT/source/swim_bladder_trial_v001.manifest.json" \
+  --merge --out-dir "$OUT"
+```
+
+`fisheye.utils.prepare_detect_training_from_registry` and
+`run_detect_training_pipeline` select stores through the registry's reviewed
+view and do not take `--refined-run`. A set that names its run is prepared
+with `prepare_detect_training` directly.
 
 ### 6) Train + iterate
 - Train from the generated config + manifest.
@@ -1900,6 +2324,51 @@ Images, per source:
 
 No detection writer sets an edit revision today, so box sources record `null`
 there; the record above is what shows an edit.
+
+### Which box run the set was made from
+
+`source_run_digests` says what was read. It does not say why that run was
+allowed: the merged exporter itself reads no review status, and takes the box
+array its manifest names.
+
+When the manifest names its box run (`prepare_detect_training --refined-run`;
+`datasets[].box_source`), the merged exporter
+
+1. admits the run again from the store as it is at export, with the same code
+   the preflight used, and refuses the export unless the result equals the
+   manifest's record. A review that was withdrawn or redone, a frame-decision
+   run that changed or is gone, a box that differs from the one the manifest
+   digested, or a record edited by hand (another review, another digest) is
+   refused, naming the store and the fields that differ. `--dry-run` makes
+   the same check;
+2. requires the manifest to agree with itself: its `box_source_selection`
+   names the run of every dataset's record; each such dataset names that
+   run's box array and label group and no `crop_run` (the export would take
+   the boxes' frame indices from a crop run); and a manifest that names a run
+   for the set, or carries a record on some datasets, carries one on all;
+3. copies the records into `training_export.box_sources`
+   (`palette.detect_training_box_sources` version 1): `sources`, one entry
+   per source in source order, each with `source_index`, `dataset_id` and the
+   manifest's record (run, review, receipt and frame-decision digests, box
+   digest, whether the approval is bound to the boxes, box rule).
+
+What this check shows is what admission shows ("What approved covers" in
+section 5): the boxes are the ones bound to the approval, by the review
+basis, by a binding made at acceptance, or by a binding added on crop-run
+evidence; the record says which.
+
+The check reads the review and the boxes; it adds nothing to
+`source_run_digests`, which is the same with and without the record.
+
+The exporter's per-dataset copy mode (its default without `--merge`) does not
+make this check, so it refuses a manifest that carries the record.
+
+A manifest with neither `box_source_selection` nor any record is exported
+exactly as before, and its set has no `box_sources`. That is also how a
+hand-built manifest shows, and a manifest from which every trace of the named
+run was removed: the set it makes does not say which reviewed run its boxes
+are. The exporter does not refuse it, because every manifest made before this
+record, and every manifest of the selector route, looks the same.
 
 ### What the keypoint export records
 
