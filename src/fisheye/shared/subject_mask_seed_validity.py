@@ -113,6 +113,14 @@ UNNAMED_CROP_ROWS_EXCLUDED_RULE = "crop_rows_with_unnamed_pixels_excluded"
 # for runs made from it, a crop run that cannot be resolved is refused. Equal to
 # ``fisheye.segmentation.subject_mask_seed_validation.SEED_METHOD``.
 SEED_METHOD_NAMED_BY_ROW = f"{SEED_METHOD_PREFIX}v4"
+# What a seed run stores per row and component of why it did or did not seed
+# it, and the code it writes on every component of a row whose crop pixels
+# had no named format when it was seeded (only a seed that records its crop
+# source writes it). Owned by ``fisheye.segmentation.subject_mask_seed_validation``
+# (``SEED_REASON_ARRAY``, ``SEED_REASON_CODES["crop_pixels_not_named"]``), which
+# this layer cannot import; a test holds the two equal.
+SEED_REASON_ARRAY = "seed_reason_code"
+SEED_REASON_CROP_PIXELS_NOT_NAMED = 13
 SOURCE_CROP_RUN_ATTR = "source_crop_run"
 
 
@@ -643,6 +651,179 @@ def _made_from_a_seed_named_by_row(
     return False
 
 
+def _store_root_of(group: Any, *, stage_group: str) -> tuple[Any, Optional[str]]:
+    """``(root group, None)`` of the store a mask run's group is in, or ``(None, why not)``.
+
+    The run group must be ``<stage_group>/<run>`` of a Zarr store: the root is
+    the group's own store at the empty path, opened read-only with
+    unconsolidated metadata (the reopening leaves the caller's store object
+    as it was).
+    """
+
+    store_path = getattr(group, "store_path", None)
+    store = getattr(store_path, "store", None)
+    path = getattr(group, "path", None)
+    if store is None or not isinstance(path, str):
+        return None, "its group is not a group of a Zarr store, so the store root cannot be found"
+    parts = [part for part in path.split("/") if part]
+    if len(parts) != 2 or parts[0] != str(stage_group):
+        return None, (
+            f"its group path {path!r} is not {stage_group}/<run>, so the store root cannot be found from it"
+        )
+    import zarr
+
+    try:
+        return zarr.open_group(store=store, path="", mode="r", use_consolidated=False), None
+    except FileNotFoundError:  # zarr's GroupNotFoundError: no group at the store root
+        return None, "its store has no root group"
+
+
+def _seed_runs_of(
+    group: Any, root: Any, *, store_reads: Optional["SourceReadView"] = None, depth: int = 0
+) -> list[str]:
+    """Names of the ``subject_mask_runs`` a refined run's ``seed_validity`` record says it was made from.
+
+    An editable run names one (``source_stage`` ``subject_mask_runs``); an
+    assembled run names its component sources, each a seed run or a refined
+    run with a record of its own, which is followed. Empty for a run without
+    a record. ``store_reads`` is told the record of each refined run followed.
+    """
+
+    record = group.attrs.get(EDITABLE_SEED_VALIDITY_ATTR)
+    if not isinstance(record, Mapping) or depth > 8:
+        return []
+    if record.get("source_stage") == "subject_mask_runs":
+        return [str(record.get("source_run"))]
+    if record.get("source_stage") != ASSEMBLED_SOURCE_STAGE:
+        return []
+    names: list[str] = []
+    sources = record.get("component_sources")
+    for item in (sources.values() if isinstance(sources, Mapping) else ()):
+        if not isinstance(item, Mapping):
+            continue
+        stage, run = str(item.get("source_stage")), str(item.get("source_run"))
+        if stage == "subject_mask_runs":
+            found = [run]
+        elif stage == "refined_subject_masks_runs":
+            try:
+                source = root[stage][run]
+            except KeyError:
+                if store_reads is not None:
+                    store_reads.note_absent(f"{stage}/{run}")
+                continue
+            _note_attrs(store_reads, f"{stage}/{run}", source.attrs, (EDITABLE_SEED_VALIDITY_ATTR,))
+            found = _seed_runs_of(source, root, store_reads=store_reads, depth=depth + 1)
+        else:
+            found = []
+        names.extend(name for name in found if name not in names)
+    return names
+
+
+def _seed_rows_without_named_crop_pixels(
+    group: Any, *, stage_group: str, rows: int, label: str,
+    reads: Optional["SourceReadView"] = None,
+    store_reads: Optional["SourceReadView"] = None,
+) -> Optional[tuple[list[str], np.ndarray]]:
+    """What the seed says: the rows it wrote as having no named crop pixels.
+
+    ``(seed run names, (rows,) bool)`` for a run that is a mask seed storing
+    its reasons (``SEED_REASON_ARRAY``), or a refined run made from such
+    seeds (:func:`_seed_runs_of`); a row is marked when a seed wrote
+    ``SEED_REASON_CROP_PIXELS_NOT_NAMED`` on it. ``None`` when there is no
+    seed whose reasons can be read: a run that was never seeded, a seed run
+    that is gone, a group that is not under its store root. A seed whose
+    reasons do not have one row per row of the run is refused.
+
+    ``reads`` (the run) and ``store_reads`` (the store root) are told each
+    reason array as read, and each seed run or reason array that is not there.
+    """
+
+    def marked(array: Any, seed_label: str) -> np.ndarray:
+        reasons = np.asarray(array)
+        if reasons.ndim != 2 or int(reasons.shape[0]) != int(rows):
+            raise SeedValidityError(
+                f"{label}: {seed_label}/{SEED_REASON_ARRAY} has shape {tuple(reasons.shape)}, not one row "
+                f"per row of the run ({int(rows)}), so the rows its seed left unnamed cannot be matched"
+            )
+        return (reasons == SEED_REASON_CROP_PIXELS_NOT_NAMED).any(axis=1)
+
+    if stage_group == "subject_mask_runs":
+        if SEED_REASON_ARRAY not in group:
+            if reads is not None:
+                reads.note_absent(SEED_REASON_ARRAY)
+            return None
+        stored = np.asarray(group[SEED_REASON_ARRAY][:])
+        if reads is not None:
+            reads.note_array(SEED_REASON_ARRAY, stored)
+        return [label], marked(stored, label)
+    if stage_group != "refined_subject_masks_runs":
+        return None
+    _note_attrs(reads, "", group.attrs, (EDITABLE_SEED_VALIDITY_ATTR,))
+    if not isinstance(group.attrs.get(EDITABLE_SEED_VALIDITY_ATTR), Mapping):
+        return None
+    root, _why_not = _store_root_of(group, stage_group=stage_group)
+    if root is None:
+        return None
+    names: list[str] = []
+    unnamed = np.zeros((int(rows),), dtype=bool)
+    for name in _seed_runs_of(group, root, store_reads=store_reads):
+        path = f"subject_mask_runs/{name}"
+        try:
+            seed = root["subject_mask_runs"][name]
+        except KeyError:
+            if store_reads is not None:
+                store_reads.note_absent(path)
+            continue
+        if SEED_REASON_ARRAY not in seed:
+            if store_reads is not None:
+                store_reads.note_absent(f"{path}/{SEED_REASON_ARRAY}")
+            continue
+        stored = np.asarray(seed[SEED_REASON_ARRAY][:])
+        if store_reads is not None:
+            store_reads.note_array(f"{path}/{SEED_REASON_ARRAY}", stored)
+        unnamed |= marked(stored, path)
+        names.append(path)
+    return (names, unnamed) if names else None
+
+
+def _refuse_rows_the_seed_left_unnamed_and_the_crop_run_does_not(
+    exclusion: "UnnamedCropRowExclusion", group: Any, *, stage_group: str, rows: int, label: str,
+    reads: Optional["SourceReadView"] = None,
+    store_reads: Optional["SourceReadView"] = None,
+) -> "UnnamedCropRowExclusion":
+    """``exclusion``, unless the run's seed says other rows have no named crop pixels.
+
+    A seed writes ``crop_pixels_not_named`` on exactly the rows its crop run
+    left unnamed when it was written (the seed validator holds the two
+    equal). The rows the crop run excludes now must be those rows. When they
+    are not, the crop run's pixel evidence changed after seeding: with a
+    piece of evidence lost the crop run names no row, excludes nothing, and a
+    mask drawn on a fallback row would be exported again. That is refused,
+    for the seed run and for every run made from it.
+    """
+
+    seed = _seed_rows_without_named_crop_pixels(
+        group, stage_group=stage_group, rows=rows, label=label, reads=reads, store_reads=store_reads)
+    if seed is None:
+        return exclusion
+    seed_runs, seed_rows = seed
+    if np.array_equal(seed_rows, np.asarray(exclusion.excluded_rows, dtype=bool)):
+        return exclusion
+
+    def listed(flags: np.ndarray) -> str:
+        found = [int(row) for row in np.flatnonzero(flags)]
+        return f"{found[:20]}{' ...' if len(found) > 20 else ''} ({len(found)} of {int(rows)})"
+
+    made_from = "is a mask seed that" if stage_group == "subject_mask_runs" else (
+        f"was made from mask seed {', '.join(seed_runs)}, which")
+    raise SeedValidityError(
+        f"{label} {made_from} wrote rows {listed(seed_rows)} as having no named crop pixels, but its crop "
+        f"run crop_runs/{exclusion.crop_run} now leaves out rows {listed(exclusion.excluded_rows)}: the crop "
+        "run's pixel evidence (or the run's pairing with its crop rows) changed since the seed was written, "
+        "so the rows without named crop pixels cannot be told from the others"
+    )
+
+
 def _crop_run_group_of(
     group: Any, *, stage_group: str,
     reads: Optional["SourceReadView"] = None,
@@ -663,22 +844,11 @@ def _crop_run_group_of(
     if not isinstance(name, str) or not name.strip():
         return None, None, f"it has no {SOURCE_CROP_RUN_ATTR} attribute"
     name = name.strip()
-    store_path = getattr(group, "store_path", None)
-    store = getattr(store_path, "store", None)
-    path = getattr(group, "path", None)
-    if store is None or not isinstance(path, str):
-        return None, name, "its group is not a group of a Zarr store, so the store root cannot be found"
-    parts = [part for part in path.split("/") if part]
-    if len(parts) != 2 or parts[0] != str(stage_group):
-        return None, name, (
-            f"its group path {path!r} is not {stage_group}/<run>, so the store root cannot be found from it"
-        )
+    root, why_not = _store_root_of(group, stage_group=stage_group)
+    if root is None:
+        return None, name, why_not
     import zarr
 
-    try:
-        root = zarr.open_group(store=store, path="", mode="r", use_consolidated=False)
-    except FileNotFoundError:  # zarr's GroupNotFoundError: no group at the store root
-        return None, name, "its store has no root group"
     crop_parent = root.get("crop_runs")
     if not isinstance(crop_parent, zarr.Group) or name not in crop_parent:
         if store_reads is not None:
@@ -757,6 +927,19 @@ def rows_excluded_for_unnamed_crop_pixels(
     and their labels are used as before. No other error of the reader is
     caught.
 
+    When the crop run is judged, its answer is held to the seed's (review of
+    PR #714, S2). A seed run that stores its reasons wrote
+    ``crop_pixels_not_named`` on exactly the rows its crop run left unnamed;
+    for that seed run and for a refined run made from it (an editable run,
+    or an assembled run through its component sources), the rows the crop
+    run excludes now must be those rows. Otherwise the run is refused
+    (``SeedValidityError`` naming the run, both sets of rows and that the
+    crop run's evidence changed since seeding): a crop run that loses a
+    piece of its evidence names no row and excludes nothing, and a mask
+    drawn on a fallback row would be exported again. A run that was never
+    seeded, or whose seed run or reasons are no longer in the store, is not
+    checked.
+
     ``reads`` (a view of the run, as for :func:`training_row_validity`) is
     told what is read of the mask run: ``source_crop_run``, and
     ``source_crop_row_ids`` when rows are excluded and have to be matched.
@@ -804,18 +987,22 @@ def rows_excluded_for_unnamed_crop_pixels(
                 rows, crop_run=crop_run, crop_rule=CROP_ROWS_EXCLUDED_FOR_UNNAMED_PIXELS_RULE,
                 not_judged_reason=str(refusal),
             )
+        # What the crop run says now is held to what the run's seed said when it was written.
+        same_as_seed = dict(group=group, stage_group=str(stage_group), rows=int(rows), label=label,
+                            reads=reads, store_reads=store_reads)
         if not int(found["excluded_row_count"]):
-            return _nothing_excluded(rows, crop_run=crop_run, crop_rule=str(found["rule"]))
+            return _refuse_rows_the_seed_left_unnamed_and_the_crop_run_does_not(
+                _nothing_excluded(rows, crop_run=crop_run, crop_rule=str(found["rule"])), **same_as_seed)
         excluded = _mask_rows_excluded(
             group, np.asarray(found["excluded_rows"], dtype=bool), rows=int(rows), reads=reads)
         if excluded is not None:
             # Counted over the mask run's rows; the reasons are the crop run's own.
-            return UnnamedCropRowExclusion(
+            return _refuse_rows_the_seed_left_unnamed_and_the_crop_run_does_not(UnnamedCropRowExclusion(
                 excluded_rows=excluded, excluded_row_count=int(np.count_nonzero(excluded)),
                 excluded_row_reasons=dict(found["excluded_row_reasons"]),
                 crop_run=crop_run, crop_rule=str(found["rule"]), resolved=True,
                 crop_excluded_rows=np.array(found["excluded_rows"], dtype=bool, copy=True),
-            )
+            ), **same_as_seed)
         reason = (
             f"crop_runs/{crop_run} excludes {int(found['excluded_row_count'])} of its "
             f"{int(found['row_count'])} rows and they cannot be matched to the run's {int(rows)} rows"

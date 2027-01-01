@@ -250,6 +250,24 @@ crop runs, the 20 crop-video runs are not of that provider, and a hybrid
 crop run the reader refuses (the 8 Batman runs) is refused where the export
 resolves its pixel contract, as origin/main already refused it.
 
+A crop run that loses its evidence after a seed was made (review of
+PR #714). The rule reads the crop run as it is now. If an acquisition-hybrid
+crop run loses one piece of the evidence that names its rows (an attribute
+such as `pixel_verification`, or one of the per-row arrays), it names no row
+at all and the rule excludes nothing, so a mask drawn on a fallback row
+would be exported again. A mask seed keeps its own record of the rows that
+had no named crop pixels when it was written (reason `crop_pixels_not_named`
+in `seed_reason_code`; the seed validator holds it equal to the crop run's
+unnamed rows). So for a seed run that stores its reasons, and for a refined
+run made from it (an editable run, or an assembled run through its component
+sources), row validity requires the rows the crop run excludes now to be
+exactly the rows the seed wrote as unnamed, and refuses otherwise, naming
+the run, both sets of rows and the crop run. The export refuses with it.
+There is no legitimate way for the two to differ afterwards: a crop run is
+immutable once published, and a crop run that is made again needs a new
+seed. A run that was never seeded has no such record and is not checked; nor
+is a run whose seed run has been removed from the store.
+
 A source left with no row gives no row and stays listed, with its source
 record, as a source with no rows always did (a keypoint source whose selected
 rows are all excluded; it cannot happen to a mask source, because a row is
@@ -2168,7 +2186,9 @@ change (since the review of PR #714; before, the count was noted only when
 the reader refused the run). No array is added to such a source's digest. On a hybrid crop run the label
 arrays also hold `pixel_source_codes` and, when the run has fallback rows,
 the four row-evidence arrays, and the attributes are the ones the evidence
-reads. With rows left out the label arrays also hold the mask run's
+reads. For a run made from a mask seed the label arrays also hold the seed
+run's `seed_reason_code` (`subject_mask_runs/<seed>/seed_reason_code`): the
+rows it marks as without named crop pixels are compared with the crop run's. With rows left out the label arrays also hold the mask run's
 `source_crop_row_ids`, which pairs its rows with crop rows. An export made
 before 2026-12-25 does not carry these entries; its record is still compared
 with the source, entry by entry, and reads `unchanged` while the source is.
