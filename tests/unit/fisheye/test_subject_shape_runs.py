@@ -1654,3 +1654,84 @@ def test_canonical_subject_shape_template_clones_isolate_mutations(
         pristine["analysis/subject_shape_runs/shape_001/instance_key"][:],
         first_values,
     )
+
+
+def _component_batch_for_ruler_test() -> mod.ComponentBatch:
+    return mod.ComponentBatch(
+        mask_present=np.asarray([True, True, False]),
+        area_px=np.asarray([8, 8, 0], dtype=np.int32),
+        centroid_xy=np.asarray([[6.5, 3.5], [10.25, 4.0], [0.0, 0.0]], dtype=np.float32),
+        centroid_valid=np.asarray([True, True, False]),
+        bbox_xyxy=np.asarray([[5, 3, 9, 5], [8, 2, 13, 7], [0, 0, 0, 0]], dtype=np.float32),
+        bbox_valid=np.asarray([True, True, False]),
+        principal_axis_xy=np.asarray([[1, 0], [0, 1], [0, 0]], dtype=np.float32),
+        principal_axis_valid=np.asarray([True, True, False]),
+        principal_axis_length_px=np.asarray([4, 5, 0], dtype=np.float32),
+        secondary_axis_length_px=np.asarray([2, 3, 0], dtype=np.float32),
+        ellipse_params=np.asarray(
+            [[6.5, 3.5, 4, 2, 30], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0]],
+            dtype=np.float32,
+        ),
+        ellipse_success=np.asarray([True, False, False]),
+    )
+
+
+def _run_with_profile(profile: dict) -> SimpleNamespace:
+    attrs = {
+        coordinate_publication.SUBJECT_SHAPE_SOURCE_KIND_ATTR: (
+            coordinate_publication.SUBJECT_SHAPE_BUNDLE_SOURCE_KIND
+        ),
+        "method_version": profile["method_version"],
+    }
+    return SimpleNamespace(attrs=attrs)
+
+
+def test_edge_ruler_successor_shifts_stored_component_points_only() -> None:
+    batch = _component_batch_for_ruler_test()
+    offsets = np.asarray([[100, 200], [100, 200], [100, 200]], dtype=np.float64)
+    edge_run = _run_with_profile(
+        coordinate_publication.subject_shape_bundle_edge_maintained_profile_record()
+    )
+    v12_run = _run_with_profile(
+        coordinate_publication.subject_shape_bundle_maintained_profile_record()
+    )
+
+    raster = mod._project_component_batch_for_write(batch, offsets, run_group=v12_run)
+    without_run = mod._project_component_batch_for_write(batch, offsets)
+    edge = mod._project_component_batch_for_write(batch, offsets, run_group=edge_run)
+
+    # v12, and the v11 path that passes no run, keep raster-index values.
+    for name in ("centroid_xy", "ellipse_params", "bbox_xyxy", "principal_axis_xy"):
+        np.testing.assert_array_equal(getattr(raster, name), getattr(without_run, name))
+    np.testing.assert_array_equal(raster.centroid_xy[:2], [[106.5, 203.5], [110.25, 204.0]])
+    np.testing.assert_array_equal(raster.ellipse_params[0], [106.5, 203.5, 4, 2, 30])
+
+    # The successor moves centroids and ellipse centres by half a pixel.
+    np.testing.assert_array_equal(edge.centroid_xy[:2], [[107.0, 204.0], [110.75, 204.5]])
+    np.testing.assert_array_equal(edge.ellipse_params[0], [107.0, 204.0, 4, 2, 30])
+    # Invalid rows, boxes (already half-open edge) and directions do not move.
+    assert np.isnan(edge.centroid_xy[2]).all() and np.isnan(edge.ellipse_params[1:]).all()
+    np.testing.assert_array_equal(edge.bbox_xyxy, raster.bbox_xyxy)
+    np.testing.assert_array_equal(edge.principal_axis_xy, raster.principal_axis_xy)
+    # The in-memory batch that later steps compute from is untouched.
+    np.testing.assert_array_equal(batch.centroid_xy[0], [6.5, 3.5])
+    np.testing.assert_array_equal(batch.ellipse_params[0], [6.5, 3.5, 4, 2, 30])
+
+    # Without source-camera offsets the shift still applies, to valid rows only.
+    local = mod._project_component_batch_for_write(batch, None, run_group=edge_run)
+    np.testing.assert_array_equal(local.centroid_xy, [[7.0, 4.0], [10.75, 4.5], [0.0, 0.0]])
+    np.testing.assert_array_equal(local.ellipse_params[:2], [[7.0, 4.0, 4, 2, 30], [0, 0, 0, 0, 0]])
+
+
+def test_stored_points_on_run_ruler_rejects_non_point_shapes() -> None:
+    edge_run = _run_with_profile(
+        coordinate_publication.subject_shape_bundle_edge_maintained_profile_record()
+    )
+    points = np.zeros((2, 3, 2), dtype=np.float32)
+    shifted = mod._stored_points_on_run_ruler(edge_run, points, np.asarray([True, False]))
+    np.testing.assert_array_equal(shifted[0], np.full((3, 2), 0.5, dtype=np.float32))
+    np.testing.assert_array_equal(shifted[1], points[1])
+    with pytest.raises(ValueError, match="one validity flag per row"):
+        mod._stored_points_on_run_ruler(edge_run, np.zeros((2, 4), np.float32), np.asarray([True, True]))
+    with pytest.raises(ValueError, match="one validity flag per row"):
+        mod._stored_points_on_run_ruler(edge_run, points, np.asarray([[True], [True]]))

@@ -60,8 +60,12 @@ from fisheye.shared.orange_crop_compression import crop_run_source_compression
 
 # v2 (2026-12-23) adds the MASK_DERIVATION_COLUMNS to runs.csv; v3 (same day)
 # adds the MASK_SEED_COLUMNS; v4 (2026-12-24) adds the CROP_COMPRESSION_COLUMNS.
-# Nothing else changed.
-CATALOG_SCHEMA = "palette.training_data_catalog.v4"
+# v5 (2026-12-25) adds no column: stored_point_convention, until then filled
+# only for mask-derived keypoint versions, is also filled for
+# analysis/subject_shape_runs rows (see subject_shape_point_convention), so a
+# blank cell on such a row means something different from v4. Nothing else
+# changed.
+CATALOG_SCHEMA = "palette.training_data_catalog.v5"
 MASK_RUN_FAMILIES = ("subject_mask_runs", "refined_subject_masks_runs")
 DEFAULT_REGISTRY = Path("/groups/johnson/johnsonlab/jeremy/registries/palette_registry.sqlite")
 DEFAULT_RECORDINGS_ROOT = Path("/groups/johnson/johnsonlab/jeremy/recordings")
@@ -265,6 +269,63 @@ def _source_run(family: str, attrs: Mapping[str, Any]) -> str | None:
     return None
 
 
+# Which ruler a subject-shape run's stored points are on, by its method. Both
+# are labelled ``continuous`` in the store; only the bundle v13 successor holds
+# what that label means. Mirrors the profile constants in
+# ``fisheye.shared.subject_shape_coordinate_publication`` (a test keeps the two
+# in step); spelled out here because this module reads attrs from ``zarr.json``
+# without importing the analysis stack.
+SUBJECT_SHAPE_METHOD_POINT_CONVENTION = {
+    "subject_shape_from_refined_masks_v11": "raster_index",
+    "subject_shape_from_recording_mask_bundle_v12": "raster_index",
+    "subject_shape_from_recording_mask_bundle_v13": "continuous_pixel_edge",
+}
+
+
+# The run attr a bundle v13 run records (``SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR``
+# in the publication module; the same test keeps the name in step).
+SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR = "stored_point_convention"
+
+
+def subject_shape_point_convention(attrs: Mapping[str, Any]) -> str | None:
+    """``raster_index`` or ``continuous_pixel_edge`` for a known method, else None.
+
+    Nothing is inferred from stored point values or from an older method name.
+    A bundle v13 run also records the ruler in its own attrs. The catalogue
+    scans every run in a store, including ones no validator admitted, so the
+    method's ruler is stated only when the run's own record does not contradict
+    it. Otherwise the cell is ``error: ...`` and names both; the run is never
+    repaired:
+
+    - the run records a ruler that differs from its method's;
+    - the method's ruler is ``continuous_pixel_edge`` and the run records none
+      (every maintained edge-ruler run records it);
+    - the run records a ruler and its method is not in the table.
+    """
+
+    method = attrs.get("method")
+    by_method = SUBJECT_SHAPE_METHOD_POINT_CONVENTION.get(str(method))
+    recorded = attrs.get(SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR)
+    if recorded is None:
+        if by_method == "continuous_pixel_edge":
+            return (
+                f"error: method {method!r} stores {by_method} points, but the run records no "
+                f"{SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR}"
+            )[:300]
+        return by_method
+    if by_method is None:
+        return (
+            f"error: the run records {SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR}={recorded!r}, "
+            f"but method {method!r} is not one this catalogue knows the ruler of"
+        )[:300]
+    if recorded != by_method:
+        return (
+            f"error: the run records {SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR}={recorded!r}, "
+            f"but method {method!r} stores {by_method} points"
+        )[:300]
+    return by_method
+
+
 class _AttrsOnly:
     """A run's attrs as read from its ``zarr.json``, for readers that take a group."""
 
@@ -373,6 +434,11 @@ def scan_runs(zarr_path: Path) -> list[dict[str, Any]]:
                     "source_run": _source_run(family, attrs),
                     "point_coordinate_space": attrs.get("point_coordinate_space") or attrs.get("coordinate_system"),
                     **(crop_compression_columns(attrs) if family == "crop_runs" else {}),
+                    **(
+                        {"stored_point_convention": subject_shape_point_convention(attrs)}
+                        if family == "analysis/subject_shape_runs"
+                        else {}
+                    ),
                 }
             )
     return rows
@@ -793,7 +859,9 @@ def _git_commit() -> str | None:
         return None
 
 
-# Filled only for mask-derived keypoint versions (see resolve_mask_derivation);
+# Filled only for mask-derived keypoint versions (see resolve_mask_derivation),
+# except stored_point_convention, which is also filled for subject-shape runs
+# from their method (see subject_shape_point_convention);
 # run_schema_id is the run's own schema_id attr and is filled for every run.
 MASK_DERIVATION_COLUMNS = (
     "run_schema_id", "stored_point_convention", "mask_derivation_status",

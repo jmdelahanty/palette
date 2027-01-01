@@ -472,7 +472,14 @@ def read_shapes(zarr_path: str, run_path: str, rows: Any, fields: Iterable[str] 
     ``analysis/subject_shape_runs/<run>``, for the given rows (slice or index
     array). One row per mask row of the source refined-mask run. Check the
     run's ``point_coordinate_space`` attr: ``source_camera_image_px`` means
-    full-frame camera pixels. Use a ``*_valid`` flag before each value."""
+    full-frame camera pixels. Use a ``*_valid`` flag before each value.
+
+    ``attrs["stored_point_convention"]`` is what the run itself records about
+    its points: ``continuous_pixel_edge`` (pixel (i, j) centred at
+    (i + 0.5, j + 0.5)) on runs of method ``..._bundle_v13`` and later. It is
+    ``None`` on older runs, which record nothing; ``None`` does not mean
+    pixel-edge. For those, ``stored_point_convention`` in the catalogue's
+    ``runs.csv`` gives Palette's answer by method. Nothing is shifted here."""
 
     group = open_root(zarr_path)[run_path]
     first = next(iter(fields))
@@ -482,6 +489,7 @@ def read_shapes(zarr_path: str, run_path: str, rows: Any, fields: Iterable[str] 
         k: group.attrs.get(k) for k in (
             "method", "point_coordinate_space", "source_refined_subject_masks_run",
             "source_component_review_states", "stage_selector_eligible",
+            "stored_point_convention",
         )
     }}
     for name in fields:

@@ -26,7 +26,7 @@ from fisheye.shared.detect_review_basis import (
 from fisheye.shared.detect_review_box_binding import (
     BoxBindingError,
     check_box_binding,
-    read_box_binding,
+    read_box_binding_for_status,
 )
 from fisheye.shared.refined_detect_from_scratch import (
     FROM_SCRATCH_START_ATTR,
@@ -437,13 +437,16 @@ def require_bound_boxes_if_bound(
     bound later on crop-run evidence, carries
     ``fisheye.shared.detect_review_box_binding``. Its boxes must then be the
     bound boxes and the binding must be of the current review status. A run
-    without a binding passes, as every run accepted before bindings existed
-    must: for such a run this check shows nothing about its boxes. Returns
-    how the binding was made, or ``None`` when there is none.
+    without a binding passes when its status does not say one was written, as
+    every run accepted before bindings existed must: for such a run this
+    check shows nothing about its boxes. A run without a binding whose status
+    says its approval was made with one (``box_binding_schema_version``) is
+    refused: the binding was removed. Returns how the binding was made, or
+    ``None`` when there is none.
     """
 
     try:
-        binding = read_box_binding(refined_run)
+        binding = read_box_binding_for_status(refined_run, review_status, run_name=run_name)
         if binding is None:
             return None
         return check_box_binding(

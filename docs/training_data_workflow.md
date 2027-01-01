@@ -167,6 +167,18 @@ unnamed rows stay out of merged training exports until their pixels have a named
 format. As of 2026-12-24 that reader exists but seeding and the exports do not
 call it yet.
 
+Which rows that leaves out is one rule,
+`crop_run_rows_excluded_for_unnamed_pixels` (same module, rule id
+`palette.crop_rows_unnamed_in_a_run_named_by_row.v1`): a row is excluded when
+its run names at least one row and this row is not named. A run with no named
+row excludes nothing. Most crop runs made before pixel formats were named have
+no named row, and their labels are used as before; excluding every unnamed row
+would empty their exports. Consumers of reviewed labels (mask row validity, the
+merged exports) are to take the excluded rows from this function and from
+nowhere else, so that a mask or keypoints written to a fallback row later, even
+after approval, are not taken as a training row. As of 2026-12-25 the function
+exists and nothing calls it yet.
+
 Operator steps, all on the workstation:
 
 ```bash
@@ -519,6 +531,134 @@ complete. The publisher never deletes, renames or reuses such a folder, and
 nothing reads it as a run. Do not delete it by hand. To see which case applies,
 read `palette_run_completion_status` in the folder's `zarr.json`.
 
+### A declared frame count for a single video no detector has decoded
+
+A `single_video` recording numbers its frames from 0 up to
+`source_video_metadata.total_frames`. For a recording with a detection run, the
+run's full decode stands behind that count (the exact-count
+`detection_acquisition_frame_mapping` described under "Building a recording's
+training store on the cluster"). A recording with no detection run can carry a
+declared count instead: one digest-stamped record beside the frame domain
+record, read by `fisheye.shared.acquisition_frame_count_proof`:
+
+    analysis/acquisition_camera_frames/<camera>
+        @acquisition_frame_count_proof
+        @acquisition_frame_count_proof_sha256
+
+It declares that the video container's frame count equals the row count of the
+recording's frame table, whose frame ids are contiguous from 0. It is not a
+decoded count: it says two descriptions of the video agree, and does not show
+that a decoder returns that many frames. A consumer that needs a decoded count
+keeps requiring the detection run's proof.
+
+The record (`palette.acquisition_frame_count_proof`, version 1):
+
+| Field | Holds |
+|---|---|
+| `schema_id`, `schema_version` | The schema id and the integer 1. |
+| `proof` | The method. One is known: `container_frame_count_equals_contiguous_frame_table_rows_v1`. |
+| `decoded_count` | Exactly `false`. |
+| `source_total_frames` | The frame count; equals `source_video_metadata.total_frames`. |
+| `acquisition_camera_frame` | Exactly `record_ref` and `record_sha256` of the frame domain record on the same node. |
+| `source_video_locator`, `source_video_fingerprint` | The video's `locator` and `file_fingerprint` as `source_video_metadata` holds them. Both are non-empty objects. |
+| `source_video_sha256` | The video file's own SHA-256, as the intake computed it. Carried, not checked by the reader (below). |
+| `container_frame_count` | Exactly `value` and the `method` that read it, from a closed set; today `ffprobe_stream_nb_frames`. |
+| `frame_table` | Exactly `locator`, the file's `sha256`, `row_count` (data rows; the header is not a row), `first_frame_id` (the integer 0) and `frame_ids_contiguous` (exactly `true`). |
+| `method_details` | Optional. Whatever else the intake records about how it counted. It carries no claim and nothing reads it; none of its own keys may be a field name of this record. |
+
+One fact has one form. The three counts (`source_total_frames`,
+`container_frame_count.value`, `frame_table.row_count`) are plain integers of at
+least 1, never floats or booleans, and are equal. The frame table's `locator`
+holds exactly `kind` (`recording_relative`) and `relative_path`, and the path
+is spelled one way: segments joined by `/`, none empty, `.` or `..`, no
+backslash. It may not be the video's own path. Checksums are 64 lowercase hex
+characters.
+
+The intake builds the record with `acquisition_frame_count_proof_record`. It
+takes the three counts as separate arguments (`source_total_frames`,
+`container_frame_count`, `frame_table_row_count`) and refuses unless they are
+equal; it converts nothing, so a count given as text or as a float is refused,
+not rounded. The built record is held to the same content rules as a record the
+reader reads, by the same function.
+
+`require_declared_frame_count_proof` refuses unless all of this holds, and
+names the first thing that does not:
+
+- the record matches its digest and is in the form above;
+- it names the frame domain record, video locator, fingerprint and
+  `total_frames` the caller read from the recording. The caller's
+  `total_frames` must itself be a plain integer of at least 1, and its
+  `source_video_metadata` must hold a non-empty `locator` and
+  `file_fingerprint`: a record cannot be held against metadata that has
+  neither;
+- the frame table is a file inside the recording and has the declared SHA-256
+  (the file is hashed again on every read);
+- the table's row count equals the row count of the recording's published
+  frame clock. The caller resolves the clock
+  (`resolve_acquisition_frame_clock(root, required=True)`) and passes its
+  `row_count` as `clock_row_count` and its record's `source.kind` as
+  `clock_source_kind`; both are required, and the reader does not open the
+  clock itself. The kind must be one the clock module writes
+  (`orange_camera_metadata_csv`, `recording_frame_index_parquet`,
+  `external_producer_frame_table_csv`); any other string, a near-miss spelling
+  included, is refused, so an unknown kind cannot quietly get the weaker
+  check. The clock's publisher parsed its source table and refused unless the
+  rows are the complete frame domain in order, so the row count is one a
+  validator counted;
+- the frame table does not resolve to the video file (a link from the table's
+  path to the video is refused);
+- when the caller passes `clock_frame_table_sha256`, the SHA-256 of the file
+  the clock was built from, it equals the table's `sha256`. For a clock whose
+  source kind is `external_producer_frame_table_csv` (since #696) the reader
+  refuses when it is not passed.
+
+The reader returns `proof`, `record_sha256`, `source_total_frames`,
+`source_video_sha256` and `clock_cross_check`, which says which check against
+the clock was applied: `row_count_only` or `row_count_and_frame_table_sha256`.
+
+How much the clock adds depends on what built it:
+
+- A clock built by the sealed-route loaders names its source file by locator,
+  size and mtime and carries no SHA-256, and its source's first frame id may be
+  0, 1 or another value. For such a clock only the row count is held against
+  it: that shows the clock and the declared table have the same number of
+  rows, not that they are the same file, and `first_frame_id` 0 stays the
+  intake's declaration.
+- A clock built by `load_external_acquisition_frame_clock_source` (#696) from
+  an external producer's frame table records the table's SHA-256 in its
+  `clock_semantic_evidence.frame_table.sha256`, and that loader and the
+  publisher refuse unless the table's `frame_id` column is exactly 0..n-1.
+  With the checksum held, the clock was built from the declared file, and
+  `first_frame_id` 0 and `frame_ids_contiguous` are what a validator checked.
+
+What the record does not show, and what the reader does not do:
+
+- The reader never reads the video. `source_video_sha256` must be recorded and
+  well formed, and is returned; it is not compared with the file. A video
+  replaced or deleted under an unchanged locator and fingerprint is not
+  noticed, and a recorded checksum that is not the file's is accepted. Hashing
+  the video is one full sequential read of a file that can be hundreds of GB.
+  It is the job of whoever is about to rely on the video's bytes; a consumer
+  that has not hashed the video (a sealing command included, unless it says it
+  does) has not verified it.
+- The reader does not read the container count again, and decodes nothing.
+- The reader does not parse the frame table. Against a sealed-route clock the
+  record is held to the row count only: a table that really holds 13 rows with
+  ids 7..19 but is declared as 40 rows from 0 is accepted when the clock has 40
+  rows and no checksum is passed.
+- On the existing import path `source_video_metadata.total_frames` is itself
+  ffprobe's `nb_frames`, so "the container count equals `total_frames`" can
+  compare one reading with itself. The independent evidence is the frame table
+  and the clock.
+- `nb_frames` is what the container's header says. It can be wrong for a
+  truncated MP4 whose header precedes the data, it ignores edit lists, and
+  Matroska and fragmented MP4 do not have it.
+
+The intake that admits the recording is the one writer of this record; nothing
+else builds it. The maintainer's decision (2026-12-25), on whether such a
+declared count is enough to seal a store without a full decode: "Yes". No
+command reads the record yet.
+
 ### 1) Sampled import for training frames (full + downsampled)
 Use the batch wrapper for new sampled training Zarrs. PyNvVC luma is the only
 supported import backend; it decodes with PyNvVideoCodec, stores raw
@@ -603,6 +743,94 @@ how the frames were chosen:
   `run_provenance.params["frame_list_selection"]`, so the base itself says how
   its frames were chosen. A version 1 list has no such entry, and its record is
   written exactly as before.
+
+#### Reaching the frames: sequential or exact seek
+
+The publisher reaches the chosen frames in one of two ways, set with
+`--decode-mode`. Both use the same PyNvVideoCodec decoder and store the same
+NV12 Y plane; row `i` of the base is the `i`-th chosen acquisition frame in
+both.
+
+| `--decode-mode` | What it decodes | Use it for |
+|---|---|---|
+| `sequential` (default) | Every frame from 0 through the last chosen frame. | A dense sample, or any video `exact_seek` refuses. |
+| `exact_seek` | For each chosen frame, its preceding keyframe through that frame (at most one keyframe interval, 25 frames in the lab full-frame videos measured, plus the decoder's few frames of latency). | A sparse sample of a long video, where decoding everything in between takes hours. |
+
+```bash
+scripts/py -m fisheye.utils.publish_sampled_training_base \
+  --destination /path/to/<recording>_training.zarr \
+  --scratch-root /scratch/$USER/job \
+  --video-path /path/to/camera.mp4 \
+  --source-frame-count 1588695 \
+  --frame-list /path/to/frames.json \
+  --recording-dir /path/to/recording \
+  --decode-mode exact_seek
+```
+
+- There is no automatic choice and no fallback. `exact_seek` either reads
+  every chosen frame with a proof that it is that frame, or refuses, names the
+  video and the reason, and says to use `sequential`.
+- It refuses, before a decoder opens, a video whose MP4 index has composition
+  offsets (B-frames, so presentation order differs from decode order), an
+  edit list that shifts the track, frame durations that are not constant from
+  time zero (variable frame rate or a gap), fewer frames than the selection
+  reaches, no keyframe at or before a chosen frame, a chosen frame at or after
+  the end of an edit list that trims the track's tail, or a chosen frame more
+  than 252 frames after its keyframe. The index is read by
+  `fisheye.diagnostics.video.container.video_track_sync_samples`.
+- The 252 is the 256 packets one seek may submit less 4 set aside for the
+  decoder returning each picture late. The 4 is what PyNvVideoCodec 2.1.0
+  documents for its default decoder mode ("a latency of 4 frames"); 2 was
+  measured on an NVIDIA L4. It is the library's statement, not a proof: a
+  decoder that holds pictures longer is refused during decode, when the seek
+  passes 256 packets.
+- It refuses, during decode, a seek whose keyframe packet, target packet or
+  packet count is not what the index names for that frame number, a seek that
+  does not land on a keyframe or whose packets skip the frame's time, packet
+  times that go backwards, and a seek that passes 256 packets. Nothing is
+  published.
+- Every picture the decoder returns must itself report (`getPTS()`) the
+  presentation time of the packet it is matched to, and the picture stored
+  for a frame must report that frame's time. A decoder that withholds a
+  picture shifts which picture comes back for which packet; without this a
+  row could hold its neighbour's pixels with no error. A picture with another
+  time, or a decoder that gives no integer time, is refused. The record names
+  the check as `exact_seek_decode.returned_frame_pts_check`.
+- `sequential` numbers frames by the order the decoder returns them and does
+  not read their times. That is its long-standing contract and is unchanged.
+- A video whose index has no keyframe table is planned as every frame a
+  keyframe, which is the MP4 rule. Whether such a stream really is all
+  intra-coded is not checked: the picture-time check catches a decoder that
+  returns nothing for a frame it cannot decode alone, but not one that returns
+  a damaged picture under the right time. The two lab full-frame videos
+  measured carry a keyframe table.
+- The decoder is `fisheye.shared.pynvvc_exact_seek`, the one the acquisition
+  crop materialization and the arena geometry audit already use. Each frame
+  gets a new decoder. Those other callers do not ask for the picture-time
+  check and behave as before.
+- A `sequential` base is written exactly as before the option existed: no new
+  attribute anywhere. An `exact_seek` base adds, on `raw_video`,
+  `decode_mode_requested`, `decode_mode_effective` and `exact_seek_decode`
+  (the decoder function and version, the proof, the frame-number check, the
+  returned-picture check, the packet limit and the packets reserved for
+  latency, the number of seeks, the total and the per-frame maximum of packets
+  decoded, the largest distance from a keyframe, the decoder latency seen, how
+  many frames needed the end-of-stream flush, and the container's timescale,
+  frame duration, frame count, keyframe count and largest keyframe interval),
+  and `decode_mode` in the publication record's `run_provenance.params`.
+  `decode_backend`, `import_method` and the pixel-contract attributes are the
+  same in both modes.
+- The `training_store` chain's `publish_base` step does not pass
+  `--decode-mode`, so chain-built bases are `sequential`.
+- Two GPU-marked tests in
+  `tests/unit/fisheye/test_sampled_training_exact_seek_decode.py` cover real
+  NVDEC: `test_real_exact_seek_pixels_equal_real_sequential_pixels` (the two
+  modes store byte-equal pixels) and
+  `test_real_decoder_surfaces_report_the_time_of_their_own_frame` (every
+  returned picture reports its own frame's time). They use one synthetic
+  video: 256 x 192, 43 frames, a keyframe every 8 frames, no B-frames. They
+  prove nothing about other sizes, codec settings or GPUs; run them on the
+  GPU node type you will use before the first production base.
 
 #### Frames that favour a moving fish
 
@@ -1043,6 +1271,25 @@ the whole `detect_review_status` attribute; anything added inside the status
 of an accepted run would change that digest and orphan every crop run and
 mask-seed chain built on it. An attribute beside it changes none of them.
 
+The status says that its approval was made with a binding. An acceptance that
+writes the binding writes one field in the status it is writing,
+`box_binding_schema_version` (the binding's schema version, `1`). It is
+written with the status, by `accept_detect_review` only, so no status that
+already exists changes and no digest recorded of one changes. It is not the
+binding's digest: the binding holds the status digest, so the status cannot
+hold the binding's. What follows from it:
+
+- a run whose status has the field and which carries no binding had its
+  binding removed. The crop gate's validator, the named-run admission and the
+  crop-run backfill all refuse it; it is reviewed and accepted again;
+- a run whose status has the field and whose binding was added later on
+  crop-run evidence, or names another schema version, is refused the same way;
+- a status without the field is a run accepted before bindings existed, or
+  approved by a tool that binds nothing (the labeling app's own approval,
+  `set_detect_review_status`). A tool that rewrites a status and writes no
+  binding does not keep the field: `backfill_detect_review_status`, the one
+  tool that copies an existing status, drops it.
+
 What takes the run for training compares it:
 
 - the named-run admission (`prepare_detect_training --refined-run`, and the
@@ -1050,9 +1297,11 @@ What takes the run for training compares it:
   refused;
 - the crop gate's validator (`validate_training_detection_review_base`, so
   also the review gate and the crop step): it compares when a binding is
-  there. A run without one passes as before, because every store accepted
-  before 2026-12-24 is in that state; for such a session-reviewed run the
-  crop gate shows nothing about its boxes.
+  there. A run without one passes as before when its status does not say one
+  was written, because every store accepted before 2026-12-24 is in that
+  state; for such a session-reviewed run the crop gate shows nothing about
+  its boxes. A run without one whose status has `box_binding_schema_version`
+  is refused.
 
 A run accepted on a review basis is checked a second way, by both of them:
 the basis itself is checked again, through one function
@@ -1067,6 +1316,25 @@ reads: for `derived_from_reviewed_keypoints`, the run's record and the run's
 boxes. It does not read the keypoint run again, so keypoints edited, or a
 keypoint review withdrawn, after the box run was accepted are not seen by
 either consumer.
+
+Three kinds of run accepted on `derived_from_reviewed_keypoints` by earlier
+code pass the crop gate on main and are refused by it since this check, each
+with its own message. None of them carries what the check compares, so the
+refusals are kept:
+
+- the status evidence holds no `boxes_at_acceptance` (acceptance did not yet
+  record the boxes): "its review status records no boxes for its acceptance
+  (review_basis_evidence.boxes_at_acceptance is absent)". Nothing was
+  recorded, so the message does not say the boxes differ;
+- the anchor record holds no `written_boxes` (the anchor tool did not yet
+  record a digest of the boxes it wrote): "The run's record holds no digest
+  of the boxes its tool wrote (written_boxes)";
+- the status names a basis the code does not know: "Unknown review basis".
+
+Such a run is accepted again on its basis (the second kind is seeded again
+first). Accepting again writes a new review status, so crop runs cut from the
+earlier approval do not bind to it and are cut again. Whether any real store
+holds such a run has not been counted here.
 
 An acceptance and the store's root file. The status, the box binding and the
 frame decisions are written on the run and beside it. The one root attribute
@@ -1084,19 +1352,68 @@ for byte as it was.
 
 What the binding is not: it is not signed. A box changed by a tool that does
 not also accept the run again is caught; a box changed together with a
-recomputed binding is not. And a run whose binding was removed is, to the
-crop gate, a run accepted before bindings existed.
+recomputed binding is not. A run accepted with a binding whose binding was
+removed is refused, because its status says a binding was written. If the
+field is removed from the status as well, the run reads as accepted before
+bindings existed: that changes the status digest, so crop runs already cut
+from the review stop binding to it, but crops cut afterwards bind.
 
-**Runs accepted before 2026-12-24.** They have no binding. One is added to
-ONE named run of ONE store only when the store itself proves the boxes:
+**Runs accepted before 2026-12-24.** They have no binding, and their status
+says nothing of one. One is added to ONE named run of ONE store only when the
+store itself proves the boxes:
 
 ```bash
-# Dry run: reports the crop run found, the rows compared and the binding.
+# Dry run: reports the approval time, the run's last save, the rows marked as
+# edited, the crop run found and when it was completed, the rows compared and
+# the binding.
 scripts/py -m fisheye.utils.bind_detect_review_boxes_from_crop_run "$TRAINING_ZARR" \
   --refined-run refined_detect_review_YYYYMMDD
 # Add --apply to write. --crop-run NAME takes one crop run as the proof;
 # without it every crop run is tried in name order.
 ```
+
+The run must not have been saved after its approval. The crop gate takes a
+run that has no binding, so crops can be cut from a run whose box was moved
+after it was approved, and that crop run holds the moved box. Two things in
+the store record a save, and the command reads both:
+
+- `curation_updated_at_utc` on the run, the time of the last write through
+  the curated-surface writer (`write_curated_refined_detect_surfaces`, which
+  the box review web app, the video box review and the desktop review save
+  through, and which `refine_detect`, the seed tools, the box import, the
+  migrations and the merged export write runs through). One function sets
+  it, `_refresh_curated_refined_detect_metadata`.
+- `instances/manual_edit_flags`, one flag per row. A review save sets it on a
+  row it adds or changes. Nothing clears it and it holds no time.
+
+The time can be absent on a run the curated writer wrote: an attribute
+written later through a store handle opened before that write replaces the
+run's attributes with the older set. `refine_detect` does this to its own
+run, so a run seeded for review has no `curation_updated_at_utc` until
+someone saves a box. The flags are an array and are not lost that way.
+
+The rule:
+
+- the approval's `timestamp_utc` must be a time with a UTC offset;
+- a recorded last save must be such a time and not later than the approval.
+  A save after the approval is refused even if it changed nothing: the time
+  does not say what the save changed;
+- with no recorded last save, no row may be flagged, and the flags must be
+  there, one per row. Flagged rows without a save time are edits of unknown
+  date and are refused.
+
+The report (dry run and `--apply`, text and `--json`) prints the approval
+time, the run's last save, the count of flagged rows and when the crop run
+was completed; a refusal prints the first three.
+
+**What this cannot see.** A box changed by writing the array directly
+(anything but the writers above) leaves no save time and no flag. If the
+crops were cut after such a change, the crop run holds the changed box, every
+comparison passes and the binding is written. The binding made this way shows
+that the boxes are the ones the crops were cut from, for the review on the
+run now, and that the store records no save after the approval. It does not
+show that they are the boxes that were approved: the crop run shows the boxes
+at crop time, not at approval time. The command's report says so.
 
 The proof is a crop run of the store that is marked complete, names this
 refined run and the receipt's frame-decision digest as its source, binds to
@@ -1112,8 +1429,12 @@ The binding is then written with `bound_by: crop_run_evidence` and `evidence`
 (the crop run, its binding digest, the composition digest, the row count, when
 the crops were completed). Nothing else is written: not the review status, not
 the receipt, not a selector, not the crop run. If no crop run proves the
-boxes, or one row differs, the command refuses and the run must be accepted
-again with `accept_detect_review`.
+boxes, one row differs, or the run was saved after its approval, the command
+refuses and the run must be reviewed and accepted again with
+`accept_detect_review`. A new approval is a new review status: crop runs cut
+from the present one do not bind to it and are cut again. The command also
+refuses a run whose status says its approval was made with a binding: such a
+run was not accepted before bindings existed.
 
 ### Tail keypoints from reviewed masks: where the head points come from
 
@@ -1785,8 +2106,19 @@ the coordinates to the approval is one of three things, and the record's
   step.
 
 A run accepted after a review session that carries no binding is **refused**:
-its approval does not say which boxes it is an approval of. Accept it again,
-or add the binding from a crop run.
+its approval does not say which boxes it is an approval of. The refusal says
+what to do, from what the store holds:
+
+- the store holds crop runs cut from the run: add the binding from a crop run
+  (`bind_detect_review_boxes_from_crop_run`, below), which changes neither
+  the approval nor the crops. Do not accept the run again to get a binding. A
+  new approval is a new review status, and the crop runs cut from the present
+  one, with everything made from them, no longer bind to it;
+- the store holds no crop run cut from the run: accept it again.
+
+A run whose status says its approval was made with a binding
+(`box_binding_schema_version`) and which carries none is refused whatever its
+basis: the binding was removed.
 
 Decision: "record a fingerprint of the boxes at approval, backfill existing sets only where the crop version proves the boxes, and put a set back to 'needs review' when a box is edited." Maintainer, 2026-12-24: "I agree". The third part, a saved box
 edit putting the review back to `needs_review`, belongs to the box review
@@ -2340,7 +2672,10 @@ One entry per source store, in source order:
   `source_kind`, `row_gate_policy`, for the legacy kind
   `mask_derivation_status` with `mask_derivation_checked_run` (and
   `mask_derivation_checked_run_store` when that run is in the annotation
-  store), and `arrays_reread_with_other_values` when it applies).
+  store), and `arrays_reread_with_other_values` when it applies; for masks:
+  `source_stage_group`, `mask_store_encoding`, `mask_storage_surface`,
+  `projection_mode`, `row_validity_rule`, `approval_gate_applied`,
+  `approval_gate_bypassed` and `component_review_states`).
 
 The record is taken at export, from what the exporter read, as it read it;
 the source is not read a second time. Array values are digested in the source
@@ -2365,7 +2700,7 @@ Which exports carry the record:
 | Boxes, merged (`fisheye.utils.export_detect_training_zarr --merge`) | yes |
 | Boxes, legacy copy mode (no `--merge`) | never: it is a per-source copy, not a merged export |
 | Keypoints, merged (`fisheye.utils.export_keypoint_training_zarr --merge`, with or without `--immutable-publication`) | yes |
-| Masks (`export_subject_mask_training_zarr`) | not yet |
+| Masks, merged (`fisheye.utils.export_subject_mask_training_zarr`, with or without `--record-source-selection`) | yes |
 
 An export made before its exporter wrote the record carries none, and none is
 added later: what was read cannot be recovered afterwards.
@@ -2589,6 +2924,151 @@ Keypoint and crop runs carry an `edit_revision` only where their writer sets
 one; a run without one records `null`, and the record above is what shows an
 edit.
 
+### What the mask export records
+
+Every row of a source run is exported: mask row `i` with row `i` of the crop
+run. So every array below is digested whole (`rows: all`) and neither part
+names `selected_rows`.
+
+Labels, per source:
+
+- arrays: the masks first, then every other label array the export read, in
+  path order, each in its stored dtype:
+  - the masks of the source run, as the copy reads them through `MaskStore`
+    (`read: mask_store_dense`): binarised uint8 `(rows, channels, H, W)` in
+    the run's own channels, before the projection to the target schema (the
+    union of the two eyes is not what is digested; the two eyes are). The
+    path names the surface that was read: `<run>/masks_roi`, else
+    `<run>/mask_bitpacked`, else `<run>/mask_rle`;
+  - `available_channels` of the run;
+  - `seed_valid` of a mask seed; `seed_valid` and `edit_applied` of an
+    editable run made from one; `target_valid_channels` of a source that is
+    itself a merged export;
+  - `marked_absent` of a `refined_subject_masks_runs` source that has the
+    array (the explicit "this part is absent" marks), whether or not the run
+    carries seed validity: the refusal of a marked cell whose mask has pixels
+    reads it for every refined source;
+  - the row-identity arrays used (`source_refined_row_ids`,
+    `source_detect_row_index`: the mask run's, else the crop run's; one that
+    was read and set aside for its length is digested too);
+  - from the crop run: `bbox_norm_coords`, `crop_bbox_norm_coords`,
+    `frame_indices`, `detection_source`;
+  - with `--record-source-selection`, the run's own `source_crop_row_ids`
+    and `frame_indices`, which must be `0..N-1` and the crop run's frames.
+- `absent`: `<run>/masks_roi` when a compact surface was read, and
+  `<run>/mask_bitpacked` (or its `masks_packed`) when `mask_rle` was read:
+  once the earlier surface is there a re-export reads it; `available_channels`
+  (every channel is then available); `target_valid_channels`;
+  `marked_absent` of a refined source that has no such array (it is created
+  by the first true mark); `seed_valid`
+  of a run that carries no seed validity, and for such a run
+  `<run>/components/<label>/provenance` of each label that has none; each
+  row-identity array a group does not hold; `crop_bbox_norm_coords` (the
+  crop run's `bbox_norm_coords` are then written for both), `frame_indices`
+  and `detection_source` of the crop run.
+- `attributes`:
+  - the run's `label_schema_id` and `mask_labels`;
+  - the run's `component_review_statuses`, as read, when the approval gate
+    ran (a `refined_subject_masks_runs` source without
+    `--allow-unapproved-refined`). It is not recorded for a source the gate
+    did not run on: there it decides nothing;
+  - what decides row validity: for a `subject_mask_runs` source
+    `run_semantics`, `method` and `seed_validity_contract` (whether it is a
+    mask seed); for a `refined_subject_masks_runs` source `seed_validity`;
+    and, for a run that carries no seed validity, `source_subject_mask_method`
+    and each component provenance's `source_method` and
+    `upstream_component_provenance` (whether it was made from a seed, which
+    is refused);
+  - a refined source's `marked_absent_contract`, as the run stores it, or
+    that it has none. No reader decides anything on it today (which
+    components can be marked is the code's own list, and the marks are
+    checked against the run's `mask_labels`, which is recorded); it is
+    recorded because it is the run's statement of how its marks are to be
+    read, so a change of it is reported;
+  - only where the options leave the choice to the source: the stage group's
+    `latest` and, when it names no run, its `@members` (no run was named);
+    the run's `source_crop_run`, then `crop_runs` `latest` and `@members` (no
+    crop run was named). With `--record-source-selection` the run's
+    `source_crop_run` is recorded even though the run is named: it must name
+    the crop run that is read;
+  - the root attributes the source's dataset id was resolved from, as far as
+    the lookup went: `dataset_id`, else `session_uuid`, then `session_id`,
+    else `analysis_metadata` `session_uuid`;
+  - when `mask_rle` was read although a `mask_bitpacked` surface is there
+    (the store refused it): that surface's `logical_shape` and the shape of
+    its `masks_packed`.
+
+Images, per source:
+
+- arrays: `crop_runs/<crop run>/roi_images`, every row, as read.
+- `attributes`: the ones above that choose the crop run, and those that
+  choose the mask run when the crop run was taken from it. They are recorded
+  in both parts: another crop run means other crops and other boxes. The
+  mask export reads no pixel-contract attribute of the crop run, so none is
+  recorded.
+
+`label_runs` names the mask run first, with its `edit_revision` (set by a
+mask Apply in the labelling web app; `null` for a run that has none), then
+the crop run, which supplies the boxes. `image_runs` names the crop run.
+Which stage a source is read from (`subject_mask_runs` or
+`refined_subject_masks_runs`) is an option of the export, not something it
+looks for in the source; it is recorded as `source_stage_group`.
+
+The other keys say what the export did with what it read:
+`mask_store_encoding` and `mask_storage_surface` (the surface read),
+`projection_mode`, `row_validity_rule` (`null` when every row of an
+available channel is supervised), `approval_gate_applied`,
+`approval_gate_bypassed` (a refined source exported with
+`--allow-unapproved-refined`; both are false for a `subject_mask_runs`
+source, which has no gate), and `component_review_states`: the review state
+of each component of the mask run at export, which is what the gate saw when
+it ran. The check command reports a change of these states beside the status.
+A changed state is itself a change of the source only where the gate ran,
+through the `component_review_statuses` attribute.
+
+`--record-source-selection` still writes
+`training_export.source_training_selection_digests` and the receipt, under the
+same conditions and with the same content as before `source_run_digests`
+existed: the selections are equal. The receipt file is not byte-identical
+between two exports of the same sources, and never was: it carries its own
+`created_at_utc`, so its bytes and `training_export.selection_receipt.sha256`
+differ from one export to the next. That digest
+(`palette.training_selection_sha256.v2`) is a separate record with its own
+reader (promptable-model registration), taken before and after the copy.
+`source_run_digests` is written beside it, by every export.
+
+Absent marks. A marked cell is exported as a supervised, empty mask, so the
+marks are label values like `seed_valid` and `edit_applied`, and they are
+digested whenever the array exists. A run that has never been marked has no
+`marked_absent` array, and the record says so (`absent`); the first true mark
+creates the array, which shows as a path that was absent and is there now. A
+mark that is set and then withdrawn leaves the array in place, all false, and
+this record tells that from no array: an export made before the first mark
+reads `labels_changed` afterwards, although a re-export would hold the same
+masks and the same validity. That is deliberate, and it is not how the
+selection digest of `--record-source-selection` behaves
+(`palette.training_selection_sha256.v2` hashes `marked_absent` only when a
+selected row holds a true mark, so that a run without a true mark keeps the
+digest it had before the mark existed). The two records answer different
+questions: the selection digest names a training selection; this record says
+whether what the export read is still what the source holds. The masks of
+marked cells are read twice by the export (once by the refusal, once by the
+copy); the digest is of the copy's read.
+
+A compact source that is later materialised to dense. When the export read
+`mask_bitpacked` or `mask_rle`, it recorded `<run>/masks_roi` as absent. If
+dense `masks_roi` is written into that run afterwards, with exactly the same
+masks, the check reports the source as `labels_changed`: the path recorded
+absent exists now. The digest of the masks is still the recorded one, and the
+report carries the note `masks are now read from <run>/masks_roi`. This is
+deliberate and errs towards changed: a re-export would read the dense surface
+and record another surface and encoding (`source_mask_storage_surface`,
+`source_mask_store_encoding`), so it would not be the same export, although
+its masks would be. The record mechanism on its own treats another surface
+with the same masks as a note and not a change; it is the `absent` entry the
+mask export writes that makes it a change. No mask export reads `unchanged`
+in that situation.
+
 ### Checking the sources of an export
 
 ```bash
@@ -2647,6 +3127,32 @@ checked, and the check is run again for it too. For a recorded
 version still names the masks it named at export, so the source is reported
 `labels_changed` with that reason, never `unchanged`.
 
+A source that can no longer be read is a change, not a failure of the
+command. Whatever goes wrong while a recorded array is re-read is listed
+under `array_differences` with the error in words, in the lines and in
+`--json`, and the command goes on to the other parts and sources:
+
+- masks that no longer decode (`<run>/<surface>: the run's masks can no
+  longer be decoded (<error>)`): run lengths of a `mask_rle` component that do
+  not add up to the mask, a component, `counts` or `indptr` that is gone or
+  too short, a chunk of any surface that does not decompress;
+- a mask run that cannot be opened (`the run's masks cannot be read
+  (<error>)`): no readable surface, a stale `mask_rle`, shape attributes that
+  do not parse;
+- any other recorded array whose chunk does not decompress or whose metadata
+  does not parse (`the array can no longer be read (<error>)`);
+- a chunk that is simply missing reads as the array's fill value, so it
+  shows as a digest difference (for `mask_rle` run lengths, as masks that no
+  longer decode).
+
+A path recorded `absent` that is there but cannot be read, or that lies under
+a group that cannot be read, counts as present; an attribute of a node that
+cannot be read counts as differing. A recorded run whose own metadata cannot
+be read is reported as `source_run_missing` with the reason, as an unreadable
+store root is reported as `source_store_missing`. The digest of a part with
+an unreadable array is not given (`sha256_now` is null). Only running out of
+memory is raised.
+
 `unchanged` therefore means: what this export read from the source, the
 source still gives. It does not mean the source is untouched, and it does not
 cover:
@@ -2669,7 +3175,10 @@ cover:
   and its frame plan before and after copying a source and refuses if they
   moved; the other arrays are read once. The keypoint export does not
   refuse; it records `arrays_reread_with_other_values` for an array it read
-  twice with differing values, and reads every other array once;
+  twice with differing values, and reads every other array once. The mask
+  export reads every array once and compares nothing, except that with
+  `--record-source-selection` it takes the selection digest before and after
+  the copy and refuses if they differ;
 - anything that is not in the source: the manifest (its sha256 is in
   `training_export.manifest_sha256`), the options given, the exporter's code
   and its registry of image recipes.
@@ -2706,6 +3215,37 @@ For keypoint exports it also does not cover:
 - the chunking of the source `roi_images`, which only sets the chunking of
   an export in the legacy storage layout.
 
+For mask exports it also does not cover:
+
+- the stored mask value. Masks are digested as `MaskStore` returns them
+  (binarised), so a stored 1 rewritten as 255 is not a change; nor is the
+  same compact surface re-encoded to the same masks (masks written to another
+  surface of the run are a different matter: see "A compact source that is
+  later materialised to dense" above);
+- other runs of the same store. Every row of the run that was read is
+  covered (there are no rows that were not exported), but a run that was not
+  read is not: another mask run, the raw run a refined run was made from, a
+  seed run that an editable run was made from, another crop run;
+- what `MaskStore` reads to decode a compact surface (its shape attributes,
+  the `mask_rle_stale` flag, the component groups). These are not recorded
+  one by one: the check reads the masks through the same reader, so a change
+  that alters the decoded masks or makes them unreadable shows as a label
+  change, and one that does neither does not show;
+- the pixel contract of the crop run (`roi_pixel_contract` and the like):
+  the mask export does not read it, so a crop run whose pixels are
+  reinterpreted without being rewritten reads `unchanged`;
+- the review state of a source the approval gate did not run on. It is
+  reported beside the status (`component_review_states`) and is not a change;
+- whether a crop run requested with `--crop-run` is still the run's own
+  (`source_crop_run` is then not read), and whether the mask run and the
+  crop run still agree in anything but their row count;
+- for an export with `--record-source-selection`, what only the selection
+  digest reads (the splits, and the run's arrays through its own reader);
+  check that record with promptable-model registration;
+- the registry. A dataset id taken from the registry (`--registry`) is in
+  the record as `dataset_id`, and a source re-registered under another id
+  reads `unchanged`.
+
 The check errs towards `changed`: a path recorded absent that exists now, or
 a recorded attribute that differs, is reported even where a re-export would
 come out the same (RGB images that appear without an image transform, for
@@ -2718,8 +3258,21 @@ reported through `@members` even when it is bound to another raw run and
 would not be a candidate; the keypoints of a box-only row are digested
 although the export writes zeros for them; and an edit to a row-identity
 array that was set aside for its length is reported although only a change
-of its length would matter. A changed edit revision is reported beside the
-status and is not itself a change; an unchanged revision proves nothing.
+of its length would matter. For masks: `component_review_statuses` is
+compared whole, so a review that is re-stamped with the same state (another
+reviewer or time) is reported although a re-export would pass the gate; a
+pixel of one eye that lies under the other eye is reported although a union
+export would come out the same; dense `masks_roi` materialised beside a
+compact surface with the same masks is reported as `labels_changed`, because
+a re-export reads the dense surface and records it; a `marked_absent` array
+that appears all false (a mark set and withdrawn), a mark on a run without
+seed validity, and a changed `marked_absent_contract` are reported although
+a re-export would hold the same masks and validity; and for a source without
+a root
+`dataset_id` whose id came from the registry, a changed root `session_uuid`
+or `session_id` is reported although the registry decides. A changed edit
+revision is reported beside the status and is not itself a change; an
+unchanged revision proves nothing.
 
 Exit codes:
 

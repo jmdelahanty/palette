@@ -5,6 +5,13 @@ What an acceptance writes, and where. The status, the box binding beside it
 and the frame-review contract are attributes of the run; the frame decisions
 are a sibling group. None of these touches the store's root metadata file.
 
+An approval of a run that holds the ``instances`` surface is written with a
+box binding, and its status says so: ``box_binding_schema_version`` inside
+the status (``fisheye.shared.detect_review_box_binding``). The field is in
+every status this command writes with a binding and in no status written
+before it existed, so a run whose status has it and which has no binding had
+its binding removed.
+
 One thing does: a training candidate's acceptance marks the store
 ``training_artifact_status: review_complete``, a root attribute. Setting a
 root attribute through a store opened without consolidated metadata makes
@@ -35,7 +42,12 @@ import numpy as np
 import zarr
 
 from fisheye.registry.db import Registry, RegistryPaths
-from fisheye.shared.detect_review_box_binding import write_box_binding_at_acceptance
+from fisheye.shared.detect_review_box_binding import (
+    BOX_BINDING_SCHEMA_VERSION,
+    BOX_BINDING_STATUS_KEY,
+    acceptance_binds_boxes,
+    write_box_binding_at_acceptance,
+)
 from fisheye.shared.detect_review_basis import (
     REVIEW_BASES,
     REVIEW_BASIS_EVIDENCE_KEY,
@@ -617,6 +629,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.review_basis:
             payload[REVIEW_BASIS_KEY] = args.review_basis
             payload[REVIEW_BASIS_EVIDENCE_KEY] = basis_evidence
+        if acceptance_binds_boxes(refined_run, state=args.state):
+            # This approval is written with a box binding, and says so.
+            payload[BOX_BINDING_STATUS_KEY] = BOX_BINDING_SCHEMA_VERSION
         payload = {k: v for k, v in payload.items() if v is not None}
 
         authoritative_approval: Optional[dict[str, object]] = None

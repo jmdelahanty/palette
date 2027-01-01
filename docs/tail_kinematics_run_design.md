@@ -101,6 +101,28 @@ This convention should be recorded in attrs, not inferred from array names.
 Degree arrays are useful for plotting, but the mathematical convention should
 be defined once in radians.
 
+### Stored point ruler (method version 2)
+
+Tail runs do not compute their own pixel ruler. `tail_angle_sample_xy`
+(`analysis/tail_kinematics_runs`) and `head_xy` / `tail_keypoints_xy`
+(`analysis/tail_posture_view_runs`) are resampled or copied from the source
+subject-shape run, so their points sit on that run's ruler.
+
+- Method version 2 of both tail products records this in the sealed run attr
+  `stored_point_convention`: `raster_index` when the source is a subject-shape
+  method 11 or 12 run, `continuous_pixel_edge` when the source is a method 13
+  run. The tail code never shifts a point; angles, curvature and every
+  body-frame quantity are the same in both versions.
+- Method version 1 runs carry no such attr. They are admitted only on a
+  raster-index source, which is what every stored version 1 run has, and are
+  not rewritten.
+- Publication refuses a version 2 run whose attr differs from its source, a
+  version 1 run that carries the attr, and a version 1 run on a method 13
+  source.
+
+The attribute blocks below show the original design values; current runs
+write `method_version 2` plus `stored_point_convention`.
+
 ## Sampling Dimensionality
 
 Tail kinematics should be lower-dimensional than the dense subject-shape

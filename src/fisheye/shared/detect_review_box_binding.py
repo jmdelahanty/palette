@@ -38,10 +38,34 @@ of an already accepted run would change that digest and orphan every crop
 run and mask-seed chain built on it. An attribute beside it changes none of
 them.
 
+What the status says about the binding. An acceptance that writes the
+binding also writes one field inside the status it writes,
+``box_binding_schema_version``: the binding's schema version, an integer. It
+says that this approval was made with a box binding. It is written with the
+status, by ``accept_detect_review`` only, so no status that already exists
+changes and no digest recorded of one changes. It is not the binding's
+digest: the binding holds the status digest, so the status cannot hold the
+binding's. Only the field at the top level of the status counts; a status
+kept inside another one (``previous_review_status``) claims nothing.
+
+- A status with the field, on a run with no binding: the binding was removed
+  after the approval. Every check refuses the run
+  (``read_box_binding_for_status``), and the crop-run backfill refuses to
+  bind it, because it was never "accepted before bindings existed".
+- A status with the field, on a run whose binding was added later on crop-run
+  evidence, or is of another schema version: refused the same way.
+- A status without the field: a run accepted before bindings existed, or
+  approved by a tool that binds nothing. A tool that rewrites a status
+  without writing a binding must not keep the field
+  (``backfill_detect_review_status`` drops it).
+
 What the binding does not do: it is not signed. Someone who edits a box and
 recomputes the binding by hand is not detected; the binding catches a box
-changed by a tool that does not also re-approve the run. And a run with no
-binding is, to a reader, the same as a run accepted before bindings existed.
+changed by a tool that does not also re-approve the run. Someone who removes
+the binding and also removes the field from the status leaves a run that
+reads as accepted before bindings existed; that changes the status digest,
+so crop runs already cut from the review stop binding to it, but crops cut
+afterwards do bind.
 
 Decision: maintainer, 2026-12-24 ("record a fingerprint of the boxes at
 approval, backfill existing sets only where the crop version proves the
@@ -66,6 +90,9 @@ BOX_BINDING_SCHEMA_VERSION = 1
 BOUND_BY_ACCEPTANCE = "acceptance"
 BOUND_BY_CROP_RUN_EVIDENCE = "crop_run_evidence"
 _BOUND_BY = (BOUND_BY_ACCEPTANCE, BOUND_BY_CROP_RUN_EVIDENCE)
+# Inside ``detect_review_status``: this approval was made with a box binding
+# of this schema version (module docstring, "What the status says").
+BOX_BINDING_STATUS_KEY = "box_binding_schema_version"
 _ROW_DIGEST_RULE = b"palette.detect_review_box_binding.row.v1\x00"
 _RECEIPT_KEY = "selector_ineligible_candidate_receipt"
 
@@ -144,6 +171,41 @@ def read_box_binding(run: Any) -> Mapping[str, Any] | None:
     return value
 
 
+def status_records_box_binding(status: Any) -> bool:
+    """Whether this review status says its approval was made with a box binding.
+
+    True when the status carries ``box_binding_schema_version`` at its top
+    level, whatever the value: a value this code does not know is still a
+    claim, and is refused where the binding is checked.
+    """
+
+    return isinstance(status, Mapping) and BOX_BINDING_STATUS_KEY in status
+
+
+def read_box_binding_for_status(
+    run: Any, status: Mapping[str, Any], *, run_name: str
+) -> Mapping[str, Any] | None:
+    """The run's box binding, refusing a run whose status records one it no longer has.
+
+    What every consumer reads the binding through. ``None`` means the run
+    has no binding and its status does not say one was written: a run
+    accepted before bindings existed, or approved by a tool that binds
+    nothing.
+    """
+
+    binding = read_box_binding(run)
+    if binding is None and status_records_box_binding(status):
+        raise BoxBindingError(
+            f"refined_detect_runs/{run_name}: its review status records that the approval "
+            f"was made with a box binding ({BOX_BINDING_STATUS_KEY}), and the run carries "
+            f"none ({BOX_BINDING_ATTR}): the binding was removed after the run was "
+            "accepted, so nothing shows which boxes were approved. Review the run and "
+            "accept it again with accept_detect_review; crop runs cut from the present "
+            "approval do not bind to a new one and are cut again."
+        )
+    return binding
+
+
 def check_box_binding(
     binding: Mapping[str, Any],
     *,
@@ -175,6 +237,20 @@ def check_box_binding(
         raise BoxBindingError(
             f"{label}: its box binding was made for "
             f"{binding.get('source_refined_detect_run')!r}, not for this run."
+        )
+    if status_records_box_binding(status) and (
+        status[BOX_BINDING_STATUS_KEY] != binding.get("schema_version")
+        or type(status[BOX_BINDING_STATUS_KEY]) is not int
+        or bound_by != BOUND_BY_ACCEPTANCE
+    ):
+        raise BoxBindingError(
+            f"{label}: its review status records that the approval was made with a box "
+            f"binding ({BOX_BINDING_STATUS_KEY} {status[BOX_BINDING_STATUS_KEY]!r}), and "
+            f"the binding on the run is not that one (bound_by {bound_by!r}, schema "
+            f"version {binding.get('schema_version')!r}): the binding written at "
+            "acceptance was removed or replaced. Review the run and accept it again "
+            "with accept_detect_review; crop runs cut from the present approval do not "
+            "bind to a new one and are cut again."
         )
     for key, value in _status_bindings(status).items():
         if binding.get(key) != value:
@@ -208,27 +284,54 @@ def check_box_binding(
     )
 
 
+def acceptance_binds_boxes(run: Any, *, state: Any) -> bool:
+    """Whether an acceptance writing a status of this state on this run binds its boxes.
+
+    True for an ``approved`` status on a run that holds the refined
+    ``instances`` surface. ``accept_detect_review`` asks this before it
+    writes the status, to record in it that a binding is written
+    (``box_binding_schema_version``), and ``write_box_binding_at_acceptance``
+    asks it again of the status as written.
+    """
+
+    instances = run.get("instances") if hasattr(run, "get") else None
+    return (
+        str(state or "").strip().lower() == "approved"
+        and instances is not None
+        and "frame_indices" in instances
+        and "bbox_norm_coords" in instances
+    )
+
+
 def write_box_binding_at_acceptance(run: Any, run_name: str) -> dict[str, Any] | None:
     """Bind the run's boxes, as stored now, to the status just written on it.
 
     Called by ``accept_detect_review`` straight after it writes
     ``detect_review_status``. Writes nothing, and returns ``None``, unless
     that status is ``approved`` and the run holds the refined ``instances``
-    surface. A binding left from an earlier approval is replaced by an
-    approval and is otherwise left: it names the earlier status, so no check
-    accepts it.
+    surface (``acceptance_binds_boxes``). A binding left from an earlier
+    approval is replaced by an approval and is otherwise left: it names the
+    earlier status, so no check accepts it.
+
+    The status must say that a binding is written exactly when one is: a
+    status that claims a binding nobody wrote, or a binding the status does
+    not claim, is refused here before anything is written.
     """
 
     status = run.attrs.get("detect_review_status")
-    instances = run.get("instances") if hasattr(run, "get") else None
-    if (
-        not isinstance(status, Mapping)
-        or str(status.get("state") or "").strip().lower() != "approved"
-        or instances is None
-        or "frame_indices" not in instances
-        or "bbox_norm_coords" not in instances
-    ):
+    binds = isinstance(status, Mapping) and acceptance_binds_boxes(run, state=status.get("state"))
+    claimed = status_records_box_binding(status)
+    if binds != claimed or (claimed and status[BOX_BINDING_STATUS_KEY] != BOX_BINDING_SCHEMA_VERSION):
+        raise BoxBindingError(
+            f"refined_detect_runs/{run_name}: the status just written "
+            f"{'records' if claimed else 'does not record'} a box binding "
+            f"({BOX_BINDING_STATUS_KEY}) and this acceptance "
+            f"{'writes' if binds else 'does not write'} one of schema version "
+            f"{BOX_BINDING_SCHEMA_VERSION}."
+        )
+    if not binds:
         return None
+    instances = run["instances"]
     binding = build_box_binding(
         run_name=run_name,
         status=status,
@@ -246,10 +349,14 @@ __all__ = [
     "BOX_BINDING_ATTR",
     "BOX_BINDING_SCHEMA_ID",
     "BOX_BINDING_SCHEMA_VERSION",
+    "BOX_BINDING_STATUS_KEY",
     "BoxBindingError",
+    "acceptance_binds_boxes",
     "build_box_binding",
     "check_box_binding",
     "read_box_binding",
+    "read_box_binding_for_status",
     "row_digests",
+    "status_records_box_binding",
     "write_box_binding_at_acceptance",
 ]

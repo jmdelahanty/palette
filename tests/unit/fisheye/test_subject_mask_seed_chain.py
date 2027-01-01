@@ -117,6 +117,7 @@ def _values(tmp_path: Path, store: Path) -> dict[str, str]:
         "crop_run": fx.CROP_RUN,
         "crop_pixel_contract": fx.PIXEL_CONTRACT,
         "crop_source_compression": fx.NOT_RECORDED_COMPRESSION_JSON,
+        "crop_row_naming": fx.row_naming_json(5),
         "seed_intermediate": str(tmp_path / "jobs" / "seed.npz"),
         "seed_run": "seed_001",
         "seed_run_path": str(store / "subject_mask_runs" / "seed_001"),
@@ -179,6 +180,7 @@ def test_each_step_runs_from_its_chain_command_line_and_passes_its_check(tmp_pat
                        ("crop_pixel_contract", "decord_rgb_channel_mean_uint8"),
                        ("crop_source_compression", json.dumps(fx.LOSSLESS_COMPRESSION, sort_keys=True,
                                                               separators=(",", ":"))),
+                       ("crop_row_naming", fx.row_naming_json(5, unnamed_rows=[0])),
                        ("seed_intermediate", str(tmp_path / "jobs" / "other.npz"))):
         with pytest.raises(probes.ProbeNotSatisfied):
             chain._validated(seed, {**values, key: wrong}, None)
