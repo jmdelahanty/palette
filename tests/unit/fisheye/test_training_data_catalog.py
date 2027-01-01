@@ -173,6 +173,23 @@ def test_reader_pose_and_mask_sets(tmp_path):
     assert sample["valid_channels"].tolist() == [True, False]
 
 
+def test_reader_gives_each_pose_point_its_visibility(tmp_path):
+    reader = _reader()
+    # A set exported before the array existed: every point of a row with
+    # keypoints is placed; a box-only row has none.
+    make_pose_set(tmp_path / "old_merged.zarr")
+    old = reader.TrainingSet(str(tmp_path / "old_merged.zarr"))
+    assert old.labels(0)["keypoint_visibility"].tolist() == [2, 2, 2]
+    assert old.labels(1)["keypoint_visibility"].tolist() == [0, 0, 0]
+
+    make_pose_set(tmp_path / "new_merged.zarr")
+    root = zarr.open_group(str(tmp_path / "new_merged.zarr"), mode="r+", use_consolidated=False)
+    _arr(root["keypoints_runs/m"], "keypoint_visibility", np.array([[2, 0, 2], [0, 0, 0]], dtype=np.uint8))
+    new = reader.TrainingSet(str(tmp_path / "new_merged.zarr"))
+    assert new.labels(0)["keypoint_visibility"].tolist() == [2, 0, 2]
+    assert new.labels(1)["keypoint_visibility"].tolist() == [0, 0, 0]
+
+
 def test_reader_flags_unnamed_keypoint_columns(tmp_path):
     make_pose_set(tmp_path / "p_merged.zarr", columns=5)
     pose = _reader().TrainingSet(str(tmp_path / "p_merged.zarr"))
@@ -323,10 +340,71 @@ def test_subject_shape_runs_are_catalogued_and_readable(tmp_path):
     rows = [r for r in catalog.scan_runs(z) if r["family"] == "analysis/subject_shape_runs"]
     assert len(rows) == 1 and rows[0]["n_rows"] == 3 and rows[0]["source_run"] == "masks_v1"
     assert rows[0]["point_coordinate_space"] == "source_camera_image_px"
+    assert rows[0]["stored_point_convention"] == "raster_index"
+    # A v13 run that does not record its ruler is not taken at its method's word.
+    run.attrs["method"] = "subject_shape_from_recording_mask_bundle_v13"
+    rows = [r for r in catalog.scan_runs(z) if r["family"] == "analysis/subject_shape_runs"]
+    assert rows[0]["stored_point_convention"].startswith("error: ")
+    run.attrs["method"] = "subject_shape_from_refined_masks_v8"
+    rows = [r for r in catalog.scan_runs(z) if r["family"] == "analysis/subject_shape_runs"]
+    assert rows[0]["stored_point_convention"] is None
+    run.attrs["method"] = "subject_shape_from_recording_mask_bundle_v12"
     out = _reader().read_shapes(str(z), "analysis/subject_shape_runs/shape_v1", [2, 0])
     assert out["source_acquisition_frame_index"].tolist() == [12, 10]
     assert out["components/subject_body/bspline_sample_xy"].shape == (2, 64, 2)
     assert out["attrs"]["stage_selector_eligible"] is False
+    # A v12 run records no ruler: the reader says so and does not guess one.
+    assert out["attrs"]["stored_point_convention"] is None
+    run.attrs.update({
+        "method": "subject_shape_from_recording_mask_bundle_v13",
+        "stored_point_convention": "continuous_pixel_edge",
+    })
+    out = _reader().read_shapes(str(z), "analysis/subject_shape_runs/shape_v1", [0])
+    assert out["attrs"]["stored_point_convention"] == "continuous_pixel_edge"
+    rows = [r for r in catalog.scan_runs(z) if r["family"] == "analysis/subject_shape_runs"]
+    assert rows[0]["stored_point_convention"] == "continuous_pixel_edge"
+
+
+@pytest.mark.parametrize(
+    ("method", "recorded", "expected"),
+    [
+        ("subject_shape_from_refined_masks_v11", None, "raster_index"),
+        ("subject_shape_from_recording_mask_bundle_v12", None, "raster_index"),
+        ("subject_shape_from_recording_mask_bundle_v13", "continuous_pixel_edge", "continuous_pixel_edge"),
+        ("subject_shape_from_refined_masks_v8", None, None),
+        (None, None, None),
+    ],
+)
+def test_subject_shape_point_convention_states_the_method_ruler_when_the_run_agrees(method, recorded, expected):
+    attrs = {"method": method} if method is not None else {}
+    if recorded is not None:
+        attrs["stored_point_convention"] = recorded
+    assert catalog.subject_shape_point_convention(attrs) == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "recorded", "names"),
+    [
+        # a v12 run that carries the edge ruler: its points are one or the other
+        ("subject_shape_from_recording_mask_bundle_v12", "continuous_pixel_edge", ("continuous_pixel_edge", "raster_index")),
+        # a v13 run that carries the raster ruler
+        ("subject_shape_from_recording_mask_bundle_v13", "raster_index", ("raster_index", "continuous_pixel_edge")),
+        # a v13 run that records nothing: every maintained v13 run records it
+        ("subject_shape_from_recording_mask_bundle_v13", None, ("continuous_pixel_edge", "records no")),
+        # a method this table does not know, with a recorded ruler
+        ("subject_shape_from_recording_mask_bundle_v14", "continuous_pixel_edge", ("continuous_pixel_edge", "v14")),
+        ("subject_shape_from_refined_masks_v8", "raster_index", ("raster_index", "v8")),
+    ],
+)
+def test_subject_shape_point_convention_records_a_disagreement_and_never_picks_a_side(method, recorded, names):
+    attrs = {"method": method}
+    if recorded is not None:
+        attrs["stored_point_convention"] = recorded
+    cell = catalog.subject_shape_point_convention(attrs)
+    assert cell.startswith("error: ")
+    assert cell not in ("raster_index", "continuous_pixel_edge")
+    for name in names:
+        assert name in cell
 
 
 def _crop_summary_record(summary_name="orange_crop_summary_cqp29_2026_12_07_v1"):
@@ -401,3 +479,30 @@ def test_crop_compression_disagreement_is_recorded_not_raised():
     assert (alone["crop_source_compression_status"], alone["crop_source_compression_kind"], alone["crop_source_compression_qp"]) == (
         "recorded", "constant_qp", 29,
     )
+
+
+def test_subject_shape_point_convention_table_matches_the_publication_profiles():
+    from fisheye.shared import mask_geometry
+    from fisheye.shared import subject_shape_coordinate_publication as publication
+
+    raster = mask_geometry.STORED_POINT_CONVENTION_RASTER_INDEX
+    edge = mask_geometry.STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE
+    assert catalog.SUBJECT_SHAPE_METHOD_POINT_CONVENTION == {
+        publication.CANONICAL_SUBJECT_SHAPE_METHOD: raster,
+        publication.CANONICAL_SUBJECT_SHAPE_BUNDLE_METHOD: raster,
+        publication.CANONICAL_SUBJECT_SHAPE_BUNDLE_EDGE_METHOD: edge,
+    }
+    assert publication.subject_shape_bundle_edge_maintained_profile_record()[
+        publication.SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR
+    ] == edge
+    assert (
+        catalog.SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR
+        == publication.SUBJECT_SHAPE_STORED_POINT_CONVENTION_ATTR
+    )
+    # The profile records themselves pass the catalogue's cross-check.
+    assert catalog.subject_shape_point_convention(
+        publication.subject_shape_bundle_edge_maintained_profile_record()
+    ) == edge
+    assert catalog.subject_shape_point_convention(
+        publication.subject_shape_bundle_maintained_profile_record()
+    ) == raster

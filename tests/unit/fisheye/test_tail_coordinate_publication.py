@@ -1055,3 +1055,156 @@ def test_posture_family_selectors_advance_independently(
     assert parent.attrs["latest_family_a"] == "posture_a"
     assert parent.attrs["latest_family_b"] == "posture_b"
     assert parent.attrs[mod.TAIL_PUBLICATION_GENERATION_ATTR] == 2
+
+
+_RASTER = "raster_index"
+_EDGE = "continuous_pixel_edge"
+
+
+@pytest.mark.parametrize(
+    ("method_version", "declared", "source_convention", "refusal"),
+    [
+        # Version 2 records the ruler it inherits; it must equal the source's.
+        (2, _RASTER, _RASTER, None),
+        (2, _EDGE, _EDGE, None),
+        (2, _EDGE, _RASTER, "differs from its source"),
+        (2, _RASTER, _EDGE, "differs from its source"),
+        (2, None, _RASTER, "differs from its source"),
+        (2, "pixel_center", _RASTER, "differs from its source"),
+        # Version 1 predates the record: raster-index points, raster source only.
+        (1, None, _RASTER, None),
+        (1, None, _EDGE, "admitted only on a raster-index"),
+        (1, _RASTER, _RASTER, "admitted only on a raster-index"),
+        (1, _EDGE, _EDGE, "admitted only on a raster-index"),
+        (3, _EDGE, _EDGE, "not an admitted one"),
+        ("2", _EDGE, _EDGE, "not an admitted one"),
+    ],
+)
+def test_tail_kinematics_point_convention_follows_its_subject_shape_source(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    method_version: object,
+    declared: str | None,
+    source_convention: str,
+    refusal: str | None,
+) -> None:
+    archive = tmp_path / "archive.zarr"
+    root = zarr.open_group(str(archive), mode="w", use_consolidated=False)
+    source = _canonical_source_publication(root)
+    monkeypatch.setattr(mod, "_source_publication", lambda *_args: source)
+    monkeypatch.setattr(
+        mod,
+        "subject_shape_admitted_run_stored_point_convention",
+        lambda _run: source_convention,
+    )
+    tail = _kinematics_run(root, source)
+    tail.attrs["method_version"] = method_version
+    if declared is not None:
+        tail.attrs["stored_point_convention"] = declared
+    run_path = archive / "analysis" / "tail_kinematics_runs" / "tail_001"
+
+    if refusal is not None:
+        with pytest.raises(mod.TailCoordinatePublicationError, match=refusal):
+            _publish_receipt_backed_kinematics(root, tail, run_path=run_path)
+        return
+    publication = _publish_receipt_backed_kinematics(root, tail, run_path=run_path)
+    parameters = publication.derivation.record["parameters"]
+    assert parameters["method_version"] == method_version
+    if method_version == 2:
+        # The sealed derivation record carries the inherited ruler.
+        assert parameters["stored_point_convention"] == declared
+    else:
+        assert "stored_point_convention" not in parameters
+
+
+def test_tail_posture_point_convention_follows_its_subject_shape_source(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    archive = tmp_path / "archive.zarr"
+    root = zarr.open_group(str(archive), mode="w", use_consolidated=False)
+    source = _canonical_source_publication(root)
+    monkeypatch.setattr(mod, "_source_publication", lambda *_args: source)
+    monkeypatch.setattr(
+        mod,
+        "subject_shape_admitted_run_stored_point_convention",
+        lambda _run: _EDGE,
+    )
+    old = _posture_run(root, source, run_name="posture_v1_on_edge")
+    with pytest.raises(
+        mod.TailCoordinatePublicationError,
+        match="admitted only on a raster-index",
+    ):
+        mod.publish_tail_posture_coordinate_surfaces(root, old)
+    new = _posture_run(root, source, run_name="posture_v2_on_edge")
+    new.attrs["method_version"] = 2
+    new.attrs["stored_point_convention"] = _RASTER
+    with pytest.raises(
+        mod.TailCoordinatePublicationError,
+        match="differs from its source",
+    ):
+        mod.publish_tail_posture_coordinate_surfaces(root, new)
+    new.attrs["stored_point_convention"] = _EDGE
+    publication = mod.publish_tail_posture_coordinate_surfaces(root, new)
+    assert publication.derivation.record["parameters"]["stored_point_convention"] == _EDGE
+
+
+_SOURCE_PROFILES = [
+    (None, 11, _RASTER),
+    ("recording_subject_mask_bundle_v3", 12, _RASTER),
+    ("recording_subject_mask_bundle_v3", 13, _EDGE),
+]
+
+
+@pytest.mark.parametrize(
+    ("source_kind", "source_method_version", "source_convention"), _SOURCE_PROFILES
+)
+@pytest.mark.parametrize("case", ["version_2_match", "version_2_mismatch", "version_1"])
+def test_tail_point_convention_is_read_from_the_real_source_run_attrs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    source_kind: str | None,
+    source_method_version: int,
+    source_convention: str,
+    case: str,
+) -> None:
+    """The source ruler comes from the shape run itself, with nothing patched.
+
+    The parametrized ruler tests above substitute the source's convention, so
+    they cannot tell when the real lookup calls every source raster index.
+    """
+
+    archive = tmp_path / "archive.zarr"
+    root = zarr.open_group(str(archive), mode="w", use_consolidated=False)
+    source = _canonical_source_publication(root)
+    monkeypatch.setattr(mod, "_source_publication", lambda *_args: source)
+    if source_kind is not None:
+        source._run.attrs["subject_shape_source_kind"] = source_kind
+    source._run.attrs["method_version"] = source_method_version
+    other = _EDGE if source_convention == _RASTER else _RASTER
+    tail = _kinematics_run(root, source)
+    run_path = archive / "analysis" / "tail_kinematics_runs" / "tail_001"
+
+    if case == "version_2_match":
+        tail.attrs["method_version"] = 2
+        tail.attrs["stored_point_convention"] = source_convention
+        publication = _publish_receipt_backed_kinematics(root, tail, run_path=run_path)
+        assert (
+            publication.derivation.record["parameters"]["stored_point_convention"]
+            == source_convention
+        )
+    elif case == "version_2_mismatch":
+        tail.attrs["method_version"] = 2
+        tail.attrs["stored_point_convention"] = other
+        with pytest.raises(
+            mod.TailCoordinatePublicationError, match="differs from its source"
+        ):
+            _publish_receipt_backed_kinematics(root, tail, run_path=run_path)
+    elif source_convention == _EDGE:
+        with pytest.raises(
+            mod.TailCoordinatePublicationError,
+            match="admitted only on a raster-index",
+        ):
+            _publish_receipt_backed_kinematics(root, tail, run_path=run_path)
+    else:
+        _publish_receipt_backed_kinematics(root, tail, run_path=run_path)

@@ -547,10 +547,12 @@ def _validate_points(
         )
     if bool(getattr(session, "recovered_roi_only", False)):
         height, width = getattr(session, "roi_images").shape[1:3]
+        # Every placed point; a point marked not visible has no position.
+        inside = values[placed]
         if not (
-            np.all(values >= 0)
-            and np.all(values[:, 0] < int(width))
-            and np.all(values[:, 1] < int(height))
+            np.all(inside >= 0)
+            and np.all(inside[:, 0] < int(width))
+            and np.all(inside[:, 1] < int(height))
         ):
             raise ValueError("Every training keypoint must be visible inside the crop")
     return values
@@ -601,12 +603,16 @@ def stage_keypoint_checkpoint(
         payload["schema"] = KEYPOINT_CHECKPOINT_NOT_VISIBLE_PAYLOAD_SCHEMA
         payload["not_visible_points"] = list(hidden)
     binding = _binding(session, roi_idx)
+    # What the backend's save reported for this row when it computed the
+    # intended state (the fields Apply will write).
+    backend_result: dict[str, object] = {}
     intended_row_state = _intended_row_state(
         session,
         roi_idx=roi_idx,
         payload=payload,
         base_row_state=binding["expected_row_state"],  # type: ignore[arg-type]
         base_write_inputs=binding["write_inputs"],  # type: ignore[arg-type]
+        backend_result=backend_result,
     )
     metadata = {
         "schema": KEYPOINT_CHECKPOINT_METADATA_SCHEMA,
@@ -646,7 +652,7 @@ def stage_keypoint_checkpoint(
         payload=payload,
         metadata=metadata,
     )
-    return {
+    result: dict[str, object] = {
         "checkpoint_id": str(checkpoint.get("checkpoint_id") or ""),
         "roi_idx": roi_idx,
         "frame_idx": int(getattr(session, "frame_indices")[roi_idx]),
@@ -657,6 +663,12 @@ def stage_keypoint_checkpoint(
         "applied": False,
         "save_mode": KEYPOINT_CHECKPOINT_SAVE_MODE,
     }
+    # Present only when the saved row will be not usable under the
+    # placed-points rule: {"reason": tag, "message": text for the labeler}.
+    notice = backend_result.get("not_usable_notice")
+    if isinstance(notice, Mapping):
+        result["not_usable_notice"] = dict(notice)
+    return result
 
 
 def _checkpoint_payload(checkpoint: Mapping[str, object]) -> Mapping[str, object]:
@@ -1307,8 +1319,12 @@ def _intended_row_state(
     payload: Mapping[str, object],
     base_row_state: Mapping[str, object] | None = None,
     base_write_inputs: Mapping[str, object] | None = None,
+    backend_result: dict[str, object] | None = None,
 ) -> dict[str, object]:
-    """Run established science logic against bounded one-row in-memory views."""
+    """Run established science logic against bounded one-row in-memory views.
+
+    ``backend_result``, when given, receives what the backend's save returned.
+    """
 
     from fisheye.tune import keypoint_review_backend as established_backend
 
@@ -1379,7 +1395,11 @@ def _intended_row_state(
                 initial_value=base_fields.get("derived_valid"),
             ),
         )
-    _apply_operation(established_backend, dry, roi_idx=roi_idx, payload=payload)
+    operation_result = _apply_operation(
+        established_backend, dry, roi_idx=roi_idx, payload=payload
+    )
+    if backend_result is not None and isinstance(operation_result, Mapping):
+        backend_result.update(operation_result)
     return _row_state_document(dry, roi_idx)
 
 

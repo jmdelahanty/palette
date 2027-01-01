@@ -39,6 +39,7 @@ from ..shared.tail_coordinate_publication import (
 from ..shared.subject_shape_coordinate_publication import (
     SUBJECT_SHAPE_PUBLICATION_OWNER_ATTR,
     load_completed_ineligible_subject_shape_coordinate_publication,
+    subject_shape_admitted_run_stored_point_convention,
 )
 from ..shared.zarr_run_completion import (
     RUN_COMPLETED_AT_ATTR,
@@ -77,7 +78,13 @@ from .subject_shape_spline import tail_sample_positions
 TAIL_KINEMATICS_SCHEMA_ID = "analysis.tail_kinematics_runs"
 TAIL_KINEMATICS_SCHEMA_VERSION = 2
 TAIL_KINEMATICS_METHOD = "tail_metrics_from_subject_shape"
-TAIL_KINEMATICS_METHOD_VERSION = 1
+# Version 2 records ``stored_point_convention``: the ruler of
+# ``tail_angle_sample_xy``, inherited unchanged from the source subject-shape
+# run (raster_index from v11/v12 shape runs, continuous_pixel_edge from v13).
+# The numerics are those of version 1; no point is shifted here.  A version 1
+# run has no such attr and is valid only on a raster-index source.
+TAIL_KINEMATICS_METHOD_VERSION = 2
+TAIL_STORED_POINT_CONVENTION_ATTR = "stored_point_convention"
 TAIL_KINEMATICS_COMPUTE_KERNEL = "vectorized_shared_grid_v1"
 TAIL_KINEMATICS_STAGE_NAME = "analysis.tail_kinematics_runs"
 SOURCE_TAIL_GEOMETRY_KIND = "subject_shape_bspline_tail_resample"
@@ -2342,6 +2349,9 @@ def _prepare_tail_kinematics_run(
             "schema_version": TAIL_KINEMATICS_SCHEMA_VERSION,
             "method": TAIL_KINEMATICS_METHOD,
             "method_version": TAIL_KINEMATICS_METHOD_VERSION,
+            TAIL_STORED_POINT_CONVENTION_ATTR: (
+                subject_shape_admitted_run_stored_point_convention(shape_group)
+            ),
             "created_at_utc": created,
             "created_utc": created,
             "row_axis": "observation_instance",
@@ -2458,6 +2468,9 @@ def _prepare_tail_kinematics_run(
         parameters={
             "method": TAIL_KINEMATICS_METHOD,
             "method_version": TAIL_KINEMATICS_METHOD_VERSION,
+            TAIL_STORED_POINT_CONVENTION_ATTR: (
+                subject_shape_admitted_run_stored_point_convention(shape_group)
+            ),
             "tail_angle_sample_count": int(tail_angle_sample_count),
             "tail_angle_reference_axis": "caudal_axis=-forward_axis",
             "tail_angle_positive_direction": "anatomical_left",

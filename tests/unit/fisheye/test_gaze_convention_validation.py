@@ -244,6 +244,48 @@ def test_review_roi_offsets_reject_nonidentical_edge_placement(
         _resolve_review_roi_offsets(geometry)
 
 
+@pytest.mark.parametrize(
+    ("source_kind", "method_version", "expected"),
+    [
+        (None, 11, 0.0),
+        ("recording_subject_mask_bundle_v3", 12, 0.0),
+        ("recording_subject_mask_bundle_v3", 13, 0.5),
+    ],
+)
+def test_review_image_axis_shift_follows_the_shape_run_ruler(
+    source_kind: str | None,
+    method_version: int,
+    expected: float,
+) -> None:
+    attrs: dict[str, object] = {"method_version": method_version}
+    if source_kind is not None:
+        attrs["subject_shape_source_kind"] = source_kind
+    geometry = SimpleNamespace(
+        stage_group=validation_module.EYE_GEOMETRY_STAGE_SUBJECT_SHAPE,
+        subject_shape_coordinate_publication=SimpleNamespace(
+            _run=SimpleNamespace(attrs=attrs)
+        ),
+    )
+
+    assert validation_module._review_image_axis_shift(geometry) == expected
+
+
+def test_review_image_axis_shift_is_zero_for_roi_frame_geometry() -> None:
+    geometry = SimpleNamespace(stage_group="eye_angle_runs")
+
+    assert validation_module._review_image_axis_shift(geometry) == 0.0
+
+
+def test_review_image_axis_shift_requires_the_bound_publication() -> None:
+    geometry = SimpleNamespace(
+        stage_group=validation_module.EYE_GEOMETRY_STAGE_SUBJECT_SHAPE,
+        subject_shape_coordinate_publication=None,
+    )
+
+    with pytest.raises(ValueError, match="lacks its bound coordinate publication"):
+        validation_module._review_image_axis_shift(geometry)
+
+
 def _candidate_review_attrs() -> tuple[dict[str, object], dict[str, object]]:
     run_name = "shape_candidate"
     admission: dict[str, object] = {

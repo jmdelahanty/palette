@@ -101,6 +101,15 @@ class TrainingSet:
             self._images = self._crop["roi_images"]
             self._keypoints = np.asarray(self._kp["keypoints_roi"][:])
             self._box_only = np.asarray(self._kp["keypoint_box_only"][:])
+            # Per point: 2 placed, 0 no position. The stored x, y are then not
+            # a label: NaN for a point marked not visible, 0 on a box-only row.
+            # Sets exported before 2026-12-24 have no such array: every point
+            # of a row with keypoints is placed.
+            self._visibility = (
+                np.asarray(self._kp["keypoint_visibility"][:])
+                if "keypoint_visibility" in self._kp
+                else None
+            )
             # Some older sets name fewer landmarks than they store columns
             # (e.g. pose_cedar_shadow_pose_traditional_v2_v002: 5 columns, 3 names).
             # Unnamed columns must not be guessed.
@@ -139,8 +148,16 @@ class TrainingSet:
         if self.task == "detect":
             return {"boxes_cxcywh_norm": self._boxes[_rows_for(self._offsets, i)]}
         if self.task == "pose":
+            if self._visibility is not None:
+                visibility = self._visibility[i]
+            else:
+                visibility = np.full(
+                    self._keypoints.shape[1], 0 if self._box_only[i] else 2, dtype=np.uint8
+                )
             return {
                 "keypoints_xy_roi_px": self._keypoints[i],
+                # Use only the points whose visibility is 2.
+                "keypoint_visibility": visibility,
                 "keypoint_names": self.keypoint_names,
                 "box_only": bool(self._box_only[i]),
             }
@@ -455,7 +472,14 @@ def read_shapes(zarr_path: str, run_path: str, rows: Any, fields: Iterable[str] 
     ``analysis/subject_shape_runs/<run>``, for the given rows (slice or index
     array). One row per mask row of the source refined-mask run. Check the
     run's ``point_coordinate_space`` attr: ``source_camera_image_px`` means
-    full-frame camera pixels. Use a ``*_valid`` flag before each value."""
+    full-frame camera pixels. Use a ``*_valid`` flag before each value.
+
+    ``attrs["stored_point_convention"]`` is what the run itself records about
+    its points: ``continuous_pixel_edge`` (pixel (i, j) centred at
+    (i + 0.5, j + 0.5)) on runs of method ``..._bundle_v13`` and later. It is
+    ``None`` on older runs, which record nothing; ``None`` does not mean
+    pixel-edge. For those, ``stored_point_convention`` in the catalogue's
+    ``runs.csv`` gives Palette's answer by method. Nothing is shifted here."""
 
     group = open_root(zarr_path)[run_path]
     first = next(iter(fields))
@@ -465,6 +489,7 @@ def read_shapes(zarr_path: str, run_path: str, rows: Any, fields: Iterable[str] 
         k: group.attrs.get(k) for k in (
             "method", "point_coordinate_space", "source_refined_subject_masks_run",
             "source_component_review_states", "stage_selector_eligible",
+            "stored_point_convention",
         )
     }}
     for name in fields:

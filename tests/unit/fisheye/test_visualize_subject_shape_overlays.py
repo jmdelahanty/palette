@@ -435,3 +435,36 @@ def test_export_subject_shape_overlay_png(tmp_path: Path, monkeypatch) -> None:
     for path in paths:
         assert path.exists()
         assert path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+@pytest.mark.parametrize(
+    ("source_kind", "method_version", "shift"),
+    [
+        (None, 11, 0.0),
+        ("recording_subject_mask_bundle_v3", 12, 0.0),
+        ("recording_subject_mask_bundle_v3", 13, 0.5),
+    ],
+)
+def test_overlay_positions_are_drawn_on_the_image_axis_of_the_run_ruler(
+    tmp_path: Path,
+    source_kind: str | None,
+    method_version: int,
+    shift: float,
+) -> None:
+    """Edge-ruler points are drawn half a pixel lower; stored values are untouched."""
+
+    ctx = _build_overlay_context(tmp_path / "shape.zarr")
+    path = "body_frame/origin_xy"
+    stored = np.asarray(ctx.shape_group[path][0], dtype=np.float64)
+    if source_kind is not None:
+        ctx.shape_group.attrs["subject_shape_source_kind"] = source_kind
+    ctx.shape_group.attrs["method_version"] = method_version
+
+    drawn = np.asarray(overlay_mod._overlay_position_value(ctx, path, 0))
+
+    np.testing.assert_array_equal(
+        drawn, stored - ctx.source_camera_offset_xy[0] - shift
+    )
+    np.testing.assert_array_equal(
+        np.asarray(ctx.shape_group[path][0], dtype=np.float64), stored
+    )

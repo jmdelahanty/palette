@@ -59,6 +59,32 @@ def test_estimated_cost_weights_proof_heavy_publication_suites(tmp_path: Path) -
     )
 
 
+def test_estimated_cost_keeps_recorded_runtime_after_the_file_is_edited(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.ci_pytest_shard as shard
+
+    edited = _test_file(tmp_path / "tests" / "test_edited.py", size=100)
+    unrecorded = _test_file(tmp_path / "tests" / "test_unrecorded.py", size=100)
+    monkeypatch.setattr(shard, "REPOSITORY_ROOT", tmp_path)
+    monkeypatch.setattr(
+        shard,
+        "DURATION_BASELINE",
+        {
+            "files": {
+                "tests/test_edited.py": {
+                    "duration_seconds_p75": 42.5,
+                    "source_sha256": "0" * 64,
+                }
+            }
+        },
+    )
+
+    assert estimated_test_file_cost(edited) == 42_500
+    assert estimated_test_file_cost(unrecorded) == 100
+
+
 @pytest.mark.parametrize(
     ("file_name", "multiplier"),
     sorted(PROOF_HEAVY_TEST_COST_MULTIPLIER_OVERRIDES.items()),

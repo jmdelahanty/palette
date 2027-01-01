@@ -392,18 +392,20 @@ def _checkpoint_runtime(
     tmp_path: Path,
     *,
     recovered: bool = False,
+    keypoint_count: int = 3,
+    archive_name: str = "review.zarr",
 ) -> tuple[LabelingStore, KeypointRuntimeSession]:
-    session = _build_session(keypoint_count=3)
-    archive = tmp_path / "review.zarr"
+    session = _build_session(keypoint_count=keypoint_count)
+    archive = tmp_path / archive_name
     archive.mkdir()
     session.zarr_path = str(archive)
     session.recovered_roi_only = bool(recovered)
     if recovered:
         session.refined["keypoint_origin"] = _FakeArray(
-            np.zeros((4, 3), dtype=np.uint8)
+            np.zeros((4, keypoint_count), dtype=np.uint8)
         )
         session.refined["keypoint_manual_edit"] = _FakeArray(
-            np.zeros((4, 3), dtype=bool)
+            np.zeros((4, keypoint_count), dtype=bool)
         )
         session.refined["training_eligible"] = _FakeArray(
             np.zeros((4,), dtype=bool)

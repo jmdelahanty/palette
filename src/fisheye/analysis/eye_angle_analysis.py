@@ -76,7 +76,10 @@ from fisheye.shared.eye_geometry_source import (
     resolve_eye_geometry_source,
     resolve_subject_shape_assignment_keypoint_authority_pointer,
 )
-from fisheye.shared.mask_geometry import DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID
+from fisheye.shared.mask_geometry import (
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID,
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID,
+)
 from fisheye.shared.eye_geometry_run_contract import (
     EYE_GEOMETRY_ELLIPSE_DESCRIPTOR,
     EYE_GEOMETRY_PRE_RELEASE_DESCRIPTOR_MESSAGE,
@@ -277,8 +280,12 @@ EYE_ANGLE_SUBJECT_SHAPE_BODY_FRAME_METHOD_VERSIONS = frozenset(
 # Closed set of eye-geometry recipes whose ellipses v7 admits.  A recipe
 # parameter change is a new recipe digest (a new eye-geometry run identity and
 # therefore a new eye-angle source contract), never a new method version.
+# v2 differs from v1 only in the ruler of the stored ellipse centre (+0.5 px);
+# v7 reads only the axes, angle and success of an ellipse (eye_angle_kernel
+# ``_process_chunk_with_body_frame``), never its centre, so both are admitted
+# and give identical angles.
 EYE_ANGLE_V7_ADMITTED_EYE_GEOMETRY_RECIPE_IDS = frozenset(
-    {DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID}
+    {DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID, DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID}
 )
 # v7 refuses an eye-geometry run whose crop pixels were not verified against
 # the digest mask inference recorded (``pixels_unverified_candidate``) unless
@@ -396,6 +403,14 @@ EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES = frozenset(
             "subject_v1_lr_eye_pair_connectivity_observation_local",
             1,
             "00f38496bb11f31ec84eb2df45781c260ef0a698459332abf12f279c5bffc345",
+        ),
+        # Wraps the connectivity recipe; its eye verdicts are that recipe's
+        # (its added rule changes only subject_body), so one quality run can
+        # serve this gate and a subject_body gate.
+        (
+            "subject_v1_lr_eye_pair_connectivity_body_containment_observation_local",
+            1,
+            "03a71a15048b83168422feaeb6372e8d970ea2b661060ddb6931c4f7f139d155",
         ),
     }
 )
@@ -4826,15 +4841,41 @@ def _resolve_refined_keypoint_diagnostic(
 _V6_SUPPLIED_AXIS_COORDINATE_SPACES = frozenset({"roi_pixels", "source_camera_image_px"})
 
 
-def _require_v6_eye_assignment_evidence(evidence: Mapping[str, Any]) -> dict[str, Any]:
+def require_component_eye_assignment_evidence(
+    evidence: Mapping[str, Any],
+) -> dict[str, Any]:
     """Fail closed unless the refined eye masks used the component method.
 
     The subject-shape body frame is built from refined eye-mask centroids, so a
-    keypoint-distance eye split would put keypoint jitter back into the v6
-    heading.  ``evidence`` is the digest-bound record from
+    keypoint-distance eye split would put keypoint jitter back into the
+    body-frame heading that eye_angle_analysis.v6 and later read.
+    ``evidence`` is the digest-bound record from
     ``build_refined_eye_assignment_evidence``: built from the live refined run,
     or sealed in a version-3/4 staged subject-shape authority (which is
     recomputed from the live run at plan and apply time).
+
+    Reads only ``eyes_union_assignment_method``,
+    ``refined_subject_masks_run_ref`` (named in refusals),
+    ``schema_version`` (selects the wording of refusals),
+    ``scientific_identity_present`` and
+    ``scientific_identity_eye_assignment_methods``.  It does not recompute or
+    verify the record's digest or any other field.
+
+    Raises ``ValueError`` when:
+
+    * ``eyes_union_assignment_method`` is absent or None;
+    * ``eyes_union_assignment_method`` is not
+      ``EYE_ANGLE_V6_REQUIRED_EYE_ASSIGNMENT_METHOD``
+      (``EYES_UNION_COMPONENT_ASSIGNMENT_METHOD``);
+    * ``scientific_identity_present`` is True and
+      ``scientific_identity_eye_assignment_methods`` is not a mapping, or its
+      ``eye_left`` or ``eye_right`` entry is not the required method.
+
+    Refusal messages begin ``"eye_angle_analysis.v6 refuses <run path>: "``.
+
+    Returns a canonical-JSON round-tripped copy of ``dict(evidence)`` (values
+    serialized as JSON, keys sorted); a value that cannot be serialized as
+    finite JSON raises from the serializer.
     """
 
     run_path = str(evidence.get("refined_subject_masks_run_ref") or "").lstrip("/")
@@ -4945,7 +4986,7 @@ def _resolve_v6_body_frame_supplier(
                 f"eye_angle_analysis.v6 requires {group_path}/{name} with shape "
                 f"{shape} and dtype kind {kind!r} aligned to the eye rows."
             )
-    assignment = _require_v6_eye_assignment_evidence(evidence)
+    assignment = require_component_eye_assignment_evidence(evidence)
     return {
         "recipe": EYE_ANGLE_V6_BODY_FRAME_RECIPE,
         "estimator": EYE_ANGLE_V6_BODY_FRAME_ESTIMATOR,
@@ -4986,9 +5027,25 @@ def _subject_shape_row_identity_sha256(eye_geometry: Any) -> Optional[str]:
     return str(value) if _is_sha256(value) else None
 
 
-def _subject_shape_bundle_refined_binding(group: Any) -> Optional[dict[str, Any]]:
+def subject_shape_refined_binding(group: Any) -> Optional[dict[str, Any]]:
     """Refined run path and run-manifest payload digest sealed by a
-    bundle-sourced subject-shape run at derivation time (None otherwise)."""
+    bundle-sourced subject-shape run at derivation time (None otherwise).
+
+    ``group`` is any object with a mapping-like ``attrs`` (the subject-shape
+    run group).  Reads ``attrs[SUBJECT_SHAPE_SOURCE_BINDING_ATTR]`` and
+    ``attrs[SUBJECT_SHAPE_SOURCE_BINDING_DIGEST_ATTR]``.
+
+    Returns None when the binding attribute is absent or None (the run is not
+    bundle-sourced).  Otherwise returns
+    ``{"refined_run_path": ..., "refined_manifest_payload_digest": ...}``
+    copied from the record's ``authorities`` mapping as stored; either value
+    may be None, and the run path is not normalised (it may carry a leading
+    ``/``).  Neither value is type-checked or compared with anything here.
+
+    Raises ``ValueError`` when the record is not a mapping, when the digest
+    attribute is not the canonical-JSON SHA-256 of the record, or when the
+    record's ``authorities`` is not a mapping.
+    """
 
     record = group.attrs.get(SUBJECT_SHAPE_SOURCE_BINDING_ATTR)
     if record is None:
@@ -5169,7 +5226,7 @@ def _admit_v7_ellipse_source(
     evidence = evidence if isinstance(evidence, Mapping) else {}
     evidence_path = str(evidence.get("refined_subject_masks_run_ref") or "").lstrip("/")
     evidence_digest = evidence.get("run_manifest_payload_digest")
-    bundle_binding = _subject_shape_bundle_refined_binding(eye_geometry.group)
+    bundle_binding = subject_shape_refined_binding(eye_geometry.group)
     mismatches: list[str] = []
     if geometry_refined_path != subject_refined_path or evidence_path != subject_refined_path:
         mismatches.append(
@@ -5403,7 +5460,7 @@ def _admit_eye_angle_mask_quality(
     )
     quality_refined_path = str(record["refined_source"]["run_path"])
     quality_refined_digest = record["refined_source"]["manifest_payload_digest"]
-    bundle_binding = _subject_shape_bundle_refined_binding(eye_geometry.group)
+    bundle_binding = subject_shape_refined_binding(eye_geometry.group)
     if bundle_binding is None:
         raise ValueError(
             f"The eye-mask quality gate refuses {run_path}: the subject-shape run "

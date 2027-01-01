@@ -112,6 +112,40 @@ Refined eye-authoring policy:
 - operator, geometry, and training consumers that require refined eye identity
   should consume `eye_left` / `eye_right`, not `eyes_union`
 
+Adult Danionella refined schema (added 2026-12-24; design:
+`docs/design/2026-12-24-mask-schema-eyes-rostral-caudal/README.md`):
+
+- `label_schema_id = "subject_v1_eyes_rostral_caudal"`
+- `mask_labels = ["subject_body", "eyes_both", "swim_bladder_rostral",
+  "swim_bladder_caudal"]`, all required
+- this is a second refined authoring target beside `subject_v1_lr`, and a
+  distinct schema: `eyes_both` (both eyes in one channel, no left/right) is the
+  refined eye component of this schema, and the swim bladder is its rostral
+  and caudal chambers. The eye-authoring policy above is unchanged for the v1
+  schemas: `eyes_union` is still not a refined eye authority, and
+  `subject_v1_union` is still not a refined target.
+- an editable run gets this id only when its components are exactly these four
+  in this order (`_infer_refined_label_schema_id`); any other set of these
+  names is `refined_subject_v1_custom`, as before.
+- the editable-run writer copies the four components from a
+  `subject_mask_runs` source of this schema. A component that source does not
+  have (`swim_bladder`, `eyes_union`, `eye_left`, `eye_right`) is refused. For
+  v1 sources an absent component still seeds an empty channel, as before.
+- no eye geometry, eye contours or eye-pair relation are written for
+  `eyes_both`; those exist only for the `eye_left` / `eye_right` pair.
+- `validate_refined_subject_mask_contract` takes the required components from
+  the declared schema: a run that declares `subject_v1_eyes_rostral_caudal`
+  must have exactly these labels, all available and each with a component
+  review status. Every other run (declaring `subject_v1_lr`, a partial or
+  custom id, or none) is held to the fixed `subject_body`, `eye_left`,
+  `eye_right`, `swim_bladder` set, exactly as before. The report names the
+  set it used (`required_components`, `required_components_basis`).
+- mask-local QC policy (`_component_metric_qc_policy`): each chamber is gated
+  with the `swim_bladder` values; `eyes_both` uses the single-eye values with
+  two pieces allowed and a largest-piece floor of 0.45.
+- the smart finalizer (`finalize_subject_masks`) refuses a source run of this
+  schema; the training export refuses it until a projection is defined.
+
 Writers must always persist:
 
 - `label_schema_id`
@@ -960,7 +994,8 @@ seed's payload digest). An empty seed is not a reviewed absent: approving a
 component approves every row, including empty seed rows nobody drew. The
 training export (`fisheye.utils.export_subject_mask_training_zarr`)
 therefore supervises a row and component only where
-`seed_valid | edit_applied`; elsewhere `target_valid_channels` is false.
+`seed_valid | edit_applied` (or the row is marked absent, see
+"`marked_absent` semantics" below); elsewhere `target_valid_channels` is false.
 Runs without `seed_valid` export as before. A run whose component provenance
 names a mask seed (directly as `source_method`, or in any nested
 `upstream_component_provenance`) but that carries no `seed_valid` is refused
@@ -977,6 +1012,37 @@ seed. `attrs["seed_validity"]` then has `source_stage = "assembly"` and
 `component_sources` naming each component's source run and carried rule.
 Assembly refuses a source made from a seed that carries no validity. An
 assembly with no seed-derived source writes no `seed_valid`, as before.
+
+## `marked_absent` semantics (the explicit absent mark)
+
+Design: `docs/design/2026-12-24-mask-absent-mark/README.md`.
+`edit_applied[n, c]` means "the mask differs from the seed", so a person who
+applies an empty mask on a row whose seed was empty leaves both
+`seed_valid` and `edit_applied` false. To state "this part is absent" an
+editable run may also carry:
+
+    marked_absent                           (N, C) bool, fill false, chunked like edit_applied
+    attrs["marked_absent_contract"]         schema palette.refined_subject_mask_marked_absent.v1
+
+- The array is created by the first true mark and never otherwise. A run
+  without it has no marks and behaves exactly as before the mark existed.
+- Only `eye_left`, `eye_right` and `swim_bladder` can be marked
+  (`MARKED_ABSENT_COMPONENTS`); never `subject_body`.
+- A cell is true only while the row's mask for that component is all zero.
+  The row writers refuse a true flag on a non-empty mask before writing any
+  pixel, and every writer that rewrites a row without flags clears the cell.
+- For a run that carries seed validity the supervision rule is
+  `seed_valid | edit_applied | marked_absent`. For a run without seed
+  validity (unrestricted) a mark changes nothing about validity.
+- The export refuses a run holding a marked cell whose mask has pixels,
+  seeded or not.
+- Assembly carries the marks of components copied from an editable run as
+  the assembled run's own `marked_absent`; they are not folded into the
+  carried `seed_valid`.
+- No digest of the array is stored. The training selection digest covers the
+  selected rows of it when one of them is marked.
+
+The owner of these rules is `fisheye.shared.subject_mask_seed_validity`.
 
 ## Current Consumer Status
 

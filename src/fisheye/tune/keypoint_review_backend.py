@@ -15,6 +15,7 @@ import zarr
 from ..pose.heading import compute_heading_from_attrs
 from ..shared.keypoint_review_state import (
     crop_anchoring_gaps,
+    infer_zarr_use,
     require_keypoint_review_state,
     review_selects_recording_run,
 )
@@ -34,6 +35,12 @@ from ..shared.keypoint_manual_review_qc import (
     evaluate_manual_keypoint_qc,
 )
 from ..shared.keypoint_origin import MANUAL_NOT_VISIBLE_CODE
+from ..shared.zarr.merged_keypoint_visibility import (
+    MIN_MARKED_ROW_BOX_SIDE_PX,
+    MIN_PLACED_POINTS,
+    box_below_floor,
+    box_sides_px,
+)
 from ..shared.subject_mask_stale import mark_downstream_subject_mask_runs_stale
 from ..shared.tabular_deltas import (
     KEYPOINT_DELTA_REASON_CODE_MAP,
@@ -58,6 +65,9 @@ from .keypoint_failure_review import (
     _DEFAULT_LABELS,
     _apply_review_status,
     _build_cleared_failure_reason,
+    PLACED_POINTS_TOO_CLOSE_REASON,
+    REQUIRED_POINT_NOT_PLACED_REASON,
+    TOO_FEW_PLACED_POINTS_REASON,
     _build_manual_reason,
     _clean_reason,
     _ensure_review_derived_metric_storage,
@@ -210,7 +220,7 @@ def resolve_not_visible_points(
     refusal = not_visible_mark_refusal(
         session.refined, recovered_roi_only=bool(session.recovered_roi_only)
     )
-    if refusal is None and not session.records_point_origin:
+    if refusal is None and not _records_point_origin(session):
         refusal = "this run records no per-point origin"
     if refusal is not None:
         raise ValueError(f"Cannot mark a point not visible: {refusal}.")
@@ -224,6 +234,171 @@ def resolve_not_visible_points(
     ):
         raise ValueError("Not-visible point indices are out of range or repeated.")
     return tuple(sorted(indices))
+
+
+def head_triangle_check_applies(
+    session: ReviewSession, not_visible: Sequence[int]
+) -> bool:
+    """Whether the head-triangle check decides if this saved row is usable.
+
+    It does, except for one case: in a training store, a row where a person
+    marked the swim bladder or an eye not visible. That row has no head
+    triangle to check, and training data does not need a heading, so the
+    missing triangle does not make the row unusable. Outside training stores,
+    and whenever all three head points are placed, the check applies.
+    """
+
+    if not not_visible:
+        return True
+    if set(session.head_triangle_indices.as_tuple).isdisjoint(not_visible):
+        return True
+    return infer_zarr_use(session.root, session.zarr_path) != "training"
+
+
+def placed_points_rule_fails(
+    session: ReviewSession, not_visible: Sequence[int], placed: np.ndarray
+) -> bool:
+    """Whether a saved row is not usable because too few of its points are placed.
+
+    The rule applies where the head-triangle check does not: in a training
+    store, a row where a person marked the swim bladder or an eye not visible.
+    Such a row is exported for training with its marked points left out, and
+    its box is computed from its placed points, which needs at least
+    ``MIN_PLACED_POINTS`` (two) of them. With fewer the row is saved not
+    usable. A row whose three head points are all placed always has at least
+    three, and outside a training store a hidden head point already makes the
+    row not usable.
+    """
+
+    if head_triangle_check_applies(session, not_visible):
+        return False
+    return int(np.count_nonzero(placed)) < MIN_PLACED_POINTS
+
+
+# What the labeler is told when the placed-points rule made the saved row not
+# usable. The editor shows the row's reason tag on its "Reason" line; the
+# save response carries this text under ``not_usable_notice``.
+TOO_FEW_PLACED_POINTS_MESSAGE = (
+    "This row was saved as not usable: fewer than two points are placed. "
+    "A row with a point marked not visible needs at least two placed points "
+    "to be used for training. Place another point, or leave the row not usable."
+)
+
+
+def _marked_row_layout(
+    session: ReviewSession, not_visible: Sequence[int]
+) -> Optional[str]:
+    """The mask-tail layout whose marked-row rules decide this save; None when none do.
+
+    The rules apply to a row with a point marked not visible, in a training
+    store, of a run that declares a layout in ``mask_tail_keypoints``' table
+    (its ``pose_schema`` name). Every other save is decided as before: rows
+    with every point placed, stores that are not training stores, and runs of
+    any other skeleton.
+    """
+
+    if not not_visible:
+        return None
+    if infer_zarr_use(session.root, session.zarr_path) != "training":
+        return None
+    from ..training.mask_tail_keypoints import declared_layout
+
+    return declared_layout(session.refined.attrs)
+
+
+def required_points_not_placed(
+    session: ReviewSession, not_visible: Sequence[int], placed: np.ndarray
+) -> tuple[str, ...]:
+    """Labels of the layout's required points that this saved row does not have placed.
+
+    The 15-point layout (``head_tail11_v1``) requires ``swim_bladder`` and
+    ``tail_base``: a training row with either marked not visible is saved not
+    usable. Any other point may be marked. Empty for every row the layout
+    rules do not apply to (see ``_marked_row_layout``).
+    """
+
+    layout = _marked_row_layout(session, not_visible)
+    if layout is None:
+        return ()
+    from ..training.mask_tail_keypoints import layout_required_placed_points
+
+    labels = [str(label) for label in session.keypoint_labels]
+    return tuple(
+        label
+        for label in layout_required_placed_points(layout)
+        if label not in labels or not bool(placed[labels.index(label)])
+    )
+
+
+def marked_row_box_under_floor(
+    session: ReviewSession,
+    not_visible: Sequence[int],
+    placed: np.ndarray,
+    points: np.ndarray,
+) -> Optional[tuple[float, float]]:
+    """Width and height (crop px) of this saved row's box when it is under the floor; else None.
+
+    The box is the one the merged export gives a row with marked points: the
+    envelope of its placed points plus half its span, computed by the
+    exporter's own function, and held to the export's floor
+    (``MIN_MARKED_ROW_BOX_SIDE_PX`` in width and in height). Applied at save
+    for layouts whose table entry asks for it (the 15-point layout), whose
+    rows reach training through the listing tool and never meet the export's
+    check. None for rows the layout rules do not apply to, and for a row with
+    fewer than ``MIN_PLACED_POINTS`` placed points, which has no box and is
+    already not usable.
+    """
+
+    layout = _marked_row_layout(session, not_visible)
+    if layout is None:
+        return None
+    from ..training.mask_tail_keypoints import layout_holds_marked_rows_to_box_floor
+
+    if not layout_holds_marked_rows_to_box_floor(layout):
+        return None
+    if int(np.count_nonzero(placed)) < MIN_PLACED_POINTS:
+        return None
+    from ..utils.export_keypoint_training_zarr import _pose_bbox_from_keypoints_px
+
+    roi_h, roi_w = (int(value) for value in session.roi_images.shape[1:3])
+    box = _pose_bbox_from_keypoints_px(
+        np.asarray(points, dtype=np.float64)[None],
+        roi_h=roi_h,
+        roi_w=roi_w,
+        placed=np.asarray(placed, dtype=np.bool_)[None],
+    )
+    if not bool(box_below_floor(box, roi_h=roi_h, roi_w=roi_w)[0]):
+        return None
+    width, height = box_sides_px(box, roi_h=roi_h, roi_w=roi_w)[0]
+    return float(width), float(height)
+
+
+def required_point_not_placed_message(
+    missing: Sequence[str], required: Sequence[str]
+) -> str:
+    """What the labeler is told when a required point is marked not visible."""
+
+    named = " and ".join(missing)
+    verb = "is" if len(missing) == 1 else "are"
+    return (
+        f"This row was saved as not usable: {named} {verb} marked not visible. "
+        f"A row of this layout needs {' and '.join(required)} placed to be used "
+        "for training; any other point may be marked not visible. "
+        f"Place {named}, or leave the row not usable."
+    )
+
+
+def placed_points_too_close_message(width: float, height: float) -> str:
+    """What the labeler is told when the placed points' box is under the floor."""
+
+    return (
+        "This row was saved as not usable: its placed points are too close together. "
+        "A row with a point marked not visible needs placed points whose box is at "
+        f"least {MIN_MARKED_ROW_BOX_SIDE_PX:g} px wide and {MIN_MARKED_ROW_BOX_SIDE_PX:g} px "
+        f"high to be used for training; this row's box is {width:.2f} x {height:.2f} px "
+        "(the extent of the placed points plus half of it). Place the points further "
+        "apart, or leave the row not usable."
+    )
 
 
 def _coerce_ints(values: Optional[Sequence[object]]) -> list[int]:
@@ -1244,7 +1419,8 @@ def save_roi_correction(
     roi_idx = int(session.failures[position])
     delta_write: Optional[Mapping[str, object]] = None
     if session.recovered_roi_only:
-        validate_points_inside_crop(points_arr, session.roi_images.shape[1:])
+        # Every placed point; a point marked not visible has no position.
+        validate_points_inside_crop(points_arr[placed], session.roi_images.shape[1:])
     if session.immutable_base:
         delta_write = _append_immutable_keypoint_delta(
             session,
@@ -1376,11 +1552,25 @@ def save_roi_correction(
     refined_success = (
         manual_qc_result.refined_success if manual_qc_result is not None else True
     )
-    usable = (
-        manual_qc_result.usable_keypoints
-        if manual_qc_result is not None
-        else conf_ok and geom_ok
-    )
+    triangle_applies = head_triangle_check_applies(session, hidden)
+    too_few_placed = placed_points_rule_fails(session, hidden, placed)
+    # Marked rows of a layout with its own rules (the 15-point layout, in a
+    # training store): the required points must be placed and the placed
+    # points must span the export's box floor. Both are empty/None for every
+    # other save.
+    required_missing = required_points_not_placed(session, hidden, placed)
+    box_under_floor = marked_row_box_under_floor(session, hidden, placed, points_arr)
+    if manual_qc_result is not None:
+        usable = manual_qc_result.usable_keypoints
+    elif triangle_applies:
+        usable = conf_ok and geom_ok
+    else:
+        # No head triangle was checked, so geometry_valid stays False below.
+        # The row is usable on its placed points; the export computes its box
+        # from them, so at least two must be placed.
+        usable = conf_ok and not too_few_placed
+    if required_missing or box_under_floor is not None:
+        usable = False
     changed |= _set_roi_value_if_changed(
         session.refined_success_arr, roi_idx, refined_success
     )
@@ -1408,7 +1598,14 @@ def save_roi_correction(
     if session.reason_arr is not None:
         existing = session.reason_arr[roi_idx]
         existing_text = "" if existing is None else str(existing)
-        reason_value = _build_manual_reason(existing_text, geom_ok=geom_ok)
+        # A triangle that was not checked is not reported as a geometry issue.
+        reason_value = _build_manual_reason(
+            existing_text,
+            geom_ok=geom_ok or not triangle_applies,
+            too_few_placed=too_few_placed,
+            required_point_not_placed=bool(required_missing),
+            placed_points_too_close=box_under_floor is not None,
+        )
         if reason_value != existing_text:
             session.reason_arr[roi_idx : roi_idx + 1] = np.array(
                 [reason_value], dtype=object
@@ -1433,7 +1630,7 @@ def save_roi_correction(
     if session.recovered_roi_only:
         session.refined["training_eligible"][roi_idx] = bool(usable)
 
-    return {
+    result: dict[str, object] = {
         "roi_idx": roi_idx,
         "position": int(position),
         "frame_idx": frame_idx,
@@ -1445,6 +1642,31 @@ def save_roi_correction(
         "confidence_ok": bool(conf_ok),
         "readback": summarize_roi(session, roi_idx),
     }
+    if too_few_placed and not usable:
+        # Present only when the placed-points rule left the row not usable.
+        result["not_usable_notice"] = {
+            "reason": TOO_FEW_PLACED_POINTS_REASON,
+            "message": TOO_FEW_PLACED_POINTS_MESSAGE,
+        }
+    elif required_missing:
+        from ..training.mask_tail_keypoints import (
+            declared_layout,
+            layout_required_placed_points,
+        )
+
+        result["not_usable_notice"] = {
+            "reason": REQUIRED_POINT_NOT_PLACED_REASON,
+            "message": required_point_not_placed_message(
+                required_missing,
+                layout_required_placed_points(declared_layout(session.refined.attrs)),
+            ),
+        }
+    elif box_under_floor is not None:
+        result["not_usable_notice"] = {
+            "reason": PLACED_POINTS_TOO_CLOSE_REASON,
+            "message": placed_points_too_close_message(*box_under_floor),
+        }
+    return result
 
 
 def _nan_like_row(arr: Optional[zarr.Array], roi_idx: int) -> object:

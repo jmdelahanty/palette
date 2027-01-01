@@ -37,7 +37,11 @@ from fisheye.shared.eye_geometry_run_contract import (
     validate_eye_geometry_run,
     validate_eye_geometry_run_authority,
 )
-from fisheye.shared.mask_geometry import DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1
+from fisheye.shared.mask_geometry import (
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1,
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2,
+    STORED_POINT_CONVENTION_KEY,
+)
 from fisheye.shared.zarr_run_completion import RUN_COMPLETION_STATUS_ATTR
 from tests.unit.fisheye import eye_geometry_run_fixture as fixture_module
 from tests.unit.fisheye.eye_geometry_run_fixture import (
@@ -452,6 +456,26 @@ def test_unregistered_recipe_id(fx) -> None:
     identity["recipe"]["recipe_id"] = "darkness_weighted_second_moments_in_refined_mask_v0"
     _restamp_identity(fx, identity)
     assert "recipe_unregistered" in _codes(fx)
+
+
+def test_v1_recipe_relabelled_as_v2_is_refused(fx) -> None:
+    """A raster-index (v1) record cannot be sealed under the v2 id, nor v2's id
+    and digest with the ruler declaration removed from its record."""
+
+    v2 = DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2
+    identity = _identity(fx)
+    identity["recipe"]["recipe_id"] = v2.recipe_id
+    _restamp_identity(fx, identity)
+    codes = _codes(fx)
+    assert {"recipe_digest_mismatch", "recipe_record_mismatch"} <= codes
+
+    identity = _identity(fx)
+    record = v2.record()
+    del record[STORED_POINT_CONVENTION_KEY]
+    identity["recipe"] = {"recipe_id": v2.recipe_id, "recipe_sha256": v2.digest, "record": record}
+    _restamp_identity(fx, identity)
+    codes = _codes(fx)
+    assert {"recipe_digest_mismatch", "recipe_record_mismatch"} <= codes
 
 
 def test_wrong_refined_binding(fx) -> None:

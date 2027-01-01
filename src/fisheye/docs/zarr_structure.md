@@ -24,7 +24,7 @@ scripts/py -m fisheye.utils.check_import_profile /path/to/archive.zarr
 | Profile | Active writer authority | Required bootstrap surface | Allowed omissions | Frame universe |
 | --- | --- | --- | --- | --- |
 | `metadata_only_analysis` | `fisheye.utils.import_recording_analysis` (`ensure_analysis_archive` plus acquisition-metadata publication) | `raw_video/`; canonical source-video locator; `import_method`, `import_stage`, positive `total_frames`, and positive `fps` across root/`raw_video` attrs | All frame arrays, acquisition clock when no camera clock source exists, and all unexecuted stage/run families | Acquisition video frames described by `source_video_metadata`; no stored-frame row domain exists until a later artifact creates one |
-| `sampled_training_pynvvc_luma` | `fisheye.utils.publish_sampled_training_base` (using the low-level PyNvVC constructor only on local scratch) | `raw_video/images_full`, `raw_video/original_frame_indices`; source-video locator; PyNvVC import/decode/pixel-contract attrs; positive source frame count; a frame step, or `frame_selection = "explicit_frame_list"` when the frames came from a list | Downsampled pixels, acquisition clock when no camera clock source exists, stimulus runs, and all later analysis families | Stored row `i` maps to acquisition frame `original_frame_indices[i]`; stored row count is not the acquisition frame count |
+| `sampled_training_pynvvc_luma` | `fisheye.utils.publish_sampled_training_base` (using the low-level PyNvVC constructor only on local scratch) | `raw_video/images_full`, `raw_video/original_frame_indices`; source-video locator; PyNvVC import/decode/pixel-contract attrs; positive source frame count; a frame step, or `frame_selection = "explicit_frame_list"` when the frames came from a list; `decode_mode_requested`, `decode_mode_effective` and `exact_seek_decode` on `raw_video` only when the frames were decoded by exact seek (a sequentially decoded base declares none of them; `decode_backend` and `import_method` are the same either way) | Downsampled pixels, acquisition clock when no camera clock source exists, stimulus runs, and all later analysis families | Stored row `i` maps to acquisition frame `original_frame_indices[i]`; stored row count is not the acquisition frame count |
 | `legacy_decord_training_or_full` | None; historical read compatibility only | Classified from historical attrs and stored pixel arrays | No new writes, extensions, or backfills are supported | Interpret only through the persisted historical frame mapping/attrs; regenerate with PyNvVC for a new canonical artifact |
 
 The classifier reports two different severities:
@@ -2103,6 +2103,32 @@ This table stores the peak-finding metadata used to create each event:
 The first peak-event implementation supports
 `peak_event_boundary_mode="relative_prominence_width"` and
 `shape_split_policy="none"`. Valley-depth splitting remains future work.
+
+`detection_method="megabouts_trajectory"` runs hold bouts segmented by
+Megabouts' own trajectory preprocessing and segmentation under a named
+recipe (`fisheye.analysis.bout_segmentation_recipes`). They use the same
+compact tables, with these differences:
+
+- Each of the five speed levels holds the same Megabouts intervals; a level
+  supplies only its own speed metrics.
+- There is no speed peak: `bouts.peak_frame` is `-1` and `bouts.peak_time_s`
+  is NaN on every row, and `peak_events` is empty. Consumers that take an
+  event time from `peak_frame` must not be given such a run.
+- Additional arrays: `signals/megabouts_kinematic_activity` (Megabouts'
+  detection signal at every track row, arbitrary units) and
+  `megabouts_segments/{bout_id, onset_frame, peak_frame, offset_frame,
+  peak_kinematic_activity, touches_no_tracking, touches_untracked_input}`.
+  `megabouts_segments/peak_frame` is the acquisition frame of the activity
+  peak each bout was grown from.
+- Run attributes: `bout_segmentation_recipe` (`recipe_id`, `recipe_sha256`,
+  the whole recipe record, which names the Megabouts version and a digest of
+  its source files), `megabouts_execution` (the package that ran, with
+  per-file hashes), `megabouts_trajectory_source` and
+  `megabouts_segmentation_summary`.
+- Such a run is always `stage_selector_eligible=false` and is never named by
+  `latest` or `latest_complete`. List runs with
+  `swim_bout_io.list_swim_bout_run_versions`; read one by its exact name with
+  `swim_bout_io.load_exact_selector_ineligible_swim_bout_tables`.
 
 Frame boundary fields (`start_frame`, `end_frame`, `core_start_frame`,
 `core_end_frame`) are authoritative for row alignment and array slicing.

@@ -239,8 +239,49 @@ def _optional_bundles() -> dict[str, dict[str, ColumnSpec]]:
                 fill="every row stores an authoritative acquisition-frame index",
                 null="negative frame indices are forbidden",
             )
-        }
+        },
+        # Written only by the megabouts_trajectory_segmentation recipe family.
+        "megabouts_trajectory_segmentation": _megabouts_trajectory_specs(),
     }
+
+
+def _megabouts_trajectory_specs() -> dict[str, ColumnSpec]:
+    segment_fill = "one row per stored Megabouts segment, in bout_id order"
+    specs = {
+        "signals/megabouts_kinematic_activity": ColumnSpec(
+            path="signals/megabouts_kinematic_activity",
+            dtype=np.dtype("float32").str,
+            axes=("frame",),
+            units="megabouts_arbitrary_units",
+            access=AccessPattern.WINDOWED,
+            fill="Megabouts kinematic activity sampled at every track row",
+            null="no null sentinel; the activity is finite at every row",
+        )
+    }
+    for name, dtype, units, null in (
+        ("bout_id", "int32", None, "no null sentinel"),
+        ("onset_frame", "int64", "acquisition_frame_index", "no null sentinel"),
+        ("peak_frame", "int64", "acquisition_frame_index", "no null sentinel"),
+        ("offset_frame", "int64", "acquisition_frame_index", "no null sentinel"),
+        (
+            "peak_kinematic_activity",
+            "float64",
+            "megabouts_arbitrary_units",
+            "no null sentinel",
+        ),
+        ("touches_no_tracking", "bool", None, "no null sentinel"),
+        ("touches_untracked_input", "bool", None, "no null sentinel"),
+    ):
+        path = f"megabouts_segments/{name}"
+        specs[path] = ColumnSpec(
+            path=path,
+            dtype=np.dtype(dtype).str,
+            units=units,
+            access=AccessPattern.INDEXED,
+            fill=segment_fill,
+            null=null,
+        )
+    return specs
 
 
 def build_swim_bout_array_declarations(
