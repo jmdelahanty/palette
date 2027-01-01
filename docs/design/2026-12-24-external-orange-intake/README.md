@@ -561,7 +561,7 @@ Known limits, unchanged: the test that no module outside `fisheye.intake` names 
 **What the real import needs, in order.** None of these is done by merging this change:
 
 1. Steps 3, 4a and 4b, the proof module and this change are on main.
-2. Migration 088 is applied to the lab's registry by the registry owner, on Jeremy's word.
+2. Migration 088 is applied to the lab's registry by the registry owner, on Jeremy's word. The recording-finding skill's line that keeps an external recording out of "what still needs processing" (PR #722) merges after that, because its query names a column the registry has only from schema 88, and before the import.
 3. A commit-pinned deployment of that main commit is made for this one job (`scripts/deploy_palette_cluster_worktree.sh`). The intake cron is not re-pinned for it: the external import is run by hand and the cron never calls it. This corrects step 4's sentence that live intake needs a re-pin.
 4. `import-external` is run on the sample with the lab's store as the store root, then `register-external` on the store it wrote. The import reads the 794 GB video in full once (about 25 minutes, from one measured 4 GiB slice) and moves the two files by hard link: they leave the delivered folder.
 
