@@ -72,7 +72,8 @@ Verbs:
     refusal or failure reports ``failed_step``, ``recording_state``,
     ``run_name_in_recording``, ``recording_tombstone`` (found by inspecting
     the recording after the failure; a run at the name is this job's only if
-    its manifest payload digest equals this job's staging run's) and
+    its manifest payload digest equals the one this job's own compute step
+    sealed, never one read back from a staging store) and
     ``staging_store_exists``.
 
     Outcomes of materialize, one per line:
@@ -2302,24 +2303,6 @@ def _quality_run_attributes(recording: Path, run_name: str) -> dict[str, Any] | 
         return None
 
 
-def _staging_run_payload_digest(
-    staging_store: Path | None, run_name: object
-) -> str | None:
-    """This job's computed manifest payload digest, from its staging store."""
-
-    if staging_store is None or not isinstance(run_name, str):
-        return None
-    document_path = staging_store / QUALITY_FAMILY / run_name / "zarr.json"
-    try:
-        manifest = json.loads(document_path.read_text("utf-8"))["attributes"][
-            SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE
-        ]
-        digest = manifest.get("payload_digest")
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return None
-    return digest if isinstance(digest, str) and digest else None
-
-
 def _tombstone_path(attributes: Mapping[str, Any]) -> str | None:
     tombstone = attributes.get(ATOMIC_PUBLICATION_TOMBSTONE_ATTR)
     if not isinstance(tombstone, Mapping):
@@ -2350,8 +2333,10 @@ def inspect_materialize_recording_state(
       invocation refused before writing.  Use a new name.
     - ``run_name_taken_by_another_writer``: present, not present before (or
       not checkable then), and not this job's run: its manifest payload
-      digest differs from this job's staging run (``own_payload_digest``;
-      unique per computation) or this job has no staging run, or its
+      digest differs from the one this job's own compute step sealed
+      (``own_payload_digest``; unique per computation) or this job has no
+      sealed staging run (its compute step did not return; a staging store
+      at the destination may then be another job's), or its
       publication owner differs from the one this job's import stamped
       (``own_publication_owner``, when known).  Use a new name; this job's
       result is only in its staging store.
@@ -2468,6 +2453,11 @@ def materialize_refined_member_quality(
     present_before = _name_presence_or_none(analysis_zarr, output_run)
     step = "plan"
     staging_store: Path | None = None
+    # This job's sealed run: set only once this job's own compute step has
+    # returned.  A staging store at the destination before then may be
+    # another job's (a shared --staging-root), so ownership is never read
+    # back from disk.
+    own_payload_digest: str | None = None
     durations: dict[str, float] = {}
     published: dict[str, Any] = {}
     try:
@@ -2538,6 +2528,9 @@ def materialize_refined_member_quality(
         durations["plan"] = time.perf_counter() - started
         step = "compute"
         applied = _apply_planned_quality(plan, started=time.perf_counter())
+        sealed_digest = applied["manifest"].get("payload_digest")
+        if isinstance(sealed_digest, str) and sealed_digest:
+            own_payload_digest = sealed_digest
         durations["compute"] = applied["durations_seconds"]["total"]
         common = dict(
             analysis_zarr=plan.recording,
@@ -2590,7 +2583,7 @@ def materialize_refined_member_quality(
             quality_recipe=quality_recipe,
             quality_recipe_version=quality_recipe_version,
             present_before=present_before,
-            own_payload_digest=_staging_run_payload_digest(staging_store, output_run),
+            own_payload_digest=own_payload_digest,
             own_publication_owner=published.get("owner"),
         )
         raise RefinedMemberQualityMaterializeFailure(

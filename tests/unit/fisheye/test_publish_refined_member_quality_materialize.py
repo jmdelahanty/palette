@@ -1629,10 +1629,6 @@ def test_compute_failure_while_another_job_publishes_reports_no_staging_run(
     _valid_in_both_views(plain)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="ownership is read from a staging store this job did not write",
-)
 def test_job_that_loses_a_shared_staging_root_does_not_claim_the_run(
     plain: dict[str, Any],
     capsys: pytest.CaptureFixture[str],
