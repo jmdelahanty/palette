@@ -154,3 +154,19 @@ forbidden_modules = [
 ]
 as_packages = false
 unmatched_ignore_imports_alerting = "error"
+
+[[tool.importlinter.contracts]]
+id = "external-intake-import-owner"
+name = "Only the intake package loads the external-recording importer"
+type = "forbidden"
+# The importer of a recording made with another Orange version writes intake
+# facts (docs/design/2026-12-24-external-orange-intake). It is reached through
+# fisheye.intake and its command line, and through nothing else.
+source_modules = ["fisheye.**"]
+forbidden_modules = ["fisheye.intake.external_import"]
+ignore_imports = [
+  "fisheye.intake -> fisheye.intake.external_import",
+  "fisheye.intake.__main__ -> fisheye.intake.external_import",
+]
+as_packages = false
+unmatched_ignore_imports_alerting = "error"

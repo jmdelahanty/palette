@@ -152,7 +152,9 @@ def test_upgrade_from_086_leaves_rows_and_the_old_view_unchanged(tmp_path: Path)
     registry.conn.execute(f"DROP VIEW {BY_SKELETON_VIEW};")
     registry.conn.execute("ALTER TABLE keypoint_quality DROP COLUMN skeleton_id;")
     registry.conn.execute("ALTER TABLE keypoint_quality DROP COLUMN keypoint_count;")
-    registry.conn.execute("DELETE FROM schema_version WHERE version = 87;")
+    # Every migration from 87 on, so a later migration does not leave the
+    # registry looking current after the rewind.
+    registry.conn.execute("DELETE FROM schema_version WHERE version >= 87;")
     registry.conn.execute("PRAGMA user_version = 86;")
     registry.conn.commit()
     rows_before = [tuple(row) for row in registry.conn.execute(
