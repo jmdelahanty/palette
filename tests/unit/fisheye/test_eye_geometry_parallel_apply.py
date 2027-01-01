@@ -47,7 +47,13 @@ from fisheye.shared.eye_geometry_run_contract import (
     validate_eye_geometry_run,
 )
 from fisheye.shared.hybrid_crop_provider import HYBRID_CROP_RUN_SCHEMA_ID
-from fisheye.shared.mask_geometry import DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID
+from fisheye.shared.mask_geometry import (
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID,
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1,
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2,
+    DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID,
+    raster_index_points_to_pixel_edge,
+)
 from fisheye.shared.mask_store import open_mask_store
 from fisheye.shared.roi_pixel_contract import (
     SOURCE_PIXELS_HYBRID_ACQUISITION_FULL_FRAME,
@@ -366,6 +372,7 @@ def _produce(
     workers: int,
     factory: Any = SyntheticLumaFrameReader,
     gpu_compute_mode_probe: Any = None,
+    recipe_id: str = DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID,
     **reader_options: Any,
 ) -> tuple[dict[str, Any], Any]:
     resolved = _resolved(recording)
@@ -388,7 +395,7 @@ def _produce(
             pixel_provider=provider,
             # The test builds the verified pixel reader itself, as apply does.
             pixel_provider_record=contract.build_pixel_provider_record("verified_pixel_reader"),
-            recipe_id=DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID,
+            recipe_id=recipe_id,
             run_name=RUN_NAME,
             workers=workers,
             compute_rows=COMPUTE_ROWS,
@@ -708,6 +715,83 @@ def test_single_scope_recording_keeps_decode_serial_and_matches(tmp_path: Path) 
     assert _scientific(serial_root) == _scientific(parallel_root)
     for name, values in _arrays(serial_root).items():
         assert _arrays(parallel_root)[name].tobytes() == values.tobytes(), name
+
+
+# ---------------------------------------------------------------------------
+# Recipe v2 (pixel-edge centres) in every parallel mode
+# ---------------------------------------------------------------------------
+
+
+def _assert_v2_is_v1_with_pixel_edge_centres(
+    v1_arrays: dict[str, np.ndarray], v1_identity: dict[str, Any], v2_arrays: dict[str, np.ndarray], v2_identity: dict[str, Any]
+) -> None:
+    """Every array equal except the ellipse centres, which are exactly v1's on
+    the pixel-edge ruler; the identities differ only in the recipe."""
+
+    assert sorted(v2_arrays) == sorted(v1_arrays)
+    params = {f"components/{component}/ellipse_params" for component in contract.EYE_GEOMETRY_COMPONENT_ORDER}
+    assert params <= set(v1_arrays)
+    for name, values in v1_arrays.items():
+        if name not in params:
+            assert v2_arrays[name].dtype == values.dtype and v2_arrays[name].tobytes() == values.tobytes(), name
+            continue
+        left, right = values, v2_arrays[name]
+        assert right.dtype == left.dtype and right.shape == left.shape, name
+        assert right[:, 2:].tobytes() == left[:, 2:].tobytes(), name
+        finite = np.isfinite(left[:, 0])
+        assert finite.sum() > left.shape[0] // 2, name
+        assert np.array_equal(finite, np.isfinite(right[:, 0])), name
+        # Workers measuring with v1 would leave these equal to v1's centres.
+        assert not np.array_equal(right[finite, :2], left[finite, :2]), name
+        np.testing.assert_array_equal(right[finite, :2], raster_index_points_to_pixel_edge(left[finite, :2]))
+    assert v1_identity["recipe"]["recipe_id"] == DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID
+    assert v1_identity["recipe"]["recipe_sha256"] == DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V1.digest
+    assert v2_identity["recipe"]["recipe_id"] == DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID
+    assert v2_identity["recipe"]["recipe_sha256"] == DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2.digest
+    assert {k: v for k, v in v2_identity.items() if k != "recipe"} == {
+        k: v for k, v in v1_identity.items() if k != "recipe"
+    }
+
+
+@pytest.mark.parametrize(
+    ("clip_rows", "supplemental_rows", "workers", "mode"),
+    [
+        (CLIP_ROWS, (390, 1100), 3, "digest_scope_workers"),
+        ((600,), (17,), 2, "driver_reads_workers_measure"),
+    ],
+    ids=["digest_scope_workers", "driver_reads_workers_measure"],
+)
+def test_v2_parallel_run_is_the_serial_v2_run_and_v1_with_pixel_edge_centres(
+    tmp_path: Path, clip_rows: tuple[int, ...], supplemental_rows: tuple[int, ...], workers: int, mode: str
+) -> None:
+    """Workers must measure with the run's recipe: a v2 run in a parallel mode
+    is byte-identical to the serial v2 run, and its centres are the v1 run's
+    on the pixel-edge ruler (a worker measuring v1 would store raster centres
+    under the v2 label)."""
+
+    recording = build_clipped_recording(tmp_path, clip_rows=clip_rows, supplemental_rows=supplemental_rows)
+    source_root = zarr.open_group(str(recording.path), mode="r", use_consolidated=False)
+    runs: dict[str, tuple[dict[str, np.ndarray], Any, Any]] = {}
+    for label, recipe_id, run_workers in (
+        ("v1_serial", DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_ID, 1),
+        ("v2_serial", DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID, 1),
+        ("v2_parallel", DARKNESS_WEIGHTED_EYE_GEOMETRY_RECIPE_V2_ID, workers),
+    ):
+        summary, root = _produce(recording, tmp_path, f"{label}.zarr", workers=run_workers, recipe_id=recipe_id)
+        assert summary["pixel_read_mode"] == ("serial" if run_workers == 1 else mode), label
+        assert summary["candidate_status"] == "pixels_verified_candidate", label
+        assert validate_eye_geometry_run(root, RUN_NAME, source_root=source_root) == (), label
+        runs[label] = (_arrays(root), *_scientific(root))
+
+    serial_arrays, serial_identity, serial_status = runs["v2_serial"]
+    arrays, identity, status = runs["v2_parallel"]
+    assert sorted(arrays) == sorted(serial_arrays)
+    for name, values in serial_arrays.items():
+        assert arrays[name].dtype == values.dtype and arrays[name].tobytes() == values.tobytes(), name
+    assert identity == serial_identity and status == serial_status
+    v1_arrays, v1_identity, v1_status = runs["v1_serial"]
+    assert status == v1_status
+    _assert_v2_is_v1_with_pixel_edge_centres(v1_arrays, v1_identity, arrays, identity)
 
 
 # ---------------------------------------------------------------------------
