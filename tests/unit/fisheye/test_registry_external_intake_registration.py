@@ -1674,3 +1674,73 @@ def test_a_path_through_a_symbolic_link_inside_the_lab_store_is_outside_it(
         )
     assert caught.value.code == "external_recording_outside_the_lab_store"
     assert canonical_registry_under_tmp.read_bytes() == bytes_before
+
+
+def _change_keeping_size_time_and_mode(path: Path) -> None:
+    before = path.lstat()
+    data = bytearray(path.read_bytes())
+    data[0] ^= 0xFF
+    path.chmod(0o644)
+    path.write_bytes(bytes(data))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    path.chmod(before.st_mode & 0o777)
+
+
+def test_register_external_reads_every_file_in_full_before_a_first_registration(
+    tmp_path,
+) -> None:
+    """Found in review: an import whose last check failed leaves its receipt
+    in the store, and size and modification time alone registered it."""
+
+    recording = _imported(tmp_path)
+    video = Path(recording["recording_dir"]) / "cams" / f"Cam{SERIAL}.mp4"
+    _change_keeping_size_time_and_mode(video)
+    # Without a full read the changed store still verifies.
+    verify_external_recording_import(Path(recording["zarr_path"]))
+    registry_path = _registry_file(tmp_path)
+    bytes_before = registry_path.read_bytes()
+    with pytest.raises(IntakeRefused, match="every file read in full") as caught:
+        register_external([recording["zarr_path"]], writer=_writer(tmp_path, registry_path))
+    assert caught.value.code == "external_recording_fails_verification"
+    assert registry_path.read_bytes() == bytes_before
+    assert _backups(registry_path) == []
+
+
+def test_register_external_refuses_a_store_file_with_a_name_outside_the_store(
+    tmp_path,
+) -> None:
+    recording = _imported(tmp_path)
+    table = Path(recording["recording_dir"]) / "cams" / f"Cam{SERIAL}_meta.csv"
+    other_name = tmp_path / "a_name_outside_the_store.csv"
+    os.link(table, other_name)
+    registry_path = _registry_file(tmp_path)
+    bytes_before = registry_path.read_bytes()
+    with pytest.raises(IntakeRefused) as caught:
+        register_external([recording["zarr_path"]], writer=_writer(tmp_path, registry_path))
+    assert caught.value.code == "external_store_file_has_another_name"
+    assert caught.value.details == {"files": [f"cams/Cam{SERIAL}_meta.csv"]}
+    assert registry_path.read_bytes() == bytes_before
+
+    other_name.unlink()
+    document = register_external(
+        [recording["zarr_path"]], writer=_writer(tmp_path, registry_path)
+    )
+    assert document["status"] == "registered"
+
+
+def test_a_registered_recording_is_not_read_in_full_again(tmp_path, monkeypatch) -> None:
+    """The full read is made once, before the row exists. A second
+    ``register-external`` answers from the registry; a later change of a
+    file with its size, time and mode put back is not found by it."""
+
+    recording = _imported(tmp_path)
+    registry_path = _registry_file(tmp_path)
+    register_external([recording["zarr_path"]], writer=_writer(tmp_path, registry_path))
+    calls = []
+    verify = registration._require_finished_external_import
+    monkeypatch.setattr(
+        registration, "_require_finished_external_import",
+        lambda *args, **kwargs: calls.append(args) or verify(*args, **kwargs),
+    )
+    again = register_external([recording["zarr_path"]], writer=_writer(tmp_path, registry_path))
+    assert again["status"] == "already_registered" and calls == []

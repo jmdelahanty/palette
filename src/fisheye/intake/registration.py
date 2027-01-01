@@ -289,6 +289,42 @@ def _refuse_external_outside_the_lab_store(recording_dir: Path, registry: Path) 
         )
 
 
+def _require_finished_external_import(target: Path, recording_id: str) -> None:
+    """Every file of the store recording by checksum, each under one name."""
+
+    from fisheye.registry.recording_identity_authority import (
+        RecordingIdentityAuthorityError,
+        verify_external_recording_import,
+    )
+
+    try:
+        _claim, _receipt, recording_dir, record = verify_external_recording_import(
+            target, hash_files=True
+        )
+        named_twice = sorted(
+            item["relative_path"]
+            for item in record["files"].values()
+            if "relative_path" in item
+            and (Path(recording_dir) / item["relative_path"]).lstat().st_nlink != 1
+        )
+    except (RecordingIdentityAuthorityError, OSError, ValueError) as exc:
+        if _read_failure(exc) is not None:
+            raise RuntimeError(f"{target} could not be read: {exc}") from exc
+        raise IntakeRefused(
+            f"{target} does not verify with every file read in full: {exc}",
+            code="external_recording_fails_verification",
+        ) from exc
+    if named_twice:
+        raise IntakeRefused(
+            f"external recording {recording_id} has store files with another name "
+            f"outside the store ({', '.join(named_twice)}): its import did not retire "
+            "every source name, or a hard link was made since. Run import-external on "
+            "the source folder again to finish it, or remove the other name",
+            code="external_store_file_has_another_name",
+            details={"files": named_twice},
+        )
+
+
 def register_external(
     zarr_paths: Sequence[Path | str],
     *,
@@ -441,6 +477,18 @@ def register_external(
         rows = [bound(target, receipt, identity) for target, receipt, identity in imports]
         if all(row is not None for row in rows):
             return document("already_registered", rows)
+        # A recording the registry does not hold yet is read in full once
+        # before it is registered. The import's own last check can fail after
+        # its receipt is published (a file changed since the receipt, an
+        # attempt killed before the check, a copy on another filesystem), and
+        # the receipt then still stands in the store: size and modification
+        # time alone would register that recording. Every store file must
+        # also have one name by now: a second one is a source name the import
+        # did not retire, or a hard link made since, and the file could be
+        # changed through it.
+        for (target, _receipt, identity), row in zip(imports, rows):
+            if row is None:
+                _require_finished_external_import(target, identity.recording_id)
         try:
             with _gateway_environment(writer):
                 shadow_synchronize_recording_imports(
