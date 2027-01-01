@@ -192,6 +192,18 @@ Who calls it, as of 2026-12-25:
 - **The merged keypoint export** (source kind `legacy_crop_keypoints`) takes
   the excluded rows out of the rows its row gate selected, so they are in no
   array either.
+- **The mask task planner** (`fisheye.labeling.selection plan-masks`) puts
+  no excluded row into a labeling task, for a seeded run (from the seed's
+  reasons) and for a run that was never seeded (from the same exclusion),
+  and says so in each task's note.
+- **The keypoint-from-masks plan** (`native_mask_tail_review`) refuses such
+  rows, or keeps them unsupervised with `--keep-partially-supervised-rows`,
+  and names them as rows without a named pixel format, not as empty seed
+  rows.
+- **The training-data catalogue** keeps `mask_seed_validity_status` for what
+  was written on the run (a never-seeded run with excluded rows is
+  `not_from_a_seed`) and names the excluded rows in
+  `mask_seed_validity_reason`.
 
 Both exports say so in the set, once per source and only for a source that
 left rows out: root attribute
