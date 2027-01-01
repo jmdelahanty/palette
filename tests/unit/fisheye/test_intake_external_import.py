@@ -1527,6 +1527,33 @@ def test_the_store_the_environment_names_for_the_sealed_route_is_the_lab_store_t
     assert list(named.rglob("*")) == [named / "inside"] and not (tmp_path / "runs").exists()
 
 
+@pytest.mark.parametrize("through", ["environment", "built_in"])
+def test_a_lab_store_named_through_a_symbolic_link_is_still_the_lab_store(
+    tmp_path, monkeypatch, through
+) -> None:
+    """The store root given to the import holds no link, so a lab root that is
+    configured through one must be compared by where it leads."""
+
+    folder = _folder(tmp_path)
+    real = tmp_path / "real" / "recordings"
+    (real / "inside").mkdir(parents=True)
+    link = tmp_path / "configured_store"
+    link.symlink_to(real)
+    if through == "environment":
+        monkeypatch.setenv("PALETTE_RECORDINGS_ROOT", str(link))
+    else:
+        monkeypatch.setattr(delivery, "DEFAULT_DESTINATION_ROOT", link)
+    for store_root in (real, real / "inside"):
+        with pytest.raises(IntakeRefused) as caught:
+            import_external(folder, PROFILE, store_root=store_root, run_dir=tmp_path / "runs" / "x",
+                            probe_video=_probe(), measure_chroma=_neutral)
+        assert caught.value.code == "external_import_into_the_lab_store_not_approved"
+    assert list(real.rglob("*")) == [real / "inside"] and not (tmp_path / "runs").exists()
+    assert sorted(path.name for path in folder.iterdir()) == [
+        f"Cam{SERIAL}.mp4", f"Cam{SERIAL}_meta.csv",
+    ]
+
+
 def test_a_source_file_with_another_hard_link_is_refused(tmp_path) -> None:
     folder = _folder(tmp_path)
     os.link(folder / f"Cam{SERIAL}.mp4", tmp_path / "another_name.mp4")
