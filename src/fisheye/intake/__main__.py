@@ -102,6 +102,11 @@ def _terminate(signum, _frame):
     raise _Terminated(f"terminated by signal {signum}")
 
 
+# Named here for --help only, so the parser needs nothing from the inspection's
+# modules; a test keeps this list equal to the profiles that exist.
+_KNOWN_PRODUCER_PROFILES = ("orange_rob_minimal_v1",)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m fisheye.intake", description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -160,12 +165,17 @@ def _parser() -> argparse.ArgumentParser:
     sub = commands.add_parser(
         "inspect-external",
         help="Print what Palette would record about a recording made with another "
-             "Orange version. Reads only; writes nothing.",
+             "Orange version. Reads only; writes nothing in the inspected folder.",
+        description="Print what Palette would record about a recording made with another "
+                    "Orange version, and whether the folder fits the chosen producer profile. "
+                    "Reads only; writes nothing in the inspected folder. A fit is not an "
+                    "admission: nothing is imported or registered.",
     )
     sub.add_argument("source_dir", type=Path, help="The folder that holds the camera files.")
     sub.add_argument("--producer-profile", required=True,
-                     help="Which Orange version wrote the folder. There is no default; an "
-                          "unknown name is refused with the known ones listed.")
+                     help="Which Orange version wrote the folder. There is no default. "
+                          f"Known: {', '.join(_KNOWN_PRODUCER_PROFILES)}. An unknown name is "
+                          "refused.")
     sub.add_argument("--hash-video", action="store_true",
                      help="Also measure each video's checksum (reads every video once).")
     sub.add_argument("--json", action="store_true", help="Accepted for symmetry; output is always JSON.")

@@ -379,10 +379,11 @@ def test_listing_takes_only_the_usable_rows(saver, tmp_path):
 # --- every other skeleton keeps the earlier rule ---------------------------------
 
 
-def _other_run(tmp_path, keypoint_count, *, labels=None, schema=None, points=None):
-    """A training-store run of another skeleton that takes marks (the earlier rule's fixture)."""
+def _other_run(tmp_path, keypoint_count, *, labels=None, schema=None, points=None,
+               archive_name=marked_rule.TRAINING_STORE):
+    """A run of another skeleton that takes marks (the earlier rule's fixture); a training store by default."""
     store, runtime = _checkpoint_runtime(
-        tmp_path, keypoint_count=keypoint_count, archive_name=marked_rule.TRAINING_STORE
+        tmp_path, keypoint_count=keypoint_count, archive_name=archive_name
     )
     session = runtime.review_session
     _add_origin_arrays(session.refined, 4, keypoint_count, codes=marked_rule.CODES)
@@ -482,3 +483,58 @@ def test_the_same_run_declared_as_the_15_point_layout_follows_its_rules(tmp_path
     close[0], close[3] = [5.0, 5.0], [6.0, 6.0]
     usable, reason, notice = _saved_other(tmp_path / "close", 15, others, close, **kwargs)
     assert usable is False and notice["reason"] == "placed_points_too_close_together"
+
+
+def test_the_15_point_rules_do_not_apply_outside_a_training_store(tmp_path):
+    """The same declared 15-point run in a store that is not a training store.
+
+    The marked-row rules of the layout decide usable training rows. In any
+    other store a save is decided as it was before them: the two new reasons
+    are never given, whichever points are marked.
+    """
+
+    kwargs = {"labels": LABELS_15, "schema": NO_FINS_SCHEMA_NAME,
+              "archive_name": marked_rule.ANALYSIS_STORE}
+    points = _small_points(15)
+    others = [i for i in range(15) if i not in (0, 3)]
+    close = [list(point) for point in points]
+    close[0], close[3] = [5.0, 5.0], [6.0, 6.0]
+    for name, marks, sent in (
+        ("swim bladder marked", [0], points),
+        ("tail base marked", [3], points),
+        ("two placed points one pixel apart", others, close),
+    ):
+        analysis = _saved_other(tmp_path / ("a_" + name.replace(" ", "_")), 15, marks, sent, **kwargs)
+        usable, reason, notice = analysis
+        assert not RULE_TAGS & set(reason.split("|")), (name, reason)
+        assert notice is None or notice["reason"] not in RULE_TAGS, (name, notice)
+        # The same save without the declared layout gives the same answer in this store.
+        plain = _saved_other(
+            tmp_path / ("p_" + name.replace(" ", "_")), 15, marks, sent,
+            labels=LABELS_15, archive_name=marked_rule.ANALYSIS_STORE,
+        )
+        assert analysis == plain, name
+    # The contrast: in a training store the first of these saves is not usable.
+    usable, reason, notice = _saved_other(
+        tmp_path / "training", 15, [0], points, labels=LABELS_15, schema=NO_FINS_SCHEMA_NAME
+    )
+    assert usable is False and notice["reason"] == "required_point_not_placed"
+
+
+def test_the_task_notes_say_what_to_do_when_the_tail_base_is_outside_the_crop():
+    """Both generators of 15-point tasks tell the labeler the one case the rule leaves open."""
+
+    import inspect
+
+    from fisheye.training import native_mask_tail_review, recover_merged_subject_masks
+
+    sentence = (
+        "If the tail base is outside the crop, the row cannot be used: mark the tail points "
+        "not visible with V and go on to the next crop."
+    )
+    for module in (native_mask_tail_review, recover_merged_subject_masks):
+        source = inspect.getsource(module)
+        assert source.count(sentence) == 1, module.__name__
+        assert (
+            "The swim bladder and the tail base must be placed for a row to be usable. " + sentence
+        ) in source, module.__name__
