@@ -227,6 +227,9 @@ def iter_applied_versions(
                     "receipt_checkpoint_count": len(entries), "apply_event_checkpoint_count": event_count,
                     "receipt_completeness": completeness,
                 }
+                payload = entry.get("payload")
+                if entry.get("workflow_kind") == MASK_KIND and isinstance(payload, Mapping) and payload.get("marked_absent") is True:
+                    version["marked_absent"] = True  # the labeler marked the part absent (web_mask_absent)
                 if with_labels:
                     version["labels"] = labels
                 yield version
@@ -310,7 +313,7 @@ def label_history(
                     "version", "apply_id", "applied_at_utc", "user", "task_id", "checkpoint_id",
                     "edit_revision_before", "edit_revision_after", "operation", "label_sha256", "base_sha256",
                     "chain", "receipt_completeness",
-                )}
+                )} | ({"marked_absent": True} if version.get("marked_absent") else {})
                 for version in versions
             ],
         })
@@ -517,7 +520,7 @@ def render_text(report: Mapping[str, Any]) -> str:
             lines.append(
                 f"    v{version['version']}  {version['applied_at_utc']}  Apply {version['apply_id']}  "
                 f"by {version['user']}  rev {version['edit_revision_before']}->{version['edit_revision_after']}  "
-                f"{version['chain']}"
+                f"{version['chain']}" + ("  marked absent" if version.get("marked_absent") else "")
             )
     for title in ("warnings", "limits"):
         if report[title]:

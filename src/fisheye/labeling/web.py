@@ -318,7 +318,7 @@ from .web_session_renderers import (
     _video_detect_session_html,
 )
 from .web_wsgi_adapter import handle_with_flask_if_claimed
-from . import web_mask_tail_border as tail_border
+from . import web_mask_absent as mask_absent, web_mask_tail_border as tail_border
 from .template_assets import read_labeling_asset, render_labeling_template
 from .web_responses import (
     _decode_uint8_payload,
@@ -2504,7 +2504,7 @@ def _make_handler(state: ServerState):
                             "schema": "palette.web_labeling_subject_mask_checkpoint_payload.v1",
                             "payload_kind": "dense_roi_replacement_mask",
                             "mask": _raw_array_payload(edited_mask),
-                            **tail_border.checkpoint_fields(tail_border_action, edited_mask),
+                            **tail_border.checkpoint_fields(tail_border_action, edited_mask), **mask_absent.save_fields(runtime, edited_mask, body.get("marked_absent")),
                         },
                         metadata={
                             "schema": "palette.web_labeling_subject_mask_checkpoint_metadata.v1",
@@ -2775,7 +2775,7 @@ def _make_handler(state: ServerState):
                                             update_mode="browser_session_apply",
                                             update_method="palette_web_labeling_session_apply_v1",
                                             update_reason="web_labeling_subject_mask_session_apply",
-                                            compute_workers=compute_workers,
+                                            compute_workers=compute_workers, marked_absent=plan.marked_absent,
                                         )
                                     if committed_checkpoint_ids:
                                         # Finalize this apply's already-committed write; pixels,
@@ -4305,11 +4305,7 @@ def _make_handler(state: ServerState):
                         self._write_json(
                             _format_error(
                                 str(review_completion_guard.get("not_ready_reason") or "component_review_pending"),
-                                details=(
-                                    "Retry pending subject-mask Apply effects before completing this task."
-                                    if review_completion_guard.get("not_ready_reason") == "pending_apply_effects"
-                                    else "Set component review status before completing this subject-mask task."
-                                ),
+                                details=mask_absent.guard_details(review_completion_guard),
                                 status=HTTPStatus.CONFLICT,
                                 extra={
                                     **_task_completion_failure_metadata(
@@ -4656,11 +4652,7 @@ def _make_handler(state: ServerState):
                         self._write_json(
                             _format_error(
                                 str(review_completion_guard.get("not_ready_reason") or "component_review_pending"),
-                                details=(
-                                    "Retry pending subject-mask Apply effects before completing this task."
-                                    if review_completion_guard.get("not_ready_reason") == "pending_apply_effects"
-                                    else "Set component review status before completing this subject-mask task."
-                                ),
+                                details=mask_absent.guard_details(review_completion_guard),
                                 status=HTTPStatus.CONFLICT,
                                 extra={
                                     **_task_completion_failure_metadata(

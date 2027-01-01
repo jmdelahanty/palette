@@ -17,6 +17,7 @@ import numpy as np
 
 from fisheye.shared.zarr.manifest_digest import canonical_json_sha256
 
+from . import web_mask_absent as mask_absent
 from .partial_task_review import runtime_task_review_scope
 from .web_responses import _decode_uint8_payload, _raw_array_payload
 from .web_subject_mask_apply_effects import apply_effects_status
@@ -1082,12 +1083,16 @@ def _subject_mask_component_completion_guard(
     if deferred is not None:
         review_state = str(deferred.get("state") or review_state)
     effects_block = bool(pending_effect_count) and not background
-    ready = review_state in SUBJECT_MASK_COMPLETABLE_REVIEW_STATES and not effects_block
+    # A row that is neither seeded, drawn nor marked absent blocks completion.
+    absent_block = None if effects_block else mask_absent.completion_block(runtime)
+    ready = review_state in SUBJECT_MASK_COMPLETABLE_REVIEW_STATES and not effects_block and absent_block is None
     not_ready_reason = (
         "pending_apply_effects" if effects_block
+        else absent_block["not_ready_reason"] if absent_block
         else "component_review_pending" if not ready else ""
     )
     return {
+        **({key: absent_block[key] for key in ("unlabelled_row_count", "unlabelled_rows")} if absent_block else {}),
         "ready": ready,
         "component_name": runtime.component_name,
         "component_review_state": review_state,
@@ -1097,6 +1102,7 @@ def _subject_mask_component_completion_guard(
         "review_state_deferred": deferred is not None,
         "required_action": (
             "retry_pending_apply_effects" if effects_block
+            else absent_block["required_action"] if absent_block
             else "set_component_review_status_before_completing_task" if not ready else ""
         ),
     }
@@ -1287,6 +1293,7 @@ def _subject_mask_current_payload(
     roi_image = np.asarray(runtime.roi_images[roi_idx], dtype=np.uint8)
     mask = (np.asarray(runtime.refined.group["masks_roi"][roi_idx, runtime.comp_idx], dtype=np.uint8) > 0).astype(np.uint8)
     session_checkpoint: dict[str, object] | None = None
+    checkpoint = None
     if store is not None:
         checkpoint = store.get_session_checkpoint(
             task_id=runtime.task_id,
@@ -1346,5 +1353,6 @@ def _subject_mask_current_payload(
         "mask_area_px": int(mask.sum()),
         "session_checkpoint": session_checkpoint,
         "tail_crop_border": tail_border,
+        "absent_mark": mask_absent.row_status(runtime, roi_idx=roi_idx, checkpoint=checkpoint),
         "state": _subject_mask_runtime_state(runtime, store=store),
     }
