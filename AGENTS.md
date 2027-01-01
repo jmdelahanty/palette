@@ -73,16 +73,26 @@
   run: the static checks, the guard tests and the tests related to the changed
   files. A green `ci-fast` is evidence only that the change is ready for
   review.
+- For admission into a merge-queue batch branch, the required CI check for a
+  change is a green `ci-fast` on the pull request's head: that is the
+  admission evidence. Building a batch is not itself merging or integrating
+  into `main`. The batch branch is the merge candidate, and its full green
+  run is the merge evidence for every member.
 - Merge evidence is the full run, all 16 test shards and every other job
   ending in a green `ci-required`, on the exact merge candidate that contains
   the change: the merge queue's batch branch, or the pull request itself when
   it ran in full mode. The shards a fast run skips are intentionally
   inapplicable to that run by this contract, and they are unrun evidence for
   merging; `ci-required` fails in a fast run to say so.
-- Nothing is merged, integrated, fast-forwarded into the shared checkout,
-  activated or called merge-ready without the full green run on the combined
-  commit. When a batch fails, the failing member is removed and the batch is
-  rebuilt.
+- Nothing is merged or integrated into `main`, fast-forwarded into the shared
+  checkout, activated or called merge-ready without the full green run on the
+  combined commit. When a batch fails, the failing member is removed and the
+  batch is rebuilt.
+- Wherever this file says to wait for green required CI, or that the required
+  CI is green (the live-server deployment tiers, commit-pinned experimental
+  deployments), it means the full run: on the batch branch that contains the
+  change, or on the pull request after the `ci-full` label. A green `ci-fast`
+  does not satisfy it.
 - To get a full run on one pull request, add the `ci-full` label and push or
   re-run all jobs. A pull request that changes CI or test infrastructure runs
   in full mode automatically.

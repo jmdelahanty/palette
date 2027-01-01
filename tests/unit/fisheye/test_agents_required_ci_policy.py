@@ -38,7 +38,18 @@ def test_required_ci_policy_separates_the_fast_run_from_merge_evidence() -> None
     assert "intentionally inapplicable to that run by this contract" in policy
     assert "they are unrun evidence for merging" in policy
     assert "`ci-required` fails in a fast run" in policy
+    assert "Nothing is merged or integrated into `main`" in policy
     assert "without the full green run on the combined commit" in policy
+    assert (
+        "For admission into a merge-queue batch branch, the required CI check "
+        "for a change is a green `ci-fast` on the pull request's head"
+    ) in policy
+    assert "Building a batch is not itself merging or integrating into `main`" in policy
+    assert "The batch branch is the merge candidate" in policy
+    assert "its full green run is the merge evidence for every member" in policy
+    assert "Wherever this file says to wait for green required CI" in policy
+    assert "it means the full run" in policy
+    assert "A green `ci-fast` does not satisfy it" in policy
     assert "the failing member is removed and the batch is rebuilt" in policy
     assert "add the `ci-full` label" in policy
 
