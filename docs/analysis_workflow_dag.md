@@ -568,6 +568,16 @@ failed`). The full outcome table is `MATERIALIZE_OUTCOMES` in
 `fisheye.cluster.subject_masks.publish_refined_member_quality`, printed by
 `materialize --help`.
 
+The report is the last line of the stream; Zarr warnings can be printed before
+it. Exit 2 with no JSON report at all is a malformed command line, which is a
+workflow defect and says nothing about the recording.
+
+Each attempt must have its own staging root. The wrapper's default scratch root
+is per job, so this holds unless two jobs are given the same `--scratch-root`
+and the same `--output-run subject_mask_quality=<run>`. In that case the later
+job can report `run_published` for a run the other job made; the recording
+itself is not harmed.
+
 A failed quality stage blocks eye angles and what reads them. The runner still
 executes the independent motion and tail branches of the same job.
 
