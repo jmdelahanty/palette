@@ -21,10 +21,33 @@ fast run with this line, so that nothing reads a fast run as a full one:
 
     ci-required: FAIL: fast run: this is not merge evidence; merge goes through a batch branch or the ci-full label
 
-A fast pull request therefore shows a red `ci-required` and 16 missing shard
-checks next to a green `ci-fast`. That is the expected picture. The `main`
-ruleset still requires `ci-required` and all 16 shards, so GitHub will not
-merge it.
+A fast pull request therefore shows, next to a green `ci-fast`:
+
+- a red `ci-required`;
+- no `non-gpu tests (shard 0)` to `(shard 15)` checks at all;
+- one skipped check with the literal template name
+  `non-gpu tests (shard ${{ matrix.shard }})`, which is how GitHub reports a
+  matrix job that was skipped as a whole.
+
+That is the expected picture. `ci-required` goes red as soon as the static
+checks finish, about five minutes before `ci-fast` does, so wait for
+`ci-fast` before reading the result. The `main` ruleset still requires
+`ci-required` and all 16 shards, so GitHub will not merge it.
+
+A green `ci-fast` is also what admits a pull request into a batch branch.
+
+## How long it takes
+
+| | Fast | Full |
+|---|---|---|
+| Measured, guards only (probe #727, docs-only change) | 9.5 min wall; `ci mode` 22 s; 3 parts of about 8 min each | |
+| Measured (#726's own run) | | 35.6 min wall |
+| Estimated from the duration baseline, 22 recent pull requests replayed | median 11.6 min, worst 19.1 min | |
+
+The estimates assume no waiting for runners, 142 s of setup per test job and
+part times from `scripts/ci_pytest_duration_baseline.json`. For the docs-only
+case they gave about 10 min against the 9.5 min measured. The guard tests are
+the floor: every fast run pays for them.
 
 ## How a change reaches main
 
@@ -81,9 +104,35 @@ list. `tests/unit/fisheye/test_ci_select_tests.py` fails when a test file that
 looks like a tree scan is not in it; add new ones by hand or with
 `scripts/py scripts/ci_select_tests.py guards --write`.
 
+Further rules, each for a case that was missed before it existed:
+
+- a changed test file also selects the test files that import from it;
+- a changed `__init__.py` selects the tests that import anything in its
+  package, and is not matched by its directory name as a word;
+- Python under `apps/`, `workflows/`, `tools/`, `playgrounds/` and the like is
+  indexed like source: tests that import it, or that name a script which
+  imports it, are selected;
+- a data file is also found by its bare stem in tests, because loaders build
+  `stem + ".json"`;
+- a renamed file counts under both its old and its new name;
+- nothing is assumed inert: a file under `playgrounds/`, `matlab/`,
+  `agents_todo/` or `meeting_artifacts/` selects the tests that refer to it
+  or to its folder, and only when nothing refers to it does it select none.
+
+### The known limit
+
 The selection follows imports one level. A test that reaches a changed module
 through two or more intermediate modules, and does not name it, is not in the
 fast run. The full run on the batch is what catches that.
+
+Measured on main at 40fe8b75d for the shared helper
+`src/fisheye/shared/subject_mask_seed_validity.py`: the fast run selects 65
+test files; 916 test files reach it through some chain of imports. The other
+851 run only in the full run. Following every level would select most of the
+suite for most changes, which is the full run again.
+
+The mode job builds its index once (about 17 s) and gives up after 240 s: a
+plan that is still being worked out then becomes a full run.
 
 To see what a change would select, without GitHub:
 
