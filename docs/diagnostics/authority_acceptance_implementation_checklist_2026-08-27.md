@@ -209,6 +209,27 @@ Primary tests:
 - `tests/unit/fisheye/test_selector_activation.py`
 - `tests/unit/fisheye/test_palette_run_verbs.py`
 
+### Swim-bout recipe selection (added 2026-12-25)
+
+A selection, not an authority, recorded here so it is not mistaken for a
+second authority mechanism. `analysis/swim_bout_runs` may carry
+`bout_segmentation_recipe_selection`, a map from a bout-segmentation recipe
+id to that recipe's current run (`fisheye.analysis.swim_bout_recipe_selection`,
+schema `palette.swim_bout_recipe_selection` v1; layout in
+`src/fisheye/docs/zarr_structure.md`).
+
+- [x] It claims no review and names only complete, selector-ineligible runs;
+      `latest`, `latest_complete` and `authoritative_run` keep naming the
+      default run and are never written by it.
+- [x] Its resolver is strict: an explicit recipe never falls back to the
+      default run, and the selected run is re-checked against the registered
+      recipe at every read.
+- [x] It is not part of any `selection_snapshot` or source-binding digest.
+- [ ] If a recipe's run ever needs review or acceptance, that is a new
+      acceptance claim and goes through Phases 1 to 3; it must not be added to
+      this map.
+- [ ] Registry run-inventory projection of the map (Phase 7) is not done.
+
 ## Phase 4 — Detection convergence
 
 - [ ] Preserve canonical raw detection activation without human review:
