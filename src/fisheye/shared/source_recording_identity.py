@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 from typing import Any, Mapping
 import unicodedata
 
@@ -27,6 +28,18 @@ SOURCE_RECORDING_IDENTITY_CLAIM_SOURCE_ROLES = (
     "recording_manifest",
     "zarr_root_direct_metadata",
 )
+# A recording made with another Orange version carries no acquisition session
+# id. Intake mints one for each camera from that camera's serial and the
+# sha256 of its frame table, under this profile, and the identity states it in
+# one optional block (design: docs/design/2026-12-24-external-orange-intake,
+# section 4). The block is absent for every recording whose producer supplied
+# its session id, and then nothing below changes a byte of what is written.
+SESSION_ID_MINTING_PROFILE = (
+    "palette.external_session_id.camera_serial_frame_table_sha256.v1"
+)
+SESSION_ID_MINTING_ATTR = "session_id_minting"
+SESSION_ID_MINTING_KEYS = ("profile", "camera_serial", "frame_table_sha256")
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 MAX_RECORDING_MANIFEST_BYTES = 4 * 1024 * 1024
 # A Zarr v3 root ``zarr.json`` holds the root attributes and, once the store
 # is consolidated, the metadata of every array of every run. It therefore
@@ -148,6 +161,71 @@ def recording_id_from_session_camera(
     return f"source_recording_{canonical_json_sha256(document)}"
 
 
+def minted_session_id(*, camera_serial: Any, frame_table_sha256: Any) -> str:
+    """Mint the session id of one camera of a recording that carries none.
+
+    The same camera serial and frame-table bytes always give the same id, and
+    a different frame table gives another: the table's nanosecond camera
+    timestamps make two recordings' tables differ.
+    """
+
+    document = {
+        "schema_id": SESSION_ID_MINTING_PROFILE,
+        "camera_serial": _require_exact_text(camera_serial, field="camera_serial"),
+        "frame_table_sha256": _require_sha256_hex(
+            frame_table_sha256, field="frame_table_sha256"
+        ),
+    }
+    return f"external_session_{canonical_json_sha256(document)}"
+
+
+def _require_sha256_hex(value: Any, *, field: str) -> str:
+    if type(value) is not str or _SHA256_HEX.fullmatch(value) is None:
+        raise SourceRecordingIdentityError(
+            f"{field} must be 64 lowercase hexadecimal characters"
+        )
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class SessionIdMinting:
+    """What a minted session id was minted from, and under which profile."""
+
+    profile: str
+    camera_serial: str
+    frame_table_sha256: str
+
+    @classmethod
+    def from_mapping(cls, value: Any) -> "SessionIdMinting":
+        if type(value) is not dict or set(value) != set(SESSION_ID_MINTING_KEYS):
+            raise SourceRecordingIdentityError(
+                f"{SESSION_ID_MINTING_ATTR} must hold exactly "
+                f"{', '.join(SESSION_ID_MINTING_KEYS)}"
+            )
+        if value["profile"] != SESSION_ID_MINTING_PROFILE:
+            raise SourceRecordingIdentityError(
+                f"{SESSION_ID_MINTING_ATTR}.profile is unsupported"
+            )
+        return cls(
+            profile=value["profile"],
+            camera_serial=_require_exact_text(
+                value["camera_serial"],
+                field=f"{SESSION_ID_MINTING_ATTR}.camera_serial",
+            ),
+            frame_table_sha256=_require_sha256_hex(
+                value["frame_table_sha256"],
+                field=f"{SESSION_ID_MINTING_ATTR}.frame_table_sha256",
+            ),
+        )
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "profile": self.profile,
+            "camera_serial": self.camera_serial,
+            "frame_table_sha256": self.frame_table_sha256,
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class SourceRecordingIdentity:
     """Canonical identity of one camera recording and its parent session."""
@@ -156,6 +234,9 @@ class SourceRecordingIdentity:
     session_uuid: str
     camera_id: str
     recording_id_mapping_profile: str | None = None
+    # Present only when Palette minted ``session_uuid`` (see
+    # SESSION_ID_MINTING_PROFILE); None for a producer-supplied session id.
+    session_id_minting: SessionIdMinting | None = None
 
     @classmethod
     def from_mapping(cls, payload: Mapping[str, Any]) -> "SourceRecordingIdentity":
@@ -181,6 +262,11 @@ class SourceRecordingIdentity:
                 if payload.get(SOURCE_RECORDING_ID_MAPPING_PROFILE_ATTR) is not None
                 else None
             ),
+            session_id_minting=(
+                SessionIdMinting.from_mapping(payload[SESSION_ID_MINTING_ATTR])
+                if payload.get(SESSION_ID_MINTING_ATTR) is not None
+                else None
+            ),
         )
         if identity.recording_id_mapping_profile is not None:
             if (
@@ -198,9 +284,24 @@ class SourceRecordingIdentity:
                 raise SourceRecordingIdentityError(
                     "recording_id does not match its declared session/camera mapping"
                 )
+        minting = identity.session_id_minting
+        if minting is not None:
+            if minting.camera_serial != identity.camera_id:
+                raise SourceRecordingIdentityError(
+                    f"{SESSION_ID_MINTING_ATTR}.camera_serial is not the camera_id"
+                )
+            if identity.session_uuid != minted_session_id(
+                camera_serial=minting.camera_serial,
+                frame_table_sha256=minting.frame_table_sha256,
+            ):
+                raise SourceRecordingIdentityError(
+                    "session_uuid does not match its declared minting"
+                )
         return identity
 
-    def manifest_fields(self) -> dict[str, str]:
+    def _claimed_fields(self) -> dict[str, str]:
+        """The identity object of a claim; never holds the minting block."""
+
         fields = {
             SOURCE_RECORDING_IDENTITY_PROFILE_ATTR: SOURCE_RECORDING_IDENTITY_PROFILE,
             "recording_id": self.recording_id,
@@ -213,20 +314,46 @@ class SourceRecordingIdentity:
             )
         return fields
 
-    def analysis_root_fields(self) -> dict[str, str]:
+    def manifest_fields(self) -> dict[str, Any]:
+        """What the recording manifest and the Zarr root state for this identity."""
+
+        fields: dict[str, Any] = self._claimed_fields()
+        if self.session_id_minting is not None:
+            fields[SESSION_ID_MINTING_ATTR] = self.session_id_minting.as_dict()
+        return fields
+
+    def analysis_root_fields(self) -> dict[str, Any]:
         return {**self.manifest_fields(), **SOURCE_ANALYSIS_CLASSIFICATION}
 
 
 def _identity_claim_payload(identity: SourceRecordingIdentity) -> dict[str, Any]:
-    return {
+    payload = {
         "schema_id": SOURCE_RECORDING_IDENTITY_CLAIM_SCHEMA_ID,
         "canonicalization": CANONICAL_JSON_DIGEST_ALGORITHM,
-        "identity": identity.manifest_fields(),
+        "identity": identity._claimed_fields(),
         "verified_source_roles": list(
             SOURCE_RECORDING_IDENTITY_CLAIM_SOURCE_ROLES
         ),
         "root_classification": dict(SOURCE_ANALYSIS_CLASSIFICATION),
     }
+    # One optional block, at the top of the claim and only for a minted
+    # session id. Without it the payload is the one written before the block
+    # existed, byte for byte.
+    if identity.session_id_minting is not None:
+        payload[SESSION_ID_MINTING_ATTR] = identity.session_id_minting.as_dict()
+    return payload
+
+
+_CLAIM_KEYS = frozenset(
+    {
+        "schema_id",
+        "canonicalization",
+        "identity",
+        "verified_source_roles",
+        "root_classification",
+        "claim_sha256",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,14 +383,10 @@ class SourceRecordingIdentityClaim:
         cls,
         value: Mapping[str, Any],
     ) -> "SourceRecordingIdentityClaim":
-        if type(value) is not dict or set(value) != {
-            "schema_id",
-            "canonicalization",
-            "identity",
-            "verified_source_roles",
-            "root_classification",
-            "claim_sha256",
-        }:
+        if type(value) is not dict or set(value) not in (
+            _CLAIM_KEYS,
+            _CLAIM_KEYS | {SESSION_ID_MINTING_ATTR},
+        ):
             raise SourceRecordingIdentityError(
                 "source-recording identity claim has an unsupported shape"
             )
@@ -272,6 +395,20 @@ class SourceRecordingIdentityClaim:
             raise SourceRecordingIdentityError(
                 "source-recording identity claim identity must be an object"
             )
+        if SESSION_ID_MINTING_ATTR in identity_payload:
+            raise SourceRecordingIdentityError(
+                f"{SESSION_ID_MINTING_ATTR} belongs at the top of the claim, "
+                "not inside its identity"
+            )
+        if SESSION_ID_MINTING_ATTR in value:
+            if value[SESSION_ID_MINTING_ATTR] is None:
+                raise SourceRecordingIdentityError(
+                    f"{SESSION_ID_MINTING_ATTR} is omitted when absent, never null"
+                )
+            identity_payload = {
+                **identity_payload,
+                SESSION_ID_MINTING_ATTR: value[SESSION_ID_MINTING_ATTR],
+            }
         identity = SourceRecordingIdentity.from_mapping(identity_payload)
         rebuilt = cls.create(identity)
         if rebuilt.as_dict() != value:
@@ -385,6 +522,7 @@ def _claim_from_source_mappings(
         "session_uuid",
         "camera_id",
         "recording_id_mapping_profile",
+        "session_id_minting",
     ):
         manifest_value = getattr(manifest_identity, field)
         root_value = getattr(root_identity, field)
@@ -496,6 +634,10 @@ __all__ = [
     "SOURCE_RECORDING_IDENTITY_CLAIM_SOURCE_ROLES",
     "SOURCE_RECORDING_ID_MAPPING_PROFILE",
     "SOURCE_RECORDING_ID_MAPPING_PROFILE_ATTR",
+    "SESSION_ID_MINTING_ATTR",
+    "SESSION_ID_MINTING_KEYS",
+    "SESSION_ID_MINTING_PROFILE",
+    "SessionIdMinting",
     "SourceRecordingIdentity",
     "SourceRecordingIdentityClaim",
     "SourceRecordingIdentityError",
@@ -503,6 +645,7 @@ __all__ = [
     "load_source_recording_identity_claim",
     "load_source_recording_identity_profile",
     "load_strict_json_object",
+    "minted_session_id",
     "recording_id_from_session_camera",
     "require_source_identity_text",
 ]

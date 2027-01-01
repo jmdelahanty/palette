@@ -1,6 +1,6 @@
 # Intake of recordings made with other Orange versions
 
-- **Status:** the design for rollout steps 0 to 2. Steps 0 and 1 are merged (this document, and PR #684, read-only). Step 2 is built in the change that carries this revision. Steps 3 to 7 are not approved and not built; each needs Jeremy's go. Open questions 4 and 6 are open. Nothing has been imported or registered.
+- **Status:** the design for rollout steps 0 to 3. Steps 0 and 1 are merged (this document, and PR #684, read-only). Step 2 is built (PR #696). Step 3 is built in the change that carries this revision (section 11); it has run on fixtures only. Steps 4 to 7 are not approved and not built; each needs Jeremy's go. Open questions 4 and 6 are open. No real recording has been imported and nothing has been registered.
 - **Owner:** Jeremy Delahanty. Drafted by the intake-workflow agent.
 - **Last reviewed:** 2026-12-25.
 - **Builds on / amends:** [intake: one source of truth and one writer per fact](../2026-10-07-intake-single-writer/README.md) (its Goal sentence, see "Standing decisions this amends"), [workflow runner](../2026-10-07-workflow-runner/README.md), [recording identity](../2026-09-23-recording-identity/README.md), [frame clock, declared TAI](../2026-10-12-frame-clock-declared-tai/README.md).
@@ -98,10 +98,10 @@ Since step 2 the existing path cannot fall into it for a known producer: the sea
 
 ### 1. A second route in the same module
 
-`fisheye.intake` stays the only module that writes intake facts. It gains one more entry point beside `import_delivery`, proposed as `import_external(source_dir, producer_profile, run_dir)`, exposed as `scripts/py -m fisheye.intake import-external`.
+`fisheye.intake` stays the only module that writes intake facts. It gains one more entry point beside `import_delivery`, built in step 3 as `import_external(source_dir, producer_profile_id, store_root=, run_dir=)` and exposed as `scripts/py -m fisheye.intake import-external` (section 11).
 
 - It is started by a person, for one folder. There is no marker to discover, so `discover` and the cron poller do not look for these.
-- It uses the same claim (the intake lock, taken before any side effect), the same exit codes (0, 65, 75, 1), the same import receipt and the same registration step and gateway as the sealed route. The runner contract keeps its shape.
+- It uses the same claim (the intake lock, taken before any side effect), the same exit codes (0, 65, 75, 1), the same import receipt and the same registration step and gateway as the sealed route. The runner contract keeps its shape. Step 3 built the claim, the exit codes and the receipt; registration is step 4, and the registry's receipt verifier cannot verify an external recording until then (section 11).
 - The two routes refuse each other's input:
   - the external route refuses a folder that holds a sealed marker, a snapshot or `recording_session.json` (that recording belongs on the sealed route);
   - the sealed route keeps refusing a folder without them.
@@ -132,7 +132,7 @@ The recording does not name its Orange version, so the profile is chosen by the 
 
 The name says neither "full" nor "limited". The sample's luma runs from 18 to 227 with nothing below 16 or above 235, which is consistent with limited range and proves nothing about the producer; public reports say the encoder's built-in conversion from a colour buffer gives limited range, and no official statement was found. Nothing made from an external recording carries the lab Orange's labels (`orange_mono_pynvvc_luma_uint8_v1`, `orange.camera.mono8.full_frame.v1`, range `0_255`). Whether values are rescaled before a model sees them is a separate, later choice.
 
-The contract describes the monochrome path. Since the recording does not say which path ran, the import measures it: neutral chroma planes mean the monochrome path, and a recording with colour in its chroma is refused for this contract (step 3). The container's range tag is recorded per recording as measured.
+The contract describes the monochrome path. Since the recording does not say which path ran, the import measures it: neutral chroma planes mean the monochrome path, and a recording with colour in its chroma is refused for this contract (step 3; what is measured is in section 11). The container's range tag is recorded per recording as measured.
 
 A different Orange version gets its own profile, read from its own source. No profile means no intake.
 
@@ -164,11 +164,11 @@ The recording does not carry a session id, and Palette's identity needs one: `re
 
 Decided 2026-12-24: Palette mints the session id from the recording's own bytes, one camera at a time, so importing the same recording twice gives the same identity and a different recording never collides.
 
-- Session id = a hash over (camera serial, that camera's frame-table checksum), under a new named mapping profile. Each camera is minted on its own.
+- Session id = a hash over (camera serial, that camera's frame-table checksum), under a new named mapping profile. Each camera is minted on its own. Built in step 3: the profile is `palette.external_session_id.camera_serial_frame_table_sha256.v1` and the id reads `external_session_<sha256>` (section 11).
 - Recording id = the existing mapping from (session id, camera id), unchanged.
 - Cameras delivered in one folder are grouped by a separate delivery field, not by a shared session id.
-- The identity claim names the minting profile, so a reader of the evidence can see that the session id was minted and from what. Today's claims carry only the verified source roles and the recording-id mapping profile.
-- A frame table already registered under a different recording id is refused (for example the same file renamed to another camera serial). Under the same recording id it is a replay and changes nothing.
+- The identity claim names the minting profile, so a reader of the evidence can see that the session id was minted and from what. Before step 3 a claim carried only the verified source roles and the recording-id mapping profile. Since step 3 an external recording's claim carries one more block, `session_id_minting`; a sealed recording's claim is byte for byte what it was (section 11).
+- A frame table already registered under a different recording id is refused (for example the same file renamed to another camera serial). Under the same recording id it is a replay and changes nothing. The replay is built in step 3. The refusal is a registry lookup and belongs to step 4: step 3 scans no store, so until then the same table under another serial imports as another recording.
 
 The frame table is a good anchor: it is small, and its nanosecond camera timestamps make two recordings' tables differ. The video's checksum is still measured and bound in the receipt.
 
@@ -264,7 +264,7 @@ Known and left as they are:
 Callers that still use only the sealed loader, and what each needs before an external recording can pass it:
 
 - `utils/import_recording_analysis.py:674`, the sealed route's recording importer. Step 3's import calls the external loader and never this.
-- `utils/import_sampled_training_pynvvc.py:708`, the training-store base publisher. Before step 2, a training import of a `rob_minimal` video with its `_meta.csv` beside it published a wrongly labelled clock. It now stops with the sealed route's refusal, which that tool does not catch. Its owner (palette-training-data) will make it call the external loader when the recording's manifest names the class and a profile; the field names are fixed in step 3. A training store built that way before step 2 would refuse on replay.
+- `utils/import_sampled_training_pynvvc.py:708`, the training-store base publisher. Before step 2, a training import of a `rob_minimal` video with its `_meta.csv` beside it published a wrongly labelled clock. It now stops with the sealed route's refusal, which that tool does not catch. Its owner (palette-training-data) will make it call the external loader when the recording's manifest names the class and a profile. Step 3 fixed the field names: `intake_class` and `producer_profile_id`, at the top level of `recording_manifest.json` and of the analysis Zarr's root. A training store built that way before step 2 would refuse on replay.
 - `registry/recording_identity_authority.py:907`, which rebuilds the clock source and compares its digest with the published clock. It will refuse an external recording until step 4 teaches it the class.
 
 ### 6. Dish geometry
@@ -287,7 +287,7 @@ One label, `intake_class`, with two values to start:
 
 Rules:
 
-- It is written once, by the intake module, into the store's root, the import receipt and the registry row.
+- It is written once, by the intake module, into the store's root, the import receipt and the registry row. Step 3 writes it to the root and the manifest; the receipt binds it through the digest of the root's `external_intake` record, because the receipt's own grammar is closed (section 11). The registry row is step 4.
 - It cannot be changed. A recording admitted as external can never become sealed, whatever is declared about it later. The registry refuses the change; the receipt binds the value.
 - Every product derived from the recording, every export and every catalogue row carries it.
 - The registry marks and does not refuse: discovery returns external recordings with the class on every row and no default filter. Refusal belongs where a set is built for analysis or training (cohort release, analytics export, training-set and catalogue builders): a mixed set is refused by default, and a named option admits it and is recorded in the output's manifest (decided 2026-12-24, "for now").
@@ -321,7 +321,7 @@ Decided by Jeremy (2026-12-24): the video is moved into the recording store, not
 
 - This is what the sealed route already does: it hard-links the delivered file into the store and then retires the delivery (`utils/organize_transfer_recordings.py:942-960`), copying only when a link is not possible. On one filesystem that costs no extra space and no second 794 GB.
 - The source is retired only after the import receipt is published and verified, so a failed import leaves the source where it was.
-- A linked file keeps its owner. Intake must check that the file in the store cannot be changed afterwards by whoever recorded it, and refuse or copy when it can.
+- A linked file keeps its owner. Intake must check that the file in the store cannot be changed afterwards by whoever recorded it, and refuse or copy when it can. Step 3 refuses: a source file owned by another account stops the import before anything is written, and every file in the store is read-only and owned by the importing account.
 - Checksumming a file of this size takes a while and should be measured on the first import, not estimated.
 
 **Not in this design: referencing a video where it lies.** Jeremy wants intake and the registry to be able, later, to point at raw video on a rig or another store without bringing it into the recording store. That is possible but is its own design. Today the video is found by a path relative to the recording folder, the registry recognises a recording by its path under the store (`registry/db.py:635-640`), and more than a dozen tools resolve the video path on their own. Referencing in place needs one shared way to locate a video, a stored reference (where, how large, which checksum, when last verified), a check before each use, and a stated behavior when the file has gone, changed or cannot be reached from a cluster node. Nothing in this design should make that harder: the facts and the class are bound to the video's checksum, not to where it sits.
@@ -343,7 +343,7 @@ Identity:
 - The chain writes no recording id itself. The store's root `recording_id` and `session_uuid` come only from `recording_manifest.json` (`utils/import_sampled_training_pynvvc.py:284-324`).
 - Detector instance keys are minted from the root `recording_id` and checked again at every validation (`shared/zarr/sampled_training_detection_publication.py:680-747, 818`). The id must be on the store's root before the detect step, and an id that changes later invalidates the detector run.
 - With no session id the registry files the store under `path-<hash of its path>` (`registry/db.py:586-591`).
-- So the id minted at external intake (section 4) must be the id a training store sees from its first write. Step 3 has to say how it gets there; a `recording_manifest.json` written by the import is the only route the chain reads today.
+- So the id minted at external intake (section 4) must be the id a training store sees from its first write. Step 3 has to say how it gets there; a `recording_manifest.json` written by the import is the only route the chain reads today. Step 3 writes that manifest with the minted ids (section 11).
 
 Frame clock: the base publisher takes the video's sibling `<stem>_meta.csv` as the frame clock when a camera id is given, with the meanings Palette's own Orange uses. `Cam2002743_meta.csv` has that name. This is the trap of the section above reached by a second path; step 2 has to cover it as well.
 
@@ -353,6 +353,136 @@ Pixels:
 - The publisher labels every store `source_pixel_contract = orange.camera.mono8.full_frame.v1`, range `0_255`, and records the container's range tag without converting (`utils/import_sampled_training_pynvvc.py:435-447`). That label states the lab Orange's contract: camera values written to the luma plane unchanged, full range.
 - The other Orange does not do that. It hands the encoder a colour frame, and the sample's luma stays inside 16 to 235 in every frame measured, with a `tv` range tag. That is what a compressed-range conversion produces. It is not proven from this recording alone: a scene with no very dark or very bright pixel would look the same. A frame known to be saturated, or a test recording of a covered and an over-exposed lens with that Orange, would settle it.
 - If the range is compressed, the stored values are not camera values (camera 0 is stored near 16, camera 255 near 235), and a store labelled with the lab contract would be wrong. See open question 7.
+
+### 11. What step 3 built
+
+The import of one folder, in `intake/external_import.py`:
+
+```
+scripts/py -m fisheye.intake import-external SOURCE_DIR \
+    --producer-profile ID --store-root PATH --run-dir PATH [--status-path PATH] [--json]
+```
+
+- Exit codes: 0 done, 65 refused, 75 held by another attempt, 1 failed. One JSON document is printed. A traceback is printed only with exit code 1.
+- Every camera in the folder becomes one recording. No source name is retired until every camera of the folder has a verified receipt.
+- Nothing is registered. No registry file is opened and no MetaZebrobot call is made.
+- It has run on fixtures in temporary folders only. It has not been run on the sample.
+
+**Store root.** The caller names it; there is no default. It must exist (the import does not create it), contain no symbolic link, and sit below a folder named `recordings`, which the identity owner requires of every source recording. The lab's recording store is refused (`external_import_into_the_lab_store_not_approved`) until steps 4 and 5; step 5 removes that refusal.
+
+**Order.** Everything before the claim only reads.
+
+1. Inspect the folder against the profile (`inspect_external`). Refuse a folder that does not fit, with the inspection's problem codes in the refusal.
+2. Check that the checkout is clean, mint each camera's identity, check the store root and the run directory.
+3. Take one intake lock per recording. A second attempt on the same folder exits 75 having created nothing.
+4. Under the locks, for each camera that has no receipt yet: inspect the folder again, measure the chroma planes, checksum every file, and require that no file changed in between.
+5. Link the files into the store, write the manifest, the analysis Zarr, the frame clock and the receipt, then verify the store against the receipt and the record, file by file.
+6. Retire the source names.
+
+**How the profile's rules are enforced in the import** (the condition of section 5). The import calls the inspection itself, twice: before the claim and under it. It goes on only when:
+
+- the second inspection fits the profile;
+- the frame table's checksum is the one the identity was minted from, in both inspections, in the checksum taken for the store, and in the published clock's evidence;
+- the video's identity on disk (device, inode, size, both change times) is the same before the second inspection and after its checksum is taken. The video is bound this way and not by a checksum in the inspection, which reads only the container.
+
+Each case listed in section 5 has a test at the import's entry point. Three notes:
+
+- A camera id that is not the serial in the file name cannot be given: the import takes no camera id. A table named for another serial leaves the video without a table and is refused.
+- `ptp_sync_summary.json` in the folder is refused by the import as belonging on the sealed route. The inspection alone does not report it.
+- An unreadable or undecodable table, video or folder is a refusal with exit code 65.
+
+**Identity.** `shared/source_recording_identity.py`:
+
+| Name | Value |
+|---|---|
+| Minting profile | `palette.external_session_id.camera_serial_frame_table_sha256.v1` |
+| Session id | `external_session_<sha256>` over the canonical JSON of `{schema_id: <minting profile>, camera_serial, frame_table_sha256}` |
+| Recording id | the existing mapping from (session id, camera id), unchanged |
+| Camera id | the serial in the file name |
+| Claim block | `session_id_minting` = `{profile, camera_serial, frame_table_sha256}` |
+
+The block sits at the top level of the identity claim, beside `identity`, and only in an external recording's claim. The claim's schema id and its source roles are unchanged. A claim without the block has the bytes and the digest it had before; a test pins both for a sealed fixture. The registry's step-4 lookup reads `$.session_id_minting.frame_table_sha256`. The block is also on the manifest and on the Zarr root, where the claim is collected from.
+
+Importing the same recording again mints the same ids, changes nothing in the store and reports `already_imported`. That covers a second copy of the folder, and the folder itself when an earlier attempt stopped before retiring it; in that case the attempt finishes the retirement.
+
+**Store layout.**
+
+```
+<store root>/<session id>_Cam<serial>/
+    recording_manifest.json
+    cams/Cam<serial>.mp4
+    cams/Cam<serial>_meta.csv
+    cams/Cam<serial>_keyframe.csv        (when the folder has one)
+    zarr/<session id>_Cam<serial>_analysis.zarr
+```
+
+**`recording_manifest.json`**, the operator form. `validate_recording_manifest_context` accepts it unchanged. It has no `preflight` block and no start date.
+
+| Key | Value |
+|---|---|
+| `source_recording_identity_profile`, `recording_id`, `session_uuid`, `camera_id`, `recording_id_mapping_profile` | identity v2 |
+| `session_id_minting` | the block above |
+| `recording_name` | the folder name |
+| `recording_type`, `recording_subtype`, `behavior_mode` | `behavior`, `free`, `free` |
+| `recording_context_origin` | `external_route_default_not_declared` |
+| `artifact_schema_id` | `video_only_v1` |
+| `intake_class` | `external_unsealed_v1` |
+| `producer_profile_id` | `orange_rob_minimal_v1` |
+| `external_delivery` | `{schema_id, delivery_id, camera_ids, source_folder_name, dated_folder_name}`; the delivery id is `external_delivery_<sha256>` over the folder's cameras and their frame-table checksums |
+| `video_streams.streams.full` | `{video, frame_clock_metadata}`, paths relative to the recording folder |
+
+**Analysis Zarr root.** Written by the existing owner (`ensure_analysis_archive`, `apply_video_metadata`): the identity fields, `recording_path`, `camera_id`, `source_video_metadata` (v2) and the acquisition frame record, whose frame domain is `external_video_sequential_frame_index_v1` from frame 0. Written by the import, once: `intake_class`, `producer_profile_id` and the record `external_intake`. There is no acquisition crop stream group and neither `session_start_iso8601_utc` nor `started_utc`.
+
+**The `external_intake` record** (schema `palette.external_intake_record.v1`) holds what the import took in:
+
+| Key | Holds |
+|---|---|
+| `intake_class`, `producer_profile_id`, `producer_profile`, `producer_profile_selection` | the class; the whole profile as used; that a person chose it |
+| `identity`, `delivery` | as in the manifest |
+| `files` | per file: name in the source, path in the store, size, sha256, and `materialization` (`hard_link` or `copy_across_filesystems`) |
+| `facts` | the table of section 3, each fact with its origin; a missing fact has `origin: missing` and a `reason` |
+| `recording_context` | the route's default and its origin |
+| `pixels` | the pixel contract name, the container's range tag, the chroma measurement |
+| `dish_geometry` | missing, with a reason |
+| `frame_clock`, `acquisition_frame` | the published clock's digest, source kind, table checksum and row count; the frame record's digest |
+| `not_done_by_this_import` | registration, the frame-count proof, dish geometry, any behavior run, any MetaZebrobot call |
+
+**Receipt.** The existing `palette.recording_import_receipt.v2`, published by the existing publisher, with a second producer id, `fisheye.intake.external_import.import_external`. The grammar is closed, so the class, the video's sha256, link or copy, the chroma measurement and the clock are bound in one place: `producer.config_sha256` is the digest of the `external_intake` record. The receipt also binds the identity claim (with the minting block), the acquisition frame record and the producer's commit, as on the sealed route. `verify_external_import` checks the store against all of it: a changed record, a changed class and a changed or writable file each fail it (tested), and it compares the published clock with the record and rebuilds it from the stored frame table.
+
+**Storage.**
+
+- A file is hard-linked into the store. It is copied only when the store is on another filesystem, and the record says which happened, per file.
+- Every file in the store is made read-only, and must be owned by the importing account. A source file owned by another account is refused before the claim.
+- The source names are retired only after every camera's receipt is published and the store verified against it. A name is removed only when it is the store's own file (the same inode) or, after a copy across filesystems, a file with the checksum the store's copy has. A second copy of a recording that is already imported is left where it lies.
+- A failed import leaves the source names, bytes and permissions as they were. What reached the store stays there, and the next attempt goes on from it.
+- The video's sha256 is taken by the import, from every byte, once. As on the sealed route (the digest memo), later checks in the same import accept that checksum while the file's identity on disk (device, inode, size, both change times) has not moved, and read the file again when it has. A link or a permission change the import made itself does not count as a move. `verify_external_import` run on its own reads every byte.
+
+**Chroma.** `measure_chroma_planes` decodes three frames (at 0, 0.5 and 0.95 of the container's duration; decoding starts at the keyframe before each) in the video's own pixel format and reads both chroma planes. Every sample must equal 128; the tolerance is 0. Anything else is refused (`external_video_chroma_not_neutral`). Only 8-bit planar 4:2:0 is read (`yuv420p`, `yuvj420p`); another format is refused. The function can be replaced by the caller, which is how the tests run without a decoder. The record states that frames not sampled were not measured.
+
+**Changed shared interfaces**, and what stays identical:
+
+| Module | Change | Identical |
+|---|---|---|
+| `shared/source_recording_identity.py` | the optional `session_id_minting` block, `minted_session_id` | every identity and claim without the block, in bytes and digest |
+| `shared/recording_import_receipt.py` | a second accepted producer id | every existing receipt; the schema id and the fields |
+| `shared/import_video_metadata.py`, `utils/import_recording_analysis.py` (`apply_video_metadata`) | optional `container_metadata`: the importer hands over the container reading its inspection judged | behavior without the argument |
+| `shared/intake_class.py` | new: the two class values and the two attribute names | |
+| `pyproject.toml` | one import contract, `external-intake-import-owner` | the two existing contracts |
+
+**Left for later steps**, each as one added call or one removed refusal:
+
+- Registration, the registry's receipt verifier for this class and the registry lookup of a frame table (step 4). `registry/recording_identity_authority.py:775` (`load_verified_recording_import_receipt`) rebuilds the clock with the sealed loader (`:907`) and refuses an external recording. The import verifies with `verify_external_import`, which reuses that module's receipt check and rebuilds the clock with the external loader.
+- The `acquisition_frame_count_proof` record: one call after the clock is published, marked in the code.
+- The refusal of the lab's store root (step 5).
+- Dish geometry and behavior runs (steps 6 and 7).
+
+**Not proven by step 3:**
+
+- Nothing was run on a real video of this producer. The chroma measurement ran only on small synthetic videos (64 by 64, `mpeg4`); the happy-path tests use a placeholder video with an injected container reading.
+- How long the checksum of a 794 GB video takes was not measured (section 9). A linked video is read in full once. A video copied across filesystems is read several times: for its checksum, for the copy, and for the checks of the copy.
+- A crash between removing the video's source name and the table's leaves a source folder that no longer fits the profile. The store is complete at that point; the leftover names have to be removed by hand. There is no retirement journal.
+- A second copy of an already imported folder is recognised by its frame table's checksum. Its video is compared with the store's by size only, not by checksum, and its names are left in place. The result says so.
+- The locks are per recording. A second attempt on a folder that shares only some cameras with a running one can create a lock file for another camera before it is held.
 
 ## What this does not promise
 
@@ -376,17 +506,17 @@ Pixels:
 
 Checks that go in with the code, extending the existing ratchets:
 
-- The import contracts that allow only `fisheye.intake` to call the owner functions cover the new entry point; no new exception is added.
-- Tests on the real entry points:
-  - a `rob_minimal`-shaped fixture imports, registers and probes true, and a replay changes nothing;
+- The import contracts that allow only `fisheye.intake` to call the owner functions cover the new entry point; no new exception is added. Corrected in step 3: no such contract existed in `pyproject.toml` (it held the layer contract and the retired-wrapper contract). Step 3 added one, `external-intake-import-owner`: only `fisheye.intake` may load the external importer. Tests on the source tree add that only the importer and the owner modules use the external clock loader, the session id mint and the external receipt producer id.
+- Tests on the real entry points. Built in step 3 unless marked; the ones marked step 4 need the registry:
+  - a `rob_minimal`-shaped fixture imports, and a replay changes nothing; it registers and probes true (step 4);
   - the sealed route still refuses that fixture;
   - the external route refuses a sealed delivery;
-  - a wrong header, a row count that differs from the video, a `frame_id` gap, a doubled camera step and a date-like `timestamp_sys` are each refused;
+  - a wrong header, a row count that differs from the video, a `frame_id` gap, a doubled camera step and a date-like `timestamp_sys` are each refused, and so is every other case listed in section 5;
   - the published clock never states `CLOCK_REALTIME` for this class;
   - a second concurrent attempt exits 75 and leaves no new file;
-  - the registry refuses a change of `intake_class`, including through a second registration;
-  - after a registry sync, the discovery view still shows the missing fields as missing and `started_utc` as NULL for an external recording;
-  - a frame table already registered under a different recording id is refused, and under the same recording id it is a replay that changes nothing.
+  - the registry refuses a change of `intake_class`, including through a second registration (step 4);
+  - after a registry sync, the discovery view still shows the missing fields as missing and `started_utc` as NULL for an external recording (step 4);
+  - a frame table already registered under a different recording id is refused (step 4), and under the same recording id it is a replay that changes nothing.
 - The sealed route's existing tests must pass unchanged. That is the proof that nothing was loosened.
 
 ## Rollout
@@ -396,7 +526,7 @@ Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also chan
 0. This document.
 1. The producer profile and a read-only `inspect-external` command that prints the fact table of section 3 for a folder and writes nothing in it. Run it on the sample. **Built: PR #684** (approved 2026-12-24). The sample fits.
 2. Clock publication takes its column meanings from the profile for the external class. **Built** (approved 2026-12-25), see "What step 2 built" in section 5. It also carries the small follow-ups from the review of step 1. Nothing calls the new loader yet; step 3 is its first caller.
-3. `import-external` into a scratch store root, with the fixture tests above. Nothing registered. It carries the condition stated in section 5: the profile's rules are enforced in the import's own code path, not left to a separate inspection.
+3. `import-external` into a scratch store root, with the fixture tests above. Nothing registered. It carries the condition stated in section 5: the profile's rules are enforced in the import's own code path, not left to a separate inspection. **Built** (approved 2026-12-25), see section 11. Run on fixtures only.
 4. The registry changes of section 8 (a migration, reviewed by the registry API agent against the live schema) and registration through the existing gateway. Live intake needs a re-pin before this path can run.
 5. The first real import: the sample, on Jeremy's word.
 6. Dish geometry for external recordings: its own design.
@@ -429,3 +559,5 @@ Each step is a small pull request and needs Jeremy's go. Steps 4 and 5 also chan
 - 2026-12-25, Jeremy: "For versions of orange that aren't mine, they won't be linked anywhere for the time being". An external recording gets no MetaZebrobot usage link and no MetaZebrobot call at import; its subject stays stored as missing (section 3).
 - 2026-12-25, Jeremy: "you have go for this", on the pixel statement: the producer profile states what the producer does to pixels and names its own pixel contract, `orange_rob_minimal_abgr_encoder_luma_uint8_v1`, which claims neither full nor limited range.
 - 2026-12-25, Jeremy, on free or embedded: "we won't expect them to declare. but by default we should say freely swimming".
+- 2026-12-25, Jeremy: go for step 3 (the import into a scratch store root, nothing registered), relayed by the intake owner.
+- 2026-12-25, registry owner's review of step 3, relayed by the intake owner: no new claim schema and no new source role; one optional claim block, `session_id_minting`, with the keys `profile`, `camera_serial` and `frame_table_sha256`.
