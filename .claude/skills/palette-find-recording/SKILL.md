@@ -305,13 +305,13 @@ admitted without the lab's sealed H5. The registry records for it:
   it, whatever the animal is;
 - no date: `started_utc`, `started_utc_iso` and `recording_date` are NULL by
   design, because the epoch of its camera clock is not established. Date
-  filters drop it and date sorts misplace it;
-- no video row: `full_video_path`, `full_video_bytes` and `full_video_exists`
-  are NULL and `full_stream_rows` is 0, because `acquisition_video_streams` is
-  filled only from sealed stream declarations. `recording_path` and
-  `analysis_zarr_path` are filled, and the video is under
-  `<recording_path>/cams/`. Report its video from `recording_path`. Never
-  read "no video row" as "video lost".
+  filters drop it and date sorts misplace it.
+
+Its video is recorded like a lab recording's: one full video row
+(`full_video_path` is `<recording_path>/cams/Cam<serial>.mp4`,
+`full_video_exists` 1, `full_video_bytes` filled, `full_stream_rows` 1) and no
+crop stream (crop columns NULL or 0). So the path and size in "Answering a
+colleague" work for it unchanged.
 
 It still gets a `recording_processing` row, with `stages_with_complete_run` 0
 and every stage column NULL. **That NULL does not mean work to do.** No lab
