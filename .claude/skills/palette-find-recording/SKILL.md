@@ -17,8 +17,13 @@ below was run read-only against the live registry that day.
 `recording_discovery` answers recipes 1–3 in one row per recording (species,
 dpf, line, fish ids, protocol, assay family and role, video or clip-index
 paths). From schema 86, `recording_processing` and `recording_stage_runs`
-answer "how has this recording been processed" (recipe 6). On an older schema,
-use the recipes below as written.
+answer "how has this recording been processed" (recipe 6). From schema 88,
+`recording_overview` and `recording_discovery` end with `intake_class` and the
+never-null `intake_class_label`, which says which intake route admitted the
+recording (see "Recordings from another intake route" in recipe 6). On an
+older schema, use the recipes below as written; a query that names a column
+the live schema does not have yet fails, so check the version before adding
+one.
 
 ## Rules
 
@@ -255,8 +260,35 @@ SELECT d.recording_name, d.protocol_name, d.assay_role,
 FROM recording_discovery d
 JOIN recording_processing p ON p.recording_id = d.recording_id
 WHERE d.line_strain LIKE 'AB%' AND d.dpf_at_acquisition = 7
-  AND d.assay_family = 'chaser';
+  AND d.assay_family = 'chaser'
+  AND d.intake_class_label <> 'external_unsealed_v1';   -- schema 88+, see below
 ```
+
+### Recordings from another intake route (schema 88+)
+
+`recordings.intake_class` is `'sealed_transfer_v2'`, `'external_unsealed_v1'`,
+or NULL for a recording admitted before the label existed. The views show it
+as `intake_class_label`, which is `'not_recorded'` for NULL.
+
+An `'external_unsealed_v1'` recording was made with another Orange version and
+admitted without the lab's sealed H5: no protocol, no dish geometry, and
+possibly another species. It still gets a `recording_processing` row, with
+every stage column NULL. **That NULL does not mean work to do.** The lab's
+detect, pose and mask models and the dish and arena steps do not apply to it,
+and its pixels are under their own contract.
+
+- When the question is "what still needs processing" or "which recordings
+  should this stage run on", keep the
+  `d.intake_class_label <> 'external_unsealed_v1'` line, whatever else you
+  change in the `WHERE`. `recording_processing` and `recording_stage_runs`
+  have no class column, so the join to `recording_discovery` (or
+  `recording_overview`) is what carries it.
+- Filter on `intake_class_label`, not `intake_class`. `intake_class` is NULL
+  on most lab recordings, and `intake_class <> 'external_unsealed_v1'` drops
+  every NULL row.
+- When the question is "what exists" (recipes 1–5), do not hide external
+  recordings. List them, with their label, apart from the lab recordings.
+- Include one in a processing plan only when Jeremy names it.
 
 Reading a stage column:
 
@@ -292,7 +324,8 @@ Give:
    full video path.
 3. The total video size.
 4. What you excluded or could not decide (controls, unregistered folders,
-   NULL species, missing video rows), as a separate list.
+   NULL species, missing video rows, recordings from another intake route),
+   as a separate list.
 
 Known gaps, for whoever improves this: before schema 85 there is no discovery
 view joining subject, assay and video paths in one row; `query.py` has no `--species`
