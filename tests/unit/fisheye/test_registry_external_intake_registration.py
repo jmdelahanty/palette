@@ -663,6 +663,139 @@ def test_a_derived_store_that_is_refused_does_not_stop_a_scan_of_the_other_store
         registry.close()
 
 
+def _lab_store_without_identity(tmp_path: Path) -> Path:
+    """A lab store of the kind registered before identities existed."""
+
+    path = tmp_path / "lab" / "lab_recording_analysis.zarr"
+    root = zarr.open_group(str(path), mode="w", zarr_format=3)
+    root.attrs.update(
+        {
+            "recording_id": "lab-recording", "session_uuid": "lab-session",
+            "recording_name": "lab_recording", "recording_type": "behavior",
+            "zarr_use": "analysis", **PLANTED_ROOT_ATTRS,
+        }
+    )
+    root.require_group("analysis_metadata").attrs.update(
+        {
+            "session_context": json.dumps(PLANTED_ROOT_ATTRS),
+            "camera_metadata": json.dumps(PLANTED_CAMERA),
+            "zebrobot_snapshot": json.dumps(PLANTED_SUBJECT),
+        }
+    )
+    return path
+
+
+def _everything_but(registry: Registry, *skipped: str) -> dict[str, list[tuple]]:
+    """Every row of every table, to compare a registry before and after."""
+
+    tables = [
+        row[0]
+        for row in registry.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%';"
+        )
+    ]
+    return {
+        table: [tuple(row) for row in registry.conn.execute(f'SELECT * FROM "{table}";')]
+        for table in sorted(tables)
+        if table not in skipped
+    }
+
+
+def test_a_lab_store_whose_root_gains_the_external_class_is_refused_and_keeps_its_rows(
+    tmp_path,
+) -> None:
+    """The row decides, never the root. Before this rule the scan emptied the
+    protocol, subject, session context and camera fields of the lab recording
+    and replaced its fish resolutions with nothing."""
+
+    store = _lab_store_without_identity(tmp_path)
+    registry = Registry(tmp_path / "registry.sqlite")
+    try:
+        dataset_id = registry.scan_zarr(store)
+        assert _row(registry, "lab-recording")["intake_class"] is None
+        provenance = dict(
+            registry.conn.execute(
+                "SELECT * FROM provenance WHERE dataset_id = ?;", (dataset_id,)
+            ).fetchone()
+        )
+        # The store carries what an external recording never has.
+        assert _row(registry, "lab-recording")["protocol_name"] == "phototaxis_v2"
+        assert provenance["species"] == "Danio rerio"
+        assert provenance["exposure"] == 2000.0
+        assert registry.conn.execute("SELECT COUNT(*) FROM recording_subjects;").fetchone()[0] == 1
+        before = _everything_but(registry)
+
+        root = zarr.open_group(str(store), mode="r+", use_consolidated=False)
+        root.attrs["intake_class"] = INTAKE_CLASS_EXTERNAL
+        with pytest.raises(
+            RecordingIdentityAuthorityError,
+            match="recordings.intake_class of lab-recording is None",
+        ):
+            registry.scan_zarr(store)
+        assert _everything_but(registry) == before
+
+        report = reconcile_roots(registry, [tmp_path / "lab"], apply=True)
+        (entry,) = report["stores"]
+        assert entry["applied"] is False and "register-external" in entry["error"]
+        assert _everything_but(registry) == before
+    finally:
+        registry.close()
+
+
+def test_a_derived_store_of_a_sealed_recording_that_claims_the_external_class_is_refused(
+    tmp_path, monkeypatch
+) -> None:
+    plan, receipt = _publish_current_import(tmp_path, monkeypatch)
+    registry = Registry(tmp_path / "registry.sqlite")
+    try:
+        registry.synchronize_recording_import(
+            zarr_path=plan.zarr_path, receipt=receipt, decided_by="pytest"
+        )
+        stored = _row(registry, "recording-a")
+        assert stored["intake_class"] is None
+        derived = tmp_path / "derived" / "claims_external_analysis.zarr"
+        zarr.open_group(str(derived), mode="w", zarr_format=3).attrs.update(
+            {
+                "recording_id": "recording-a", "session_uuid": stored["session_uuid"],
+                "recording_name": "recording-a", "recording_type": "behavior",
+                "zarr_use": "analysis", "intake_class": INTAKE_CLASS_EXTERNAL,
+            }
+        )
+        before = _everything_but(registry)
+        with pytest.raises(
+            RecordingIdentityAuthorityError,
+            match="recordings.intake_class of recording-a is None",
+        ):
+            registry.scan_zarr(derived)
+        assert _everything_but(registry) == before
+    finally:
+        registry.close()
+
+
+def test_a_store_that_claims_the_external_class_and_names_no_recording_is_refused(
+    tmp_path,
+) -> None:
+    store = tmp_path / "loose" / "loose_analysis.zarr"
+    zarr.open_group(str(store), mode="w", zarr_format=3).attrs.update(
+        {
+            "recording_id": "never-registered", "session_uuid": "never-registered-session",
+            "recording_name": "never_registered", "recording_type": "behavior",
+            "zarr_use": "analysis", "intake_class": INTAKE_CLASS_EXTERNAL,
+        }
+    )
+    registry = Registry(tmp_path / "registry.sqlite")
+    try:
+        before = _everything_but(registry)
+        with pytest.raises(
+            RecordingIdentityAuthorityError, match="it names no registered recording"
+        ):
+            registry.scan_zarr(store)
+        assert _everything_but(registry) == before
+        assert _row(registry, "never-registered") is None
+    finally:
+        registry.close()
+
+
 # ------------------------------------------- D: the verifier and the route
 
 
@@ -737,7 +870,8 @@ def test_a_sealed_store_whose_root_claims_the_external_class_is_not_registered_a
 ) -> None:
     """A root attribute alone never makes an import external: the claim has no
     minting block and the receipt is the lab importer's, so the import is a
-    sealed one. Its root then disagrees with its row, and the sync stops."""
+    sealed one. Its root then claims a class its row does not hold, and the
+    sync stops before anything of the store is projected."""
 
     plan, receipt = _publish_current_import(tmp_path, monkeypatch)
     root = zarr.open_group(str(plan.zarr_path), mode="r+", use_consolidated=False)
@@ -748,8 +882,8 @@ def test_a_sealed_store_whose_root_claims_the_external_class_is_not_registered_a
     try:
         with pytest.raises(
             RecordingIdentityAuthorityError,
-            match="is None and the store root at .* now states "
-                  "intake_class='external_unsealed_v1'",
+            match="the store root states intake_class='external_unsealed_v1' but "
+                  "recordings.intake_class of recording-a is None",
         ):
             registry.synchronize_recording_import(
                 zarr_path=plan.zarr_path, receipt=receipt, decided_by="pytest"

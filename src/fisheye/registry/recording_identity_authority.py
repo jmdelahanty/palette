@@ -1982,12 +1982,17 @@ class RegistryRecordingIdentityMixin:
     ) -> tuple[bool, dict[str, Any]]:
         """Whether a store is projected as an external recording's, and its acquisition.
 
-        True for a store whose root declares the external class, and for any
-        other store that names a recording whose row holds that class (a
-        derived store does not carry the attribute; one indexed read, NULL for
-        every sealed recording). The other Orange records no protocol, no
-        subject, no session context, no camera settings and no dish (design
-        section 3). A value for one of them found in such a store was written
+        True if and only if the store names a recording whose ``recordings``
+        row holds the external class (one indexed read, NULL for every sealed
+        recording). The row's class was written once, by the verified import
+        that created the row; a root attribute never decides it. A root that
+        declares the external class while the row does not hold it, or while
+        there is no row, is refused: projecting it would empty the protocol,
+        subject, session context, camera settings and fish resolutions of a
+        recording that is not external (a derived store of a lab recording,
+        or a recording registered before identities existed). The other
+        Orange records no protocol, no subject, no session context, no camera
+        settings and no dish (design section 3). A value for one of them found in such a store was written
         after intake and is not projected: the caller in ``registry.db``
         reads no protocol, no subject snapshot, no session context and no
         fish resolution when this returns True, and the acquisition mapping
@@ -1996,13 +2001,27 @@ class RegistryRecordingIdentityMixin:
         declaration needs its own path through intake.
         """
 
-        external = normalize_attr(root.attrs.get(INTAKE_CLASS_ATTR)) == INTAKE_CLASS_EXTERNAL
-        if not external and recording_id is not None:
+        declared = normalize_attr(root.attrs.get(INTAKE_CLASS_ATTR)) == INTAKE_CLASS_EXTERNAL
+        row = None
+        if recording_id is not None:
             row = self.conn.execute(
                 f"SELECT {INTAKE_CLASS_COLUMN} FROM recordings WHERE recording_id = ?;",
                 (recording_id,),
             ).fetchone()
-            external = row is not None and row[0] == INTAKE_CLASS_EXTERNAL
+        stored_class = None if row is None else normalize_attr(row[0])
+        external = stored_class == INTAKE_CLASS_EXTERNAL
+        if declared and not external:
+            found = (
+                "it names no registered recording"
+                if row is None
+                else f"recordings.{INTAKE_CLASS_COLUMN} of {recording_id} is {stored_class!r}"
+            )
+            raise RecordingIdentityAuthorityError(
+                f"the store root states {INTAKE_CLASS_ATTR}={INTAKE_CLASS_EXTERNAL!r} but "
+                f"{found}; a recording is external only when its verified import "
+                "registered it as external (register-external), so nothing of this "
+                "store is projected"
+            )
         if not external:
             return False, dict(acquisition)
         return True, {**acquisition, **dict.fromkeys(EXTERNAL_UNRECORDED_ACQUISITION_FIELDS)}
