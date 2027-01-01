@@ -503,8 +503,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             "Accept a run that was never opened in a review session, on a stated "
             "ground whose evidence the run's own record carries: "
             "recovered_historical_review (the unchanged reviewed boxes of a "
-            "recovered store; method manual) or derived_from_reviewed_keypoints "
-            "(boxes placed by rule on reviewed keypoints; method algorithmic). "
+            "recovered store; method manual), derived_from_reviewed_keypoints "
+            "(boxes placed by rule on reviewed keypoints; method algorithmic) or "
+            "derived_from_reviewed_masks (boxes placed by rule on the centres of "
+            "reviewed masks; method algorithmic). "
             "Requires --selector-ineligible-candidate, --notes and a box on every frame."
         ),
     )

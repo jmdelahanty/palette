@@ -1,7 +1,7 @@
 """Why a box run may be accepted without a review session of its own.
 
 A box run on a training store is normally accepted after a person reviewed it
-in the labeling web app. Two other grounds exist, each tied to evidence the
+in the labeling web app. Three other grounds exist, each tied to evidence the
 run itself carries. ``accept_detect_review --review-basis`` names one of them,
 and this module reads the evidence from the run's record or refuses.
 
@@ -14,8 +14,16 @@ and this module reads the evidence from the run's record or refuses.
   reads the box run's own record and the box run's boxes; it does not read
   the keypoint run again, so keypoints edited after the box run was accepted
   are not seen by it.
+- ``derived_from_reviewed_masks``: each box is placed by the same rule on the
+  centre of a mask a person reviewed. Recorded with method ``algorithmic``.
+  Its run carries its own record (``source_mask_anchor``), so a mask-derived
+  run has no keypoint record to be accepted on and a keypoint-derived run has
+  no mask record. Its check reads the mask run as it is now
+  (``fisheye.shared.reviewed_mask_rows``): the component must still be
+  approved, and every mask row a box was placed on must still be a reviewed
+  row with the pixel digest the tool recorded.
 
-Neither claims that a person looked at the run's frames. The review method
+None claims that a person looked at the run's frames. The review method
 vocabulary (``manual``, ``algorithmic``, ``hybrid``, ``spotcheck``) is not
 extended; the basis is a separate field of the review status.
 
@@ -45,6 +53,18 @@ from typing import Any, Callable, Mapping
 
 import numpy as np
 
+from fisheye.shared.mask_row_pixel_digest import ROW_PIXEL_DIGEST_RULE, read_row_pixel_digests
+from fisheye.shared.reviewed_mask_rows import (
+    MASK_ANCHOR_COMPONENTS,
+    MASK_CENTROID_POINT_RULE,
+    MASK_FAMILY,
+    approved_mask_run,
+    dense_masks,
+    row_supervision,
+    rows_marked_absent,
+    rows_sha256,
+    valid_mask_rows,
+)
 from fisheye.shared.zarr.materialized_pose_training_source import _sha256_recovered_array
 from fisheye.shared.zarr.training_detection_producer_artifact import array_payload_sha256
 
@@ -52,6 +72,7 @@ REVIEW_BASIS_KEY = "review_basis"
 REVIEW_BASIS_EVIDENCE_KEY = "review_basis_evidence"
 REVIEW_BASIS_RECOVERED_HISTORICAL = "recovered_historical_review"
 REVIEW_BASIS_DERIVED_FROM_KEYPOINTS = "derived_from_reviewed_keypoints"
+REVIEW_BASIS_DERIVED_FROM_MASKS = "derived_from_reviewed_masks"
 # REVIEW_BASES and REVIEW_BASIS_METHOD are read off the table of bases at the
 # end of this module.
 
@@ -67,6 +88,21 @@ RECOVERED_BOXES_SOURCE_PATH = "recovered_sources/detect/bbox_norm_coords"
 SOURCE_KEYPOINT_ANCHOR_ATTR = "source_keypoint_anchor"
 ANCHOR_BOXES_SCHEMA_ID = "palette.refined_detect_keypoint_anchor_boxes"
 ANCHOR_KEYPOINT_SOURCE_RECOVERED_POSE = "recovered_pose_rows"
+# Record of ``seed_refined_detect_from_keypoint_anchor --anchor-source masks``:
+# the anchor is the centre of a reviewed subject mask, not a keypoint. It is a
+# record of its own, with its own schema, so that no reader of the keypoint
+# record can take a mask-derived run for a keypoint-derived one.
+#
+# Version 1 holds ``mask_rows`` (each mask row a box was placed on, with the
+# digest of its pixels) and ``mask_rows_sha256``, the one digest over them
+# (equal to ``mask_rows.rows_sha256``), which a training set's box rule
+# copies. ``mask_rows_sha256`` was added before any version 1 record existed
+# in a real store (only a scratch rehearsal copy held one without it), so the
+# version was not raised; a record without it is refused.
+SOURCE_MASK_ANCHOR_ATTR = "source_mask_anchor"
+MASK_ANCHOR_BOXES_SCHEMA_ID = "palette.refined_detect_mask_anchor_boxes"
+MASK_ANCHOR_BOXES_SCHEMA_VERSION = 1
+ANCHOR_SOURCE_KIND_MASK_CENTROID = "reviewed_subject_mask_centroid"
 # Digest of the boxes the anchor tool wrote, kept in its record. A run whose
 # record has none was made before the digest existed and cannot be accepted on
 # this basis.
@@ -74,6 +110,7 @@ WRITTEN_BOXES_KEY = "written_boxes"
 WRITTEN_BOXES_DIGEST_RULE = "palette.ndarray_payload.v1"
 
 _TRAINING_USES = {"training", "analysis_and_training"}
+_REPORTED_ROWS = 10
 
 
 class ReviewBasisError(ValueError):
@@ -172,9 +209,12 @@ def _require_recovered_boxes_unchanged(
 
 
 def _require_written_boxes_unchanged(
-    refined_run: Any, record: Mapping[str, Any]
+    refined_run: Any, record: Mapping[str, Any], *, placed_on: str = "reviewed keypoints"
 ) -> dict[str, Any]:
-    """The run's boxes are still the ones its tool wrote, by the recorded digest."""
+    """The run's boxes are still the ones its tool wrote, by the recorded digest.
+
+    ``placed_on`` words the refusal for the record's kind of anchor.
+    """
 
     written = record.get(WRITTEN_BOXES_KEY)
     if (
@@ -186,15 +226,15 @@ def _require_written_boxes_unchanged(
         raise ReviewBasisError(
             f"The run's record holds no digest of the boxes its tool wrote "
             f"({WRITTEN_BOXES_KEY}): it was made before that digest was recorded, "
-            "so nothing shows its boxes are still the ones placed on the reviewed "
-            "keypoints. Seed the run again, or accept it after a review session."
+            f"so nothing shows its boxes are still the ones placed on the {placed_on}. "
+            "Seed the run again, or accept it after a review session."
         )
     frames, boxes = _run_boxes(refined_run)
     current = written_boxes_record(frames, boxes)
     if current != dict(written) or record.get("box_count") != current["row_count"]:
         raise ReviewBasisError(
-            "The run's boxes are not the boxes its tool placed on the reviewed "
-            f"keypoints: {_what_differs(frames, boxes, int(written.get('row_count', -1)))}. "
+            f"The run's boxes are not the boxes its tool placed on the {placed_on}: "
+            f"{_what_differs(frames, boxes, int(written.get('row_count', -1)))}. "
             "Accept an edited run after a review session."
         )
     return current
@@ -296,12 +336,148 @@ class ReviewBasis:
     check: Callable[[Any, Any], dict[str, Any]]
 
 
+def _derived_from_masks(refined_run: Any, root: Any) -> dict[str, Any]:
+    """Evidence for ``derived_from_reviewed_masks``, or refuse.
+
+    The run must carry the mask record of the anchor tool with a box for every
+    frame. Its boxes must still be the ones the tool wrote, the mask run it
+    names must still have the component approved, and every mask row a box
+    was placed on must still be a reviewed row with the pixels the tool read.
+    A run seeded from keypoints carries no mask record and is refused.
+
+    What is compared about the mask rows, for the recorded rows only:
+
+    - each is a reviewed row of the component today: the component's column
+      of ``refined_run_row_validity``, and of the run's own
+      ``target_valid_channels`` when it has one (``row_supervision``);
+    - each has the pixels the tool read (the recorded row digests);
+    - none is marked absent. A person who marks a swim bladder absent has
+      erased its mask, so such a row is already refused on its pixels; a
+      mark on a row whose pixels are as recorded says two things at once and
+      is refused as well.
+
+    The NAME of the rule (``mask_row_validity_rule``) is not compared. The
+    record keeps it as a statement of what was true of the mask run when the
+    boxes were placed. The name is the run's (it says whether the run holds
+    an absent mark on any part, or restricts rows itself), so it changes
+    when a person marks an eye absent on one row, or clears such a mark,
+    although no swim-bladder row or pixel changed; a box run accepted on the
+    masks must not stop being one for that. A rule that changes in a way
+    that matters makes a recorded row no longer a reviewed row, and that is
+    what the first comparison refuses.
+    """
+
+    record = _record(refined_run, SOURCE_MASK_ANCHOR_ATTR, MASK_ANCHOR_BOXES_SCHEMA_ID)
+    component = record.get("mask_component")
+    mask_path = str(record.get("mask_run") or "")
+    used = valid_mask_rows(record)
+    if (
+        record.get("schema_version") != MASK_ANCHOR_BOXES_SCHEMA_VERSION
+        or record.get("anchor_source_kind") != ANCHOR_SOURCE_KIND_MASK_CENTROID
+        or component not in MASK_ANCHOR_COMPONENTS
+        or record.get("anchor") != component
+        or record.get("centroid_rule") != MASK_CENTROID_POINT_RULE
+        or not mask_path.startswith(f"{MASK_FAMILY}/")
+        or used is None
+        or used[0] == []
+        or record.get("mask_rows_sha256") != rows_sha256(used[0], used[1])
+        or record.get("box_count") != len(used[0])
+        # Kept as written, not compared: the tool always records one.
+        or not isinstance(record.get("mask_row_validity_rule"), str)
+        or not record.get("mask_row_validity_rule")
+    ):
+        raise ReviewBasisError(
+            "The run's record does not show boxes placed on the centres of a "
+            "reviewed mask, one recorded mask row per box."
+        )
+    without = record.get("frames_without_anchor")
+    if without != []:
+        count = len(without) if isinstance(without, list) else "some"
+        raise ReviewBasisError(
+            f"The run was written without a box for {count} frame(s) whose mask gave "
+            "no centre. Those frames need a person's decision in the box app, and "
+            "the run is then accepted after that review session, not on the masks' "
+            "review."
+        )
+    current = _require_written_boxes_unchanged(
+        refined_run, record, placed_on="reviewed mask centres"
+    )
+    mask_name = mask_path.split("/", 1)[1]
+    mask, labels, status = approved_mask_run(
+        root, mask_name, str(component), error=ReviewBasisError
+    )
+    masks = dense_masks(mask, labels, label=mask_path, error=ReviewBasisError)
+    total = int(masks.shape[0])
+    rows, digests = used
+    if max(rows) >= total:
+        raise ReviewBasisError(
+            f"{mask_path} now has {total} rows; the record names row {max(rows)}."
+        )
+    # ``rule`` names how the run's rows are told apart today. It is reported,
+    # and not compared with the name the record holds (docstring).
+    supervised, rule = row_supervision(
+        mask, labels, str(component), total, label=mask_path, error=ReviewBasisError
+    )
+    unreviewed = [row for row in rows if not supervised[row]]
+    if unreviewed:
+        raise ReviewBasisError(
+            f"{len(unreviewed)} mask row(s) the boxes were placed on are no longer "
+            f"reviewed rows of {mask_path} (rule {rule}), starting with rows "
+            f"{unreviewed[:_REPORTED_ROWS]}."
+        )
+    now = read_row_pixel_digests(masks, tuple(labels), (str(component),), rows)
+    changed = [row for row, digest in zip(rows, digests) if now[row] != digest]
+    if changed:
+        raise ReviewBasisError(
+            f"{len(changed)} of {len(rows)} {component!r} mask rows of {mask_path} were "
+            "changed after the boxes were placed on them: rows "
+            f"{changed[:_REPORTED_ROWS]}{' and more' if len(changed) > _REPORTED_ROWS else ''}. "
+            "The boxes are centred on the masks as they were. Seed the run again "
+            "from the corrected masks, or accept it after a review session."
+        )
+    absent = rows_marked_absent(mask, str(component), rows, label=mask_path, error=ReviewBasisError)
+    if absent:
+        raise ReviewBasisError(
+            f"{len(absent)} {component!r} mask row(s) of {mask_path} the boxes were placed "
+            f"on are marked absent although their pixels are as recorded: rows "
+            f"{absent[:_REPORTED_ROWS]}. A part marked absent has no centre to place a "
+            "box on. Correct the mask run, then seed the run again or accept it after "
+            "a review session."
+        )
+    return {
+        "run_record": SOURCE_MASK_ANCHOR_ATTR,
+        "anchor": record.get("anchor"),
+        "anchor_source_kind": record.get("anchor_source_kind"),
+        "mask_run": mask_path,
+        "mask_component": component,
+        "mask_component_review_status_when_seeded": record.get("mask_component_review_status"),
+        "mask_component_review_status_at_acceptance": status,
+        # The name recorded when the boxes were placed, and the name today.
+        "mask_row_validity_rule_when_seeded": record.get("mask_row_validity_rule"),
+        "mask_row_validity_rule": rule,
+        "centroid_rule": record.get("centroid_rule"),
+        "crop_run": record.get("crop_run"),
+        "mask_rows_compared_at_acceptance": "equal to the record's mask_rows digests",
+        "mask_rows_at_acceptance": {
+            "digest_rule": ROW_PIXEL_DIGEST_RULE,
+            "channels": [component],
+            "row_count": len(rows),
+            "rows_sha256": rows_sha256(rows, [now[row] for row in rows]),
+        },
+        "box_count": record.get("box_count"),
+        "boxes_compared_at_acceptance": "equal to the record's " + WRITTEN_BOXES_KEY,
+        "boxes_at_acceptance": current,
+        "frames_reviewed_at_acceptance": False,
+    }
+
+
 # Every basis, by name. To add one, add an entry; no caller changes.
 _REVIEW_BASES: dict[str, ReviewBasis] = {
     REVIEW_BASIS_RECOVERED_HISTORICAL: ReviewBasis(method="manual", check=_recovered_historical),
     REVIEW_BASIS_DERIVED_FROM_KEYPOINTS: ReviewBasis(
         method="algorithmic", check=_derived_from_keypoints
     ),
+    REVIEW_BASIS_DERIVED_FROM_MASKS: ReviewBasis(method="algorithmic", check=_derived_from_masks),
 }
 REVIEW_BASES = tuple(_REVIEW_BASES)
 REVIEW_BASIS_METHOD = {name: basis.method for name, basis in _REVIEW_BASES.items()}
@@ -387,11 +563,15 @@ def recheck_accepted_review_basis(
 __all__ = [
     "ANCHOR_BOXES_SCHEMA_ID",
     "ANCHOR_KEYPOINT_SOURCE_RECOVERED_POSE",
+    "ANCHOR_SOURCE_KIND_MASK_CENTROID",
+    "MASK_ANCHOR_BOXES_SCHEMA_ID",
+    "MASK_ANCHOR_BOXES_SCHEMA_VERSION",
     "RECOVERED_BOXES_SCHEMA_ID",
     "RECOVERED_BOXES_SCHEMA_VERSION",
     "RECOVERED_BOXES_SOURCE_PATH",
     "REVIEW_BASES",
     "REVIEW_BASIS_DERIVED_FROM_KEYPOINTS",
+    "REVIEW_BASIS_DERIVED_FROM_MASKS",
     "REVIEW_BASIS_EVIDENCE_KEY",
     "REVIEW_BASIS_KEY",
     "REVIEW_BASIS_METHOD",
@@ -399,6 +579,7 @@ __all__ = [
     "ReviewBasis",
     "ReviewBasisError",
     "SOURCE_KEYPOINT_ANCHOR_ATTR",
+    "SOURCE_MASK_ANCHOR_ATTR",
     "SOURCE_RECOVERED_BOXES_ATTR",
     "WRITTEN_BOXES_DIGEST_RULE",
     "WRITTEN_BOXES_KEY",
