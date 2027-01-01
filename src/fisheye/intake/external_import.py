@@ -72,6 +72,8 @@ from fisheye.shared.external_intake_record import (
     EXTERNAL_DELIVERY_ATTR,
     EXTERNAL_INTAKE_RECORD_ATTR,
     EXTERNAL_INTAKE_RECORD_SCHEMA,
+    EXTERNAL_RECORDING_CONTEXT_ORIGIN_ATTR,
+    EXTERNAL_ROUTE_DEFAULT_ORIGIN,
 )
 from fisheye.shared.intake_class import (
     INTAKE_CLASS_ATTR,
@@ -138,8 +140,8 @@ ROUTE_DEFAULT_CONTEXT = {
     "recording_subtype": "free",
     "behavior_mode": "free",
 }
-RECORDING_CONTEXT_ORIGIN_ATTR = "recording_context_origin"
-ROUTE_DEFAULT_ORIGIN = "external_route_default_not_declared"
+RECORDING_CONTEXT_ORIGIN_ATTR = EXTERNAL_RECORDING_CONTEXT_ORIGIN_ATTR
+ROUTE_DEFAULT_ORIGIN = EXTERNAL_ROUTE_DEFAULT_ORIGIN
 
 MATERIALIZED_BY_LINK = "hard_link"
 MATERIALIZED_BY_COPY = "copy_across_filesystems"

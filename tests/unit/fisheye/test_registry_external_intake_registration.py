@@ -1029,6 +1029,28 @@ def test_the_same_frame_table_under_another_camera_serial_is_refused_with_a_read
 # --------------------------------------------------- prune and re-import
 
 
+def test_a_claim_states_the_frame_table_checksum_in_lower_case_only(tmp_path) -> None:
+    """The duplicate-frame-table trigger compares the stored text exactly, so
+    the same checksum in another letter case would pass it. No such claim can
+    reach the registry: the claim itself accepts 64 lower-case hex only."""
+
+    from fisheye.shared.source_recording_identity import (
+        SessionIdMinting,
+        SourceRecordingIdentityError,
+    )
+
+    recording = _imported(tmp_path)
+    manifest = json.loads(
+        (Path(recording["recording_dir"]) / "recording_manifest.json").read_text()
+    )
+    minting = manifest["session_id_minting"]
+    assert SessionIdMinting.from_mapping(minting).frame_table_sha256 == minting["frame_table_sha256"]
+    shouted = {**minting, "frame_table_sha256": minting["frame_table_sha256"].upper()}
+    assert shouted != minting
+    with pytest.raises(SourceRecordingIdentityError, match="64 lowercase hexadecimal"):
+        SessionIdMinting.from_mapping(shouted)
+
+
 def test_a_pruned_and_re_imported_external_recording_has_the_same_class(tmp_path) -> None:
     """``prune_stale_datasets`` never selects a dataset that is bound to a
     verified import, so the ``recordings`` row of an external recording stays,
