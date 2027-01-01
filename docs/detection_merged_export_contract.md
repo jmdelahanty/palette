@@ -161,6 +161,25 @@ Required keys:
   says what the check built on it does and does not cover). Added without a
   contract version bump; absent on exports made before it was added, and
   never added to them.
+- `box_sources`: present only when the source manifest names its box run
+  (`datasets[].box_source`, written by `prepare_detect_training
+  --refined-run`). `palette.detect_training_box_sources` version 1:
+  `sources`, one entry per source in source order, each `source_index`,
+  `dataset_id` and the manifest's box-source record (the refined run, the
+  review it was admitted on, the digests of its review status, acceptance
+  receipt, frame decisions and boxes, `boxes_bound_to_approval`, and the rule
+  that placed the boxes when a tool did). `boxes_bound_to_approval` is
+  `compared_with_boxes_at_acceptance` when the boxes equal the digest the
+  acceptance recorded (in the status of a review-basis run, or in the run's
+  `detect_review_box_binding` made at acceptance), and
+  `compared_with_boxes_bound_from_crop_run_evidence` when they equal a
+  binding added later on the proof of a crop run cut from that review; the
+  record's `box_binding` then cites the crop run. A session-reviewed run with
+  no binding is not exported. The box digest covers the instance
+  `frame_indices` and `bbox_norm_coords` (as `<i8` and `<f4`, in row order);
+  reviewed-negative frames are covered by the frame-decision digest. Added
+  without a contract version bump; a manifest without the record gives an
+  export without the key, unchanged in every other respect.
 
 ## Splits
 
@@ -376,6 +395,29 @@ Behavior:
   recordings; it refuses `--split`, and needs `--merge`.
 - `--dry-run` with `--split-strategy by_recording` checks the request and
   prints the frames each recording would give its split.
+- The exporter takes each source's boxes from the array its manifest names
+  and reads no review status of its own. When a manifest names its box run
+  (`box_source_selection`, and a `box_source` record on each dataset), every
+  named run is admitted again from its source store
+  (`fisheye.shared.zarr.detect_training_box_source`). The export, and
+  `--dry-run`, are refused unless the run is still a complete,
+  selector-ineligible training candidate, approved for training, bound to an
+  unchanged acceptance receipt and frame-decision run, with a box table that
+  passes the reviewed-table checks, and the result equals the manifest's
+  record, including its box digest. The manifest must agree with itself: the
+  selection names the run of every record, each dataset names that run's box
+  array and label group and no `crop_run`, and a record is carried by every
+  dataset or by none. A manifest with neither the selection nor a record is
+  exported as before. The per-dataset copy mode (no `--merge`) refuses a
+  manifest that carries a record: only the merged export checks and records
+  it.
+- What the admission shows about the boxes is what `boxes_bound_to_approval`
+  says, and no more: a binding added on crop-run evidence shows the boxes are
+  the ones the crops were cut from and that the store recorded no save of the
+  run after its approval, not that no box changed between the approval and
+  the crop step (a box changed by writing the array directly leaves no
+  record); and no binding is signed (maintainer's decision
+  of 2026-12-24, "The box binding" in `docs/training_data_workflow.md`).
 
 ## Validation Checklist
 

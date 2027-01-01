@@ -10,6 +10,7 @@ from typing import Iterable, Optional
 
 import zarr
 
+from fisheye.shared.detect_review_box_binding import BOX_BINDING_STATUS_KEY
 from fisheye.shared.refined_detect_resolution import resolve_detect_review_target
 
 
@@ -161,6 +162,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         payload: dict[str, object] = {}
         if isinstance(existing, dict) and not args.force:
             payload.update(existing)
+            # This tool writes no box binding, so the status it writes must
+            # not say one was written (fisheye.shared.detect_review_box_binding).
+            payload.pop(BOX_BINDING_STATUS_KEY, None)
         payload.setdefault("state", args.state)
         payload.setdefault("method", args.method)
         payload.setdefault("intended_use", args.intended_use)
