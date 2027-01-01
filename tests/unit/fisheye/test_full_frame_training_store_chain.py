@@ -43,6 +43,8 @@ from fisheye.shared.detect_review_box_binding import (
     BOUND_BY_ACCEPTANCE,
     BOX_BINDING_ATTR,
     BOX_BINDING_SCHEMA_ID,
+    BOX_BINDING_SCHEMA_VERSION,
+    BOX_BINDING_STATUS_KEY,
     row_digests,
     write_box_binding_at_acceptance,
 )
@@ -1477,8 +1479,10 @@ def test_accepting_a_from_scratch_run_binds_its_boxes_beside_the_status(
     assert binding["review_status_sha256"] == composition.canonical_json_sha256(status)
     assert binding["candidate_receipt_sha256"] == composition.canonical_json_sha256(dict(receipt))
     assert binding["frame_decision_digest"] == receipt["frame_decision_digest"]
-    # Beside the status and beside the from-scratch record, in neither.
+    # Beside the status and beside the from-scratch record, in neither. The
+    # status says only that the approval was made with a binding.
     assert not {"boxes", "box_binding", BOX_BINDING_ATTR} & set(status)
+    assert status[BOX_BINDING_STATUS_KEY] == BOX_BINDING_SCHEMA_VERSION == binding["schema_version"]
     assert run.attrs[FROM_SCRATCH_START_ATTR] == from_scratch_start_record(reason=REASON, frame_count=6)
     assert len(probes.from_scratch_detection_review_approved(values)) == 64
     assert len(probes.from_scratch_refined_detect_run(values)) == 64
@@ -1531,25 +1535,52 @@ def test_a_from_scratch_binding_does_not_outlive_the_review_it_was_made_for(
     assert len(probes.from_scratch_detection_review_approved(values)) == 64
 
 
-def test_a_from_scratch_run_without_its_binding_is_taken_by_the_gate_as_on_the_detector_route(
+def test_a_from_scratch_run_whose_binding_was_removed_is_refused_by_the_gate(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    """The gate compares a binding that is there; it does not require one.
+    """The status says the approval was made with a binding, so a missing one was removed.
 
-    That is the detector route's rule, kept for stores accepted before
-    bindings existed. No from-scratch run was accepted before then, so here a
-    missing binding can only have been removed; the gate still passes it, and
-    only the detection export's named-run admission refuses it.
+    ``accept_detect_review`` writes ``box_binding_schema_version`` into the
+    status of every approval it binds. Every from-scratch run is accepted
+    through it, so a from-scratch run without its binding is refused
+    everywhere the binding is read.
     """
 
     values = _reviewed_from_scratch_store(tmp_path, monkeypatch, capsys)
+    gate = probes.from_scratch_detection_review_approved(values)
+    _publish_crops(values, tmp_path, capsys)
+    assert _run_group(values).attrs["detect_review_status"][
+        BOX_BINDING_STATUS_KEY] == BOX_BINDING_SCHEMA_VERSION
+
     del _run_group(values, "r+").attrs[BOX_BINDING_ATTR]
 
-    assert len(probes.from_scratch_detection_review_approved(values)) == 64
+    run_path = f"refined_detect_runs/{values['refined_run']}"
+    refused = (f"{run_path}: its review status records that the approval was made with a box "
+               "binding \\(box_binding_schema_version\\), and the run carries none")
+    with pytest.raises(composition.TrainingDatasetCompositionError, match=refused):
+        composition.validate_training_detection_review_base(
+            values["training_zarr"], refined_run_id=values["refined_run"])
+    with pytest.raises(probes.ProbeNotSatisfied, match=refused):
+        probes.from_scratch_detection_review_approved(values)
+    with pytest.raises(probes.ProbeNotSatisfied, match=refused):
+        probes.full_frame_training_store_crop_run({**values, probes.GATE_EVIDENCE_KEY: gate})
+    # The crop step refuses too, before it copies anything.
+    with pytest.raises(composition.TrainingDatasetCompositionError, match=refused):
+        crop_cli.main([values["training_zarr"], "--sampled-images-full", "--roi-size", str(CROP),
+                       "--refined-detect-run", values["refined_run"],
+                       "--run-id", "crop_dan_v2", "--scratch-root", str(_scratch(tmp_path))])
+    assert not (Path(values["training_zarr"]) / "crop_runs" / "crop_dan_v2").exists()
+    # And the detection export's named-run admission, naming the run once.
     root = zarr.open_group(values["training_zarr"], mode="r", use_consolidated=False)
-    with pytest.raises(NamedRefinedRunError, match="carries no box binding"):
+    with pytest.raises(NamedRefinedRunError, match="and the run carries none") as named:
         admit_named_refined_detect_run(
             root, values["refined_run"], archive_path=values["training_zarr"])
+    assert str(named.value).count(run_path) == 1
+
+    # Accepted again with the command: bound again, and the gate holds.
+    assert _accept(values) == 0
+    capsys.readouterr()
+    assert len(probes.from_scratch_detection_review_approved(values)) == 64
 
 
 def test_a_from_scratch_run_names_no_review_basis_and_the_gate_checks_one_if_named(
