@@ -19,6 +19,11 @@ from ._exact_tabular_run_schema import (
     validate_exact_manifest,
 )
 
+# Parent attribute of ``analysis/swim_bout_runs`` that maps a bout-segmentation
+# recipe id to that recipe's current run.  Written, validated and resolved by
+# ``fisheye.analysis.swim_bout_recipe_selection``; it is not a selector of the
+# default run and is not part of any selection snapshot.
+SWIM_BOUT_RECIPE_SELECTION_ATTR = "bout_segmentation_recipe_selection"
 SWIM_BOUT_RUN_SCHEMA_ID = "palette.swim_bout_runs"
 SWIM_BOUT_RUN_SCHEMA_VERSION = 8
 SWIM_BOUT_LAYOUT = "compact_tabular_v2"

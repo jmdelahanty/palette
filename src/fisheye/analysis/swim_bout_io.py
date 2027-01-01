@@ -33,6 +33,7 @@ from fisheye.shared.zarr_helpers import (
     zarr_group_keys,
 )
 from fisheye.analysis.swim_bout_schema import (
+    SWIM_BOUT_RECIPE_SELECTION_ATTR,
     SWIM_BOUT_LAYOUT,
     SWIM_BOUT_RUN_SCHEMA_ID,
     SWIM_BOUT_RUN_SCHEMA_VERSION,
@@ -64,6 +65,13 @@ SPEED_LEVEL_ALIASES: Mapping[str, str] = {
     "speed_exp": "speed_exponential",
     "speed_exponential": "speed_exponential",
 }
+
+
+# Detection methods whose bouts are speed-defined: every row has the speed
+# fields consumers of the exact candidate readers were written for.  A run of
+# another method (``megabouts_trajectory`` has no speed peak: ``peak_frame`` is
+# -1 and ``peak_time_s`` NaN) is handed out only to a caller that names it.
+SPEED_DETECTION_METHODS = ("threshold", "peak", "peak_event")
 
 
 class SwimBoutIOError(ValueError):
@@ -267,6 +275,9 @@ class SwimBoutRunVersion:
     complete: bool
     selector_eligible: bool
     is_selected: bool
+    # The recipe id whose selection names this run, as the parent attribute
+    # states it; ``resolve_swim_bout_run_for_recipe`` is what validates it.
+    selected_for_recipe: Optional[str]
     source_track_kinematics_run: Optional[str]
     track_id: Optional[int]
     schema_version: Optional[int]
@@ -304,6 +315,13 @@ def list_swim_bout_run_versions(
         parent,
         legacy_default=legacy_compatibility,
     )
+    selection = _attrs_dict(parent).get(SWIM_BOUT_RECIPE_SELECTION_ATTR)
+    selections = selection.get("selections") if isinstance(selection, Mapping) else None
+    recipe_by_run = {
+        str(entry.get("run_name")): str(recipe_id)
+        for recipe_id, entry in (selections.items() if isinstance(selections, Mapping) else ())
+        if isinstance(entry, Mapping)
+    }
     versions: list[SwimBoutRunVersion] = []
     for run_name in _group_names(parent):
         run_group = parent[run_name]
@@ -332,6 +350,7 @@ def list_swim_bout_run_versions(
                 ),
                 selector_eligible=is_run_selector_eligible(run_group),
                 is_selected=selected_name is not None and str(selected_name) == str(run_name),
+                selected_for_recipe=recipe_by_run.get(str(run_name)),
                 source_track_kinematics_run=(
                     str(attrs["source_track_kinematics_run"])
                     if attrs.get("source_track_kinematics_run") is not None
@@ -379,6 +398,7 @@ def load_exact_selector_ineligible_swim_bout_tables(
     candidate_id: int | None = None,
     signal_id: int | None = None,
     speed_level: str | None = None,
+    accepted_detection_methods: tuple[str, ...] = SPEED_DETECTION_METHODS,
 ) -> SwimBoutTables:
     """Load one signal from an exact complete selector-ineligible v8 run.
 
@@ -390,10 +410,13 @@ def load_exact_selector_ineligible_swim_bout_tables(
     This boundary accepts only the maintained compact schema and never accepts
     a selector alias, path, historical layout, or implicit compatibility mode.
 
-    A ``megabouts_trajectory`` run is read here like any other candidate.  It
-    has no speed peak: ``bouts.peak_frame`` is -1, ``bouts.peak_time_s`` is NaN
-    and ``peak_events`` is empty; the Megabouts activity peak of each bout is
-    in the run's ``megabouts_segments/peak_frame`` array.
+    The run's detection method must be one of ``accepted_detection_methods``,
+    by default the speed methods.  A ``megabouts_trajectory`` run is refused
+    unless the caller names that method: it has no speed peak
+    (``bouts.peak_frame`` is -1, ``bouts.peak_time_s`` is NaN, ``peak_events``
+    is empty; the Megabouts activity peak of each bout is in the run's
+    ``megabouts_segments/peak_frame`` array), so a consumer written for speed
+    bouts must not receive one by run name alone.
     """
 
     requested, run_group, selected_candidate, selected_signal = (
@@ -403,6 +426,7 @@ def load_exact_selector_ineligible_swim_bout_tables(
             candidate_id=candidate_id,
             signal_id=signal_id,
             speed_level=speed_level,
+            accepted_detection_methods=accepted_detection_methods,
         )
     )
     selected = _load_compact_v2_tables(
@@ -425,9 +449,18 @@ def _resolve_exact_selector_ineligible_selection(
     signal_id: int | None,
     speed_level: str | None,
     swim_bout_parent: zarr.Group | None = None,
+    accepted_detection_methods: tuple[str, ...] = SPEED_DETECTION_METHODS,
 ) -> tuple[str, zarr.Group, SwimBoutCandidate, SwimBoutSignalVariant]:
     if type(run_name) is not str:
         raise TypeError("run_name must be one exact string.")
+    if (
+        type(accepted_detection_methods) is not tuple
+        or not accepted_detection_methods
+        or any(type(method) is not str or not method for method in accepted_detection_methods)
+    ):
+        raise TypeError(
+            "accepted_detection_methods must be a non-empty tuple of method names."
+        )
     for field_name, value in (
         ("candidate_id", candidate_id),
         ("signal_id", signal_id),
@@ -493,6 +526,16 @@ def _resolve_exact_selector_ineligible_selection(
             else int(candidate_id)
         ),
     )
+    # The method as the reader itself resolves it for this candidate (its
+    # candidate row, else the run attribute); "unknown" is accepted by nobody.
+    detection_method = selected_candidate.detection_method
+    if detection_method not in accepted_detection_methods:
+        raise SwimBoutIOError(
+            f"Swim-bout run {requested!r} was made by detection method "
+            f"{detection_method!r}; this read accepts "
+            f"{', '.join(accepted_detection_methods)}. A caller that can use such "
+            "bouts names the method in accepted_detection_methods."
+        )
     selected_signal = _resolve_signal(
         selected_candidate,
         signal_id=None if signal_id is None else int(signal_id),
@@ -512,12 +555,14 @@ def load_exact_selector_ineligible_default_swim_bout_tables(
     root: zarr.Group,
     *,
     run_name: str,
+    accepted_detection_methods: tuple[str, ...] = SPEED_DETECTION_METHODS,
 ) -> SwimBoutTables:
     """Load the default signal from one exact selector-ineligible v8 run."""
 
     return load_exact_selector_ineligible_swim_bout_tables(
         root,
         run_name=run_name,
+        accepted_detection_methods=accepted_detection_methods,
     )
 
 
@@ -529,6 +574,7 @@ def load_exact_selector_ineligible_swim_bout_events(
     signal_id: int | None = None,
     speed_level: str | None = None,
     swim_bout_parent: zarr.Group | None = None,
+    accepted_detection_methods: tuple[str, ...] = SPEED_DETECTION_METHODS,
 ) -> SwimBoutEvents:
     """Load only exact selector-ineligible bout rows for discovery/timelines.
 
@@ -545,6 +591,7 @@ def load_exact_selector_ineligible_swim_bout_events(
             signal_id=signal_id,
             speed_level=speed_level,
             swim_bout_parent=swim_bout_parent,
+            accepted_detection_methods=accepted_detection_methods,
         )
     )
     tables = _require_child(run_group, "tables")
@@ -582,6 +629,7 @@ def load_exact_selector_ineligible_swim_bout_overlay_tables(
     speed_level: str | None = None,
     swim_bout_parent: zarr.Group | None = None,
     authoritative_frame_indices: np.ndarray | None = None,
+    accepted_detection_methods: tuple[str, ...] = SPEED_DETECTION_METHODS,
 ) -> SwimBoutOverlayTables:
     """Load the bounded persisted surfaces used by interactive bout overlays.
 
@@ -600,6 +648,7 @@ def load_exact_selector_ineligible_swim_bout_overlay_tables(
             signal_id=signal_id,
             speed_level=speed_level,
             swim_bout_parent=swim_bout_parent,
+            accepted_detection_methods=accepted_detection_methods,
         )
     )
     tables = _require_child(run_group, "tables")

@@ -351,8 +351,13 @@ def test_a_megabouts_run_is_listed_with_its_recipe_and_read_as_a_named_candidate
     # Ordinary readers still get the speed-peak run.
     assert resolve_swim_bout_candidate(root).run_name == "speed_bouts"
 
-    # The candidate reader hands out a Megabouts run by its exact name.
-    tables = load_exact_selector_ineligible_swim_bout_tables(root, run_name="megabouts_bouts")
+    # The candidate reader hands out a Megabouts run by its exact name only
+    # to a caller that names the method: its speed-peak fields are empty.
+    with pytest.raises(SwimBoutIOError, match="was made by detection method 'megabouts_trajectory'"):
+        load_exact_selector_ineligible_swim_bout_tables(root, run_name="megabouts_bouts")
+    tables = load_exact_selector_ineligible_swim_bout_tables(
+        root, run_name="megabouts_bouts", accepted_detection_methods=("megabouts_trajectory",)
+    )
     assert tables.run_name == "megabouts_bouts"
     np.testing.assert_array_equal(
         np.asarray(tables.bouts)["start_frame"],

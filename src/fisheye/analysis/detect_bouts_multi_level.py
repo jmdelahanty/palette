@@ -3525,6 +3525,29 @@ def detect_and_save_bouts(
                 f"Swim bout run '{run_name}' already exists. Use --overwrite, "
                 "a different name, or delete the existing run."
             )
+        from fisheye.analysis.swim_bout_schema import (
+            SWIM_BOUT_RECIPE_SELECTION_ATTR,
+        )
+
+        recipe_selection = swim_bout_runs.attrs.get(SWIM_BOUT_RECIPE_SELECTION_ATTR)
+        recipe_selections = (
+            recipe_selection.get("selections") if isinstance(recipe_selection, Mapping) else None
+        )
+        selected_for = sorted(
+            str(recipe_id)
+            for recipe_id, entry in (
+                recipe_selections.items() if isinstance(recipe_selections, Mapping) else ()
+            )
+            if isinstance(entry, Mapping) and str(entry.get("run_name")) == str(run_name)
+        )
+        if selected_for:
+            # Whatever the method: replacing it would leave the recipe's
+            # selection naming a different run than the one that was selected.
+            raise ValueError(
+                f"Refusing to overwrite swim-bout run {run_name!r}: it is the selected "
+                f"run of recipe {', '.join(selected_for)}. Write the new run under its "
+                "own name and select it."
+            )
         if megabouts_recipe is not None:
             # A Megabouts run is never the selected run, so it must not take
             # the place of one, nor of a run made by another method.

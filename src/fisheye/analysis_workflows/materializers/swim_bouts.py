@@ -26,7 +26,11 @@ from ...analysis.swim_bout_frame_axis import (
     canonical_frame_axis_sha256,
     resolve_swim_bout_frame_axis,
 )
-from ...analysis.swim_bout_schema import validate_swim_bout_array_manifest
+from ...analysis.swim_bout_recipe_selection import select_megabouts_run_for_recipe
+from ...analysis.swim_bout_schema import (
+    SWIM_BOUT_RECIPE_SELECTION_ATTR,
+    validate_swim_bout_array_manifest,
+)
 from ...shared.json_safety import json_attr_safe
 from ...shared.metadata import resolve_persisted_artifact_fps
 from ...shared.run_provenance import build_run_provenance_from_stage_record
@@ -65,6 +69,11 @@ class SwimBoutMaterializationPlan:
     writer_arguments: tuple[str, ...]
     promote: bool
     parent_selector_attrs: Mapping[str, Any]
+    # Make the published run its recipe's current run (Megabouts runs only).
+    select_for_recipe: bool = False
+    # The recipe-selection attribute as it was when the plan was made
+    # (``None`` when the parent had none).
+    parent_recipe_selection: Any = None
 
     @property
     def local_run_path(self) -> Path:
@@ -91,6 +100,8 @@ class SwimBoutMaterializationPlan:
             "promote": self.promote,
             "selector_eligible": self.promote,
             "parent_selector_attrs": dict(self.parent_selector_attrs),
+            "select_for_recipe": self.select_for_recipe,
+            "parent_recipe_selection": json_attr_safe(self.parent_recipe_selection),
         }
 
 
@@ -99,6 +110,23 @@ def _validate_run_name(run_name: str) -> str:
     if not value or value in {".", ".."} or "/" in value or "\\" in value:
         raise ValueError(f"Unsafe swim-bout run name: {run_name!r}.")
     return value
+
+
+def _recipe_selection(parent: Any | None) -> Any:
+    if parent is None or SWIM_BOUT_RECIPE_SELECTION_ATTR not in parent.attrs:
+        return None
+    return json_attr_safe(parent.attrs[SWIM_BOUT_RECIPE_SELECTION_ATTR])
+
+
+def _selections_of_other_recipes(selection: Any, recipe_id: str) -> dict[str, Any]:
+    """The entries of every recipe except ``recipe_id``."""
+
+    entries = selection.get("selections") if isinstance(selection, Mapping) else None
+    return {
+        str(name): entry
+        for name, entry in (entries.items() if isinstance(entries, Mapping) else ())
+        if str(name) != recipe_id
+    }
 
 
 def _selector_attrs(parent: Any | None) -> dict[str, Any]:
@@ -118,6 +146,7 @@ def build_swim_bout_materialization_plan(
     run_name: str,
     writer_arguments: Sequence[str] = (),
     promote: bool = True,
+    select_for_recipe: bool = False,
 ) -> SwimBoutMaterializationPlan:
     source = Path(source_zarr).expanduser().resolve()
     scratch = Path(scratch_root).expanduser().resolve()
@@ -137,6 +166,14 @@ def build_swim_bout_materialization_plan(
     forwarded = tuple(str(value) for value in writer_arguments)
     if promote and _requests_megabouts(forwarded):
         raise ValueError(MEGABOUTS_PROMOTION_REFUSAL)
+    if type(select_for_recipe) is not bool:
+        raise TypeError("select_for_recipe must be the exact boolean.")
+    if select_for_recipe and (promote or not _requests_megabouts(forwarded)):
+        raise ValueError(
+            "Selecting a run for its recipe applies to a megabouts_trajectory run "
+            "published with --selector-ineligible. The default recipe's run is the "
+            "selected run."
+        )
     forbidden = sorted(
         argument.split("=", 1)[0]
         for argument in forwarded
@@ -162,6 +199,8 @@ def build_swim_bout_materialization_plan(
         writer_arguments=forwarded,
         promote=promote,
         parent_selector_attrs=MappingProxyType(_selector_attrs(parent)),
+        select_for_recipe=select_for_recipe,
+        parent_recipe_selection=_recipe_selection(parent),
     )
 
 
@@ -393,6 +432,11 @@ def publish_swim_bout_run(
             raise RuntimeError(
                 "Selector-ineligible swim-bout publication changed parent selectors."
             )
+        if _recipe_selection(parent) != json_attr_safe(plan.parent_recipe_selection):
+            raise RuntimeError(
+                "Swim-bout publication changed the recipe selection before its own "
+                "selection step."
+            )
 
     def activate(
         _root: zarr.Group,
@@ -443,6 +487,43 @@ def publish_swim_bout_run(
             raise RuntimeError(
                 "Consolidated swim-bout canary is not complete and selector-ineligible."
             )
+        if not plan.select_for_recipe:
+            return
+        # Last step: the run is published, validated and visible.  Only now
+        # does it become its recipe's current run; the default selectors and
+        # the other recipes' entries stay as they were.
+        if _recipe_selection(parent) != json_attr_safe(plan.parent_recipe_selection):
+            raise RuntimeError(
+                "The swim-bout recipe selection changed while this run was published."
+            )
+        written = select_megabouts_run_for_recipe(
+            parent,
+            plan.run_name,
+            selected_by="fisheye.analysis_workflows.materializers.swim_bouts",
+        )
+        selected_recipes = [
+            recipe_id
+            for recipe_id, entry in written["selections"].items()
+            if entry["run_name"] == plan.run_name
+        ]
+        if len(selected_recipes) != 1:
+            raise RuntimeError("Recipe selection does not name this run exactly once.")
+        if _selector_attrs(parent) != dict(plan.parent_selector_attrs):
+            raise RuntimeError("Recipe selection changed the default selectors.")
+        if _selections_of_other_recipes(
+            _recipe_selection(parent), selected_recipes[0]
+        ) != _selections_of_other_recipes(
+            json_attr_safe(plan.parent_recipe_selection), selected_recipes[0]
+        ):
+            raise RuntimeError("Recipe selection changed another recipe's entry.")
+        consolidate_metadata_capture_expected_warnings(plan.source_zarr)
+        consolidated_parent = open_zarr_root(
+            plan.source_zarr, mode="r", use_consolidated=True
+        )["analysis/swim_bout_runs"]
+        if _recipe_selection(consolidated_parent) != _recipe_selection(parent):
+            raise RuntimeError(
+                "Consolidated metadata does not hold the swim-bout recipe selection."
+            )
 
     def repair_failed(_target: Path) -> None:
         if not plan.promote:
@@ -489,6 +570,7 @@ def materialize_swim_bouts(
     run_name: str,
     writer_arguments: Sequence[str] = (),
     promote: bool = True,
+    select_for_recipe: bool = False,
     copy_backend: str = "rsync",
     apply: bool = False,
     keep_scratch: bool = False,
@@ -499,6 +581,7 @@ def materialize_swim_bouts(
         run_name=run_name,
         writer_arguments=writer_arguments,
         promote=promote,
+        select_for_recipe=select_for_recipe,
     )
     result: dict[str, Any] = {
         "schema_id": MATERIALIZATION_SCHEMA_ID,
@@ -585,6 +668,15 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Publish one exact named canary without changing parent selectors.",
     )
+    parser.add_argument(
+        "--select-for-recipe",
+        action="store_true",
+        help=(
+            "After publishing a megabouts_trajectory run with --selector-ineligible, "
+            "make it the current run of its bout-segmentation recipe. The default "
+            "run and other recipes' selections are not changed."
+        ),
+    )
     parser.add_argument("--report", type=Path)
     parser.add_argument("--json", action="store_true")
     return parser
@@ -604,6 +696,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_name=args.run_name,
         writer_arguments=writer_arguments,
         promote=not args.selector_ineligible,
+        select_for_recipe=args.select_for_recipe,
         copy_backend=args.copy_backend,
         apply=args.apply,
         keep_scratch=args.keep_scratch,

@@ -2127,8 +2127,41 @@ compact tables, with these differences:
   `megabouts_segmentation_summary`.
 - Such a run is always `stage_selector_eligible=false` and is never named by
   `latest` or `latest_complete`. List runs with
-  `swim_bout_io.list_swim_bout_run_versions`; read one by its exact name with
-  `swim_bout_io.load_exact_selector_ineligible_swim_bout_tables`.
+  `swim_bout_io.list_swim_bout_run_versions`.
+- The exact candidate readers (`swim_bout_io.load_exact_selector_ineligible_*`)
+  refuse a run whose detection method the caller did not name; they accept
+  the speed methods by default, and a Megabouts run only with
+  `accepted_detection_methods=("megabouts_trajectory",)`.
+
+#### Selection per bout-segmentation recipe
+
+`analysis/swim_bout_runs` may carry the attribute
+`bout_segmentation_recipe_selection`, which records for each recipe which run
+is that recipe's current one:
+
+```json
+{"schema_id": "palette.swim_bout_recipe_selection", "schema_version": 1,
+ "selections": {"<recipe_id>": {"run_name": "...", "recipe_sha256": "...",
+   "detection_method": "megabouts_trajectory",
+   "selected_at_utc": "...", "selected_by": "..."}}}
+```
+
+- It is a selection, not an authority: it claims no review. It is separate
+  from `latest`, `latest_complete` and `authoritative_run`, which keep naming
+  the default run, and it is not part of any `selection_snapshot` or source
+  binding digest.
+- Only complete, selector-ineligible `megabouts_trajectory` runs that store
+  exactly a registered recipe are selected. The swim-bout materializer writes
+  the entry as its last step (`--selector-ineligible --select-for-recipe`),
+  after the run is published and validated, and then consolidates. A run the
+  map names is never overwritten by the writer.
+- `swim_bout_recipe_selection.resolve_swim_bout_run_for_recipe(zarr_path,
+  recipe_id)` resolves a recipe to its run and
+  `load_swim_bout_tables_for_recipe` reads it. Both open the store without
+  consolidated metadata, re-check the run against the registered recipe, and
+  never fall back to the default run. The default recipe
+  (`palette_speed_peak_event.v1`) has no entry: it resolves to the selected
+  run, and only if that run's recorded settings are the maintained ones.
 
 Frame boundary fields (`start_frame`, `end_frame`, `core_start_frame`,
 `core_end_frame`) are authoritative for row alignment and array slicing.
