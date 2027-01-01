@@ -4,6 +4,10 @@
 Standard library only; the runner supplies git, gh and a read-only GH_TOKEN.
 The inventory is guarded against workflow drift by test_ci_required.py.
 Partial reruns deliberately fail: use GitHub's "Re-run all jobs" instead.
+
+Only a full run can pass. A fast per-pull-request run (docs/ci_modes.md)
+skips the test shards by contract, so this gate fails it by name before it
+looks at anything else: a fast run is never merge evidence.
 """
 
 from __future__ import annotations
@@ -27,6 +31,24 @@ SINGLE_JOBS = {
     "quality": "package and collection",
 }
 SHARD_COUNT = 16
+# The job that decides full or fast. This gate requires its success itself;
+# it is deliberately not one of the ruleset's required contexts, whose exact
+# inventory scripts/check_main_integration_tree.py pins.
+MODE_JOB = "ci-mode"
+MODE_JOB_NAME = "ci mode"
+FULL_MODE = "full"
+FAST_MODE = "fast"
+FAST_RUN_MESSAGE = (
+    "fast run: this is not merge evidence; merge goes through a batch branch "
+    "or the ci-full label"
+)
+# Jobs that exist only in a fast run. In a full run they are skipped; one that
+# ran means the jobs disagree about the mode.
+FAST_ONLY_JOB = "ci-fast"
+# A skipped matrix job is reported under a collapsed name, so match the
+# prefix of its display name and its bare job id.
+FAST_ONLY_JOB_PREFIX = "fast tests"
+FAST_ONLY_JOB_ID = "fast-tests"
 RERUN_HELP = (
     'Use "Re-run all jobs"; evidence from partial/older attempts is not reused.'
 )
@@ -86,8 +108,29 @@ def required_names() -> tuple[str, ...]:
     )
 
 
+def validate_mode(mode: object) -> None:
+    """Refuse every run that is not explicitly the full suite."""
+
+    if mode == FAST_MODE:
+        raise GateError(FAST_RUN_MESSAGE)
+    if mode != FULL_MODE:
+        raise GateError(
+            "The run's mode is missing or unknown; only a full run is merge evidence"
+        )
+
+
+def is_fast_only_job(name: str) -> bool:
+    return name in {FAST_ONLY_JOB, FAST_ONLY_JOB_ID} or name.startswith(
+        FAST_ONLY_JOB_PREFIX
+    )
+
+
 def validate_needs(needs: object) -> None:
-    if not isinstance(needs, dict) or set(needs) != {*SINGLE_JOBS, "tests"}:
+    if not isinstance(needs, dict) or set(needs) != {
+        *SINGLE_JOBS,
+        "tests",
+        MODE_JOB,
+    }:
         raise GateError("Dependency inventory does not match the CI contract")
     failed = [
         name
@@ -124,7 +167,7 @@ def validate_run(run: object, context: Context) -> None:
 
 
 def validate_jobs(jobs: list[dict], context: Context) -> None:
-    expected = set(required_names())
+    expected = {*required_names(), MODE_JOB_NAME}
     seen_names: set[str] = set()
     seen_ids: set[int] = set()
     failed = []
@@ -158,6 +201,11 @@ def validate_jobs(jobs: list[dict], context: Context) -> None:
                 raise GateError(
                     f"Unexpected terminal gate state ({status}/{conclusion})"
                 )
+            continue
+        if is_fast_only_job(name):
+            # Skipped, or not yet resolved to skipped; it is never evidence.
+            if job.get("conclusion") not in (None, "skipped"):
+                raise GateError(f"Fast-only job ran in a full run: {name}")
             continue
         if name not in expected:
             raise GateError(f"Unexpected job: {name}; update the reviewed CI contract")
@@ -334,6 +382,7 @@ def main(environ: Mapping[str, str] | None = None) -> int:
             env["GITHUB_SHA"],
             env["GITHUB_EVENT_NAME"],
         )
+        validate_mode(env["CI_REQUIRED_MODE"])
         validate_needs(json.loads(env["CI_REQUIRED_NEEDS"]))
         if checked_out_sha() != context.tested_sha:
             raise GateError("Checkout does not match the workflow's tested commit")
@@ -360,7 +409,8 @@ def main(environ: Mapping[str, str] | None = None) -> int:
         + json.dumps(attestation, sort_keys=True, separators=(",", ":"))
     )
     print(
-        f"ci-required: PASS: all {len(required_names())} required jobs succeeded; "
+        f"ci-required: PASS: all {len(required_names())} required jobs and the "
+        f"{MODE_JOB_NAME} job succeeded in a full run; "
         f"run={context.run_id}, attempt={context.attempt}, "
         f"head={context.head_sha}, tested={context.tested_sha}"
     )

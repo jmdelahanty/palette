@@ -12,6 +12,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Decides once whether this run is the full suite or the fast
+  # per-pull-request run (docs/ci_modes.md). Every doubt resolves to full.
+  ci-mode:
+    name: ci mode
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      parts: ${{ steps.plan.outputs.parts }}
+      plan: ${{ steps.plan.outputs.plan }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Decide the run's mode
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/ci_select_tests.py plan
+
   generated-artifacts:
     name: generated artifacts
     runs-on: ubuntu-latest
@@ -221,9 +251,14 @@ jobs:
       - name: Report pytest duration baseline coverage
         run: python scripts/ci_pytest_timings.py --report
 
+  # The full suite. Skipped by contract in a fast run, where ci-required then
+  # fails: shards that did not run are never merge evidence.
   tests:
     name: non-gpu tests (shard ${{ matrix.shard }})
-    needs: generated-artifacts
+    needs:
+      - ci-mode
+      - generated-artifacts
+    if: needs.ci-mode.outputs.mode == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -368,13 +403,104 @@ jobs:
           path: .pytest_cache/palette-subject-shape-fixture
           key: palette-subject-shape-fixture-v1-${{ runner.os }}-${{ github.sha }}
 
+  # Fast run only: the guard tests in tests/ci_guard_tests.txt and the tests
+  # scripts/ci_select_tests.py relates to the changed files.
+  fast-tests:
+    name: fast tests (part ${{ matrix.part }})
+    needs:
+      - ci-mode
+      - generated-artifacts
+    if: needs.ci-mode.outputs.mode == 'fast'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.ci-mode.outputs.parts || '[0]') }}
+    env:
+      MPLBACKEND: Agg
+      PALETTE_PYTHON: python
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            ci-constraints.txt
+            requirements-megabouts.txt
+
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install -c ci-constraints.txt --upgrade pip
+          python -m pip install -c ci-constraints.txt -e ".[dev,gpu]"
+          # Megabouts pins numpy 1.26; see requirements-megabouts.txt.
+          python -m pip install --no-deps --require-hashes -r requirements-megabouts.txt
+
+      - name: Restore canonical subject-shape source fixture
+        uses: actions/cache/restore@v4
+        with:
+          path: .pytest_cache/palette-subject-shape-fixture
+          key: palette-subject-shape-fixture-v1-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            palette-subject-shape-fixture-v1-${{ runner.os }}-
+
+      - name: Run guard tests and the tests related to the change
+        env:
+          CI_FAST_PLAN: ${{ needs.ci-mode.outputs.plan }}
+        run: python scripts/ci_select_tests.py run-part --index "${{ matrix.part }}"
+
+  # The per-pull-request signal: green when a fast run's static checks, guard
+  # tests and related tests all passed. It is not merge evidence and is not a
+  # required check. Skipped in a full run, where ci-required is the signal.
+  ci-fast:
+    name: ci-fast
+    if: always() && needs.ci-mode.outputs.mode != 'full'
+    needs:
+      - ci-mode
+      - generated-artifacts
+      - import-boundaries
+      - file-size-ratchet
+      - zarr-open-mode-ratchet
+      - observed-metadata-literals
+      - contract-freshness
+      - quality
+      - fast-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Require a passing fast run
+        env:
+          CI_MODE: ${{ needs.ci-mode.outputs.mode }}
+          CI_FAST_NEEDS: ${{ toJSON(needs) }}
+        run: python scripts/ci_select_tests.py gate
+
   # Success-only gate: needs.tests.result alone cannot prove every matrix shard
   # existed and succeeded. Inspect the exact run attempt's complete job inventory.
   # On retry, use "Re-run all jobs"; partial attempts deliberately fail closed.
+  # In a fast run it fails on purpose, first thing, with one line saying so.
   ci-required:
     name: ci-required
     if: always()
     needs:
+      - ci-mode
       - generated-artifacts
       - import-boundaries
       - file-size-ratchet
@@ -405,5 +531,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CI_REQUIRED_NEEDS: ${{ toJSON(needs) }}
+          CI_REQUIRED_MODE: ${{ needs.ci-mode.outputs.mode }}
           CI_REQUIRED_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: scripts/py scripts/ci_required.py

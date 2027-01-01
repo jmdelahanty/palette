@@ -46,13 +46,16 @@ def jobs(context):
             "status": "completed",
             "conclusion": "success",
         }
-        for index, name in enumerate(gate.required_names())
+        for index, name in enumerate((*gate.required_names(), gate.MODE_JOB_NAME))
     ]
 
 
 @pytest.fixture
 def needs():
-    return {name: {"result": "success"} for name in (*gate.SINGLE_JOBS, "tests")}
+    return {
+        name: {"result": "success"}
+        for name in (*gate.SINGLE_JOBS, "tests", gate.MODE_JOB)
+    }
 
 
 def test_exact_success_inventory_passes(context, run, jobs, needs):
@@ -90,7 +93,7 @@ def test_workflow_dispatch_context_requires_the_same_tested_commit():
         "",
     ],
 )
-@pytest.mark.parametrize("index", [0, 7, 22])
+@pytest.mark.parametrize("index", [0, 7, 22, 23])
 def test_non_success_is_blocking_even_when_needs_says_success(
     context,
     jobs,
@@ -111,7 +114,7 @@ def test_success_requires_completed_status(context, jobs, status):
         gate.validate_jobs(jobs, context)
 
 
-@pytest.mark.parametrize("index", range(23))
+@pytest.mark.parametrize("index", range(24))
 def test_every_required_job_must_exist(context, jobs, index):
     del jobs[index]
     with pytest.raises(gate.GateError, match="Missing required jobs"):
@@ -120,7 +123,8 @@ def test_every_required_job_must_exist(context, jobs, index):
 
 def test_collapsed_skipped_matrix_does_not_count_as_sixteen_shards(context, jobs):
     jobs = jobs[:7] + [
-        {**jobs[7], "name": "non-gpu tests (shard)", "conclusion": "skipped"}
+        {**jobs[7], "name": "non-gpu tests (shard)", "conclusion": "skipped"},
+        jobs[23],
     ]
     with pytest.raises(gate.GateError):
         gate.validate_jobs(jobs, context)
@@ -264,8 +268,8 @@ def test_full_rerun_passes_but_partial_or_mixed_attempts_fail(context, run, jobs
 
 def test_paginated_api_evidence_is_complete(context, jobs):
     pages = [
-        {"total_count": 23, "jobs": jobs[:10]},
-        {"total_count": 23, "jobs": jobs[10:]},
+        {"total_count": 24, "jobs": jobs[:10]},
+        {"total_count": 24, "jobs": jobs[10:]},
     ]
     assert gate.jobs_from_pages(pages) == jobs
     gate.validate_jobs(gate.jobs_from_pages(pages), context)
@@ -319,6 +323,7 @@ def environ(needs, event_path):
         "GITHUB_REF": "refs/pull/7/merge",
         "CI_REQUIRED_HEAD_SHA": SHA,
         "CI_REQUIRED_NEEDS": json.dumps(needs),
+        "CI_REQUIRED_MODE": "full",
     }
 
 
@@ -551,10 +556,127 @@ def test_api_errors_fail_closed_without_leaking_output(monkeypatch, failure, cap
     assert "secret" not in capsys.readouterr().err
 
 
+def _fast_only_jobs(context, jobs, conclusion, status="completed"):
+    return [
+        {
+            **jobs[0],
+            "id": 900 + index,
+            "name": name,
+            "status": status,
+            "conclusion": conclusion,
+        }
+        for index, name in enumerate(
+            (
+                "ci-fast",
+                "fast tests (part 0)",
+                "fast tests (part)",
+                "fast tests (part ${{ matrix.part }})",
+                "fast-tests",
+            )
+        )
+    ]
+
+
+def test_full_run_accepts_skipped_fast_only_jobs(context, jobs):
+    gate.validate_jobs(jobs + _fast_only_jobs(context, jobs, "skipped"), context)
+    # Not yet resolved to skipped when the gate reads the inventory.
+    gate.validate_jobs(jobs + _fast_only_jobs(context, jobs, None, "queued"), context)
+    # They are optional: a full run without them is the same evidence.
+    gate.validate_jobs(jobs, context)
+
+
+@pytest.mark.parametrize("conclusion", ["success", "failure", "cancelled", "neutral"])
+def test_fast_only_job_that_ran_in_a_full_run_fails(context, jobs, conclusion):
+    with pytest.raises(gate.GateError, match="Fast-only job ran in a full run"):
+        gate.validate_jobs(jobs + _fast_only_jobs(context, jobs, conclusion), context)
+
+
+def test_skipped_fast_only_jobs_never_replace_a_required_job(context, jobs):
+    with pytest.raises(gate.GateError, match="Missing required jobs"):
+        gate.validate_jobs(
+            jobs[:-1] + _fast_only_jobs(context, jobs, "skipped"), context
+        )
+
+
+@pytest.mark.parametrize(
+    "name", ["fast", "ci-fast 2", "non-gpu fast tests", "Fast tests (part 0)"]
+)
+def test_only_the_named_fast_jobs_are_tolerated(context, jobs, name):
+    extra = {**jobs[0], "id": 999, "name": name, "conclusion": "skipped"}
+    with pytest.raises(gate.GateError, match="Unexpected"):
+        gate.validate_jobs(jobs + [extra], context)
+
+
+def test_fast_run_fails_first_with_the_one_line_reason(environ, monkeypatch, capsys):
+    def no_commands(args, **kwargs):
+        raise AssertionError(f"a fast run must fail before running {args}")
+
+    monkeypatch.setattr(gate.subprocess, "run", no_commands)
+    environ["CI_REQUIRED_MODE"] = "fast"
+    # Even with every dependency reported successful.
+    assert gate.main(environ) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip() == (
+        "ci-required: FAIL: fast run: this is not merge evidence; merge goes "
+        "through a batch branch or the ci-full label"
+    )
+
+
+@pytest.mark.parametrize("mode", ["", "FULL", "full ", "fast-ish", "true", "null"])
+def test_unknown_mode_fails_closed(environ, mode, capsys):
+    environ["CI_REQUIRED_MODE"] = mode
+    assert gate.main(environ) == 1
+    assert "mode is missing or unknown" in capsys.readouterr().err
+
+
+def test_missing_mode_fails_closed(environ):
+    del environ["CI_REQUIRED_MODE"]
+    assert gate.main(environ) == 1
+
+
+def test_mode_job_is_a_required_success(context, jobs, needs):
+    assert (gate.MODE_JOB, gate.MODE_JOB_NAME) == ("ci-mode", "ci mode")
+    assert gate.MODE_JOB_NAME not in gate.required_names()
+    needs["ci-mode"]["result"] = "failure"
+    with pytest.raises(gate.GateError, match="Dependencies not successful: ci-mode"):
+        gate.validate_needs(needs)
+    mode_job = next(job for job in jobs if job["name"] == "ci mode")
+    mode_job["conclusion"] = "skipped"
+    with pytest.raises(gate.GateError, match="not successful"):
+        gate.validate_jobs(jobs, context)
+
+
 def test_workflow_inventory_and_wiring_cannot_drift():
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     jobs = workflow["jobs"]
-    assert set(jobs) == {*gate.SINGLE_JOBS, "tests", "ci-required"}
+    assert set(jobs) == {
+        *gate.SINGLE_JOBS,
+        gate.MODE_JOB,
+        "tests",
+        "ci-required",
+        "fast-tests",
+        "ci-fast",
+    }
+    assert jobs[gate.MODE_JOB]["name"] == gate.MODE_JOB_NAME
+    assert gate.is_fast_only_job(jobs["ci-fast"]["name"])
+    assert gate.is_fast_only_job(jobs["fast-tests"]["name"])
+    # The shards run only in a full run, the fast jobs only outside one, and
+    # the mode is the single thing that decides it.
+    assert jobs["tests"]["if"] == "needs.ci-mode.outputs.mode == 'full'"
+    assert jobs["fast-tests"]["if"] == "needs.ci-mode.outputs.mode == 'fast'"
+    assert jobs["ci-fast"]["if"] == "always() && needs.ci-mode.outputs.mode != 'full'"
+    assert "ci-mode" in jobs["tests"]["needs"]
+    assert "generated-artifacts" in jobs["tests"]["needs"]
+    assert "if" not in jobs["ci-mode"] and "needs" not in jobs["ci-mode"]
+    for name in gate.SINGLE_JOBS:
+        # No static check or collection job depends on the mode.
+        assert "if" not in jobs[name] and "needs" not in jobs[name]
+    assert set(jobs["ci-fast"]["needs"]) == {
+        *gate.SINGLE_JOBS,
+        gate.MODE_JOB,
+        "fast-tests",
+    }
     assert {key: jobs[key]["name"] for key in gate.SINGLE_JOBS} == gate.SINGLE_JOBS
     assert jobs["tests"]["name"] == "non-gpu tests (shard ${{ matrix.shard }})"
     assert jobs["tests"]["strategy"] == {
@@ -564,8 +686,8 @@ def test_workflow_inventory_and_wiring_cannot_drift():
     terminal = jobs["ci-required"]
     assert terminal["name"] == "ci-required"
     assert terminal["if"] == "always()"
-    assert set(terminal["needs"]) == {*gate.SINGLE_JOBS, "tests"}
-    assert len(terminal["needs"]) == len(gate.SINGLE_JOBS) + 1
+    assert set(terminal["needs"]) == {*gate.SINGLE_JOBS, "tests", gate.MODE_JOB}
+    assert len(terminal["needs"]) == len(gate.SINGLE_JOBS) + 2
     assert terminal["permissions"] == {"actions": "read", "contents": "read"}
     assert terminal["timeout-minutes"] <= 10
     assert terminal["env"]["PALETTE_PYTHON"] == "python"
@@ -584,6 +706,7 @@ def test_workflow_inventory_and_wiring_cannot_drift():
     assert verify["env"] == {
         "GH_TOKEN": "${{ github.token }}",
         "CI_REQUIRED_NEEDS": "${{ toJSON(needs) }}",
+        "CI_REQUIRED_MODE": "${{ needs.ci-mode.outputs.mode }}",
         "CI_REQUIRED_HEAD_SHA": "${{ github.event.pull_request.head.sha || github.sha }}",
     }
     # PyYAML's YAML 1.1 loader reads the Actions `on` key as True.
