@@ -1456,8 +1456,11 @@ def _preflight_intake_class(
         f"class, and this import is of class {intake_class!r}: another store named "
         "this recording before its import was registered, and what that store "
         "stated is on the row. The class is written only when the row is created, "
-        "so nothing was written; the existing row and the rows that hang from it "
-        "must be removed by the registry's owner before this recording is registered"
+        "so nothing was written. To recover: delete or move the store that was "
+        "scanned first, then have the registry's owner remove the existing row and "
+        "the rows that hang from it; after that this registration can be repeated. "
+        "Register an external recording before anything derived from it is built "
+        "or scanned"
     )
 
 
