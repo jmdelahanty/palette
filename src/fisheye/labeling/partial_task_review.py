@@ -20,20 +20,36 @@ Tasks whose scope names no rows cover the whole run and keep the old path.
 Rows that cannot be reviewed
 ----------------------------
 
-A mask run made from a seed may hold rows whose crop pixels have no named
-format (``subject_mask_seed_validation.rows_without_named_crop_pixels``). The
-task builder leaves them out of every task and they cannot be exported, so no
-task will ever cover them. The review does not wait for them: approval reaches
-the run once every other row is covered, and the note written with the run's
-status names the rows that were not reviewed. The builder and this module use
-the same function, so a row cannot be left out of tasks and still be awaited.
+A mask run may hold rows whose crop pixels have no named format
+(``subject_mask_seed_validity.mask_rows_no_task_offers``): the rows a seed of
+the run wrote with that reason, and the rows the run's crop run excludes, so
+a run that was never seeded is covered too. The task builder leaves them out
+of every task and they cannot be exported, so no task will ever cover them.
+The review does not wait for them: approval reaches the run once every other
+row is covered, and the note written with the run's status names the rows
+that were not reviewed. The builder and this module use the same function, so
+a row cannot be left out of tasks and still be awaited.
 
-A row is exempt only while it holds nothing: not seed-valid, no applied edit
-and no absent mark on any part of the run. Consumers take a row as reviewed
-where its part is approved and the row is valid, so if such a row was written
-after all (a batch tool, a single-row writeback, an apply on behalf), every
-approval on the run is refused and names the row, until someone decides what
-to do with it.
+The crop run's evidence can change while a session is open, so an approval
+reads the rows again at the time of the request. The editor state, built on
+every row change, shows the answer of the last read (one read is about a
+quarter of a second on the lab's network storage).
+
+When the shared function refuses the run (``SeedValidityError``: its crop run
+cannot be judged, or no longer agrees with its seed), which rows no task
+offers is not known. The editor still opens and every state but ``approved``
+is still recorded; an approval is refused with the refusal's text, and the
+editor state carries it as ``rows_not_offered_unknown``.
+
+For a run that carries seed validity, a row is exempt only while it holds
+nothing: not seed-valid, no applied edit and no absent mark on any part of
+the run. If such a row was written after all (a batch tool, a single-row
+writeback, an apply on behalf), every approval on the run is refused and
+names the row, until someone decides what to do with it. A run that was never
+seeded carries no such record; there, row validity
+(``subject_mask_seed_validity.refined_run_row_validity``) is false on every
+part of an excluded row whatever was drawn on it, so no consumer takes the
+row as reviewed and nothing is refused.
 """
 
 from __future__ import annotations
@@ -197,32 +213,73 @@ def _rows_awaiting(total_rows: int, covered: Iterable[int], unreviewable_rows: I
     return len(reviewable - frozenset(covered))
 
 
-def unreviewable_rows_for(runtime, *, workflow_kind: str) -> frozenset[int]:
-    """Rows of the runtime's run that no task will cover (mask runs made from a seed).
+def _rows_no_task_offers(runtime, *, workflow_kind: str, fresh: bool) -> tuple[frozenset[int], str | None]:
+    """(rows no task offers, the shared function's refusal or None) for the runtime's run.
 
-    The seed's reasons are sealed, so the answer is kept on the runtime for
-    each run it has asked about: editor state is built on every row change.
+    ``fresh`` reads the store; otherwise the last read kept on the runtime is
+    returned when there is one. Every read replaces what is kept.
     """
 
     if workflow_kind != "subject_mask_component":
-        return _NO_ROWS
+        return _NO_ROWS, None
     root = getattr(runtime, "root", None)
     refined = getattr(runtime, "refined", None)
     run_name = str(getattr(refined, "run_name", "") or "")
     if root is None or not run_name:
-        return _NO_ROWS
-    cache = getattr(runtime, "_unreviewable_rows", None)
-    if not isinstance(cache, dict):
-        cache = {}
+        return _NO_ROWS, None
+    kept = getattr(runtime, "_unreviewable_rows", None)
+    if not isinstance(kept, dict):
+        kept = {}
         try:
-            runtime._unreviewable_rows = cache
+            runtime._unreviewable_rows = kept
         except AttributeError:
             pass
-    if run_name not in cache:
-        from fisheye.segmentation.subject_mask_seed_validation import rows_without_named_crop_pixels
+    if fresh or run_name not in kept:
+        from fisheye.shared.subject_mask_seed_validity import SeedValidityError, mask_rows_no_task_offers
 
-        cache[run_name] = frozenset(rows_without_named_crop_pixels(root, run_name))
-    return cache[run_name]
+        try:
+            answer = mask_rows_no_task_offers(root, refined_run=run_name)
+        except SeedValidityError as exc:
+            kept[run_name] = (_NO_ROWS, str(exc))
+        else:
+            kept[run_name] = (frozenset(int(row) for row in answer.rows), None)
+    return kept[run_name]
+
+
+def unreviewable_rows_for(runtime, *, workflow_kind: str, fresh: bool = False) -> frozenset[int]:
+    """Rows of the runtime's run that no task will cover (mask runs; none for other workflows).
+
+    The answer is ``subject_mask_seed_validity.mask_rows_no_task_offers``, the
+    function the task builder uses. ``fresh`` reads the store now, as an
+    approval must: the crop run's evidence can change during a session.
+    Without it the last read kept on the runtime is returned, for the editor
+    state that is built on every row change. Empty when the shared function
+    refuses the run; ``unreviewable_rows_refusal`` then gives its text.
+    """
+
+    return _rows_no_task_offers(runtime, workflow_kind=workflow_kind, fresh=fresh)[0]
+
+
+def unreviewable_rows_refusal(runtime, *, workflow_kind: str) -> str | None:
+    """Why the rows no task offers could not be told at the last read; None when they could."""
+
+    return _rows_no_task_offers(runtime, workflow_kind=workflow_kind, fresh=False)[1]
+
+
+class UnreviewableRowsUnknown(ValueError):
+    """The rows no task offers cannot be told, so an approval cannot say what it covers."""
+
+
+def require_unreviewable_rows_known(runtime, *, workflow_kind: str) -> None:
+    """Refuse an approval when the last read of the rows no task offers was refused."""
+
+    refusal = unreviewable_rows_refusal(runtime, workflow_kind=workflow_kind)
+    if refusal is not None:
+        raise UnreviewableRowsUnknown(
+            f"Cannot approve: which rows of refined_subject_masks_runs/{runtime.refined.run_name} are in "
+            f"no labeling task cannot be told ({refusal}). Any other review state can still be recorded. "
+            "Ask an administrator: the run cannot be approved or exported until this is repaired."
+        )
 
 
 class UnreviewedRowsHoldLabels(ValueError):
@@ -233,7 +290,9 @@ def require_unreviewable_rows_hold_nothing(runtime, rows: Iterable[int]) -> None
     """Refuse when a row exempt from review is valid on any part of the run.
 
     Read from the stored run at the time of the request, never cached:
-    ``edit_applied`` and ``marked_absent`` change with every Apply.
+    ``edit_applied`` and ``marked_absent`` change with every Apply. A run
+    that was never seeded has no such terms and is not refused: its row
+    validity is false on an excluded row whatever the row holds.
     """
 
     exempt = sorted({int(row) for row in rows})
@@ -395,7 +454,7 @@ def runtime_task_review_scope(store, runtime, *, workflow_kind: str) -> dict[str
         return None
     resolve = mask_run_review if workflow_kind == "subject_mask_component" else keypoint_run_review
     target, total_rows, frame_indices = resolve(runtime, scope)
-    return task_review_scope_state(
+    state = task_review_scope_state(
         store,
         task_id=str(runtime.task_id),
         recording_id=str(runtime.recording_id),
@@ -405,6 +464,10 @@ def runtime_task_review_scope(store, runtime, *, workflow_kind: str) -> dict[str
         frame_indices=frame_indices,
         unreviewable_rows=unreviewable_rows_for(runtime, workflow_kind=workflow_kind),
     )
+    refusal = unreviewable_rows_refusal(runtime, workflow_kind=workflow_kind)
+    if state is not None and refusal is not None:
+        state["rows_not_offered_unknown"] = refusal
+    return state
 
 
 def gate_review_request(
@@ -428,9 +491,11 @@ def gate_review_request(
         return None, notes
     resolve = mask_run_review if workflow_kind == "subject_mask_component" else keypoint_run_review
     target, total_rows, frame_indices = resolve(runtime, scope)
-    unreviewable = unreviewable_rows_for(runtime, workflow_kind=workflow_kind)
+    # Read now, not from the editor state's last read: the crop run can have changed.
+    unreviewable = unreviewable_rows_for(runtime, workflow_kind=workflow_kind, fresh=True)
     if str(state) == APPROVED_STATE:
         # Before anything is recorded: neither the task's own approval nor the run's.
+        require_unreviewable_rows_known(runtime, workflow_kind=workflow_kind)
         require_unreviewable_rows_hold_nothing(runtime, unreviewable)
     outcome = record_scoped_review(
         store,
@@ -514,6 +579,7 @@ __all__ = [
     "RunReviewTarget",
     "SCOPED_REVIEW_EVENT",
     "ScopedReviewOutcome",
+    "UnreviewableRowsUnknown",
     "UnreviewedRowsHoldLabels",
     "approval_note",
     "apply_keypoint_review_status",
@@ -524,9 +590,11 @@ __all__ = [
     "mask_run_review",
     "record_scoped_review",
     "require_unreviewable_rows_hold_nothing",
+    "require_unreviewable_rows_known",
     "runtime_task_review_scope",
     "task_review_scope_state",
     "task_scope_for",
     "task_scope_rows",
     "unreviewable_rows_for",
+    "unreviewable_rows_refusal",
 ]
