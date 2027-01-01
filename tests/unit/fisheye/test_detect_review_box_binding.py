@@ -32,6 +32,7 @@ from fisheye.shared.detect_review_box_binding import (
     build_box_binding,
     check_box_binding,
     row_digests,
+    write_box_binding_at_acceptance,
 )
 from fisheye.shared.zarr.detect_training_box_source import (
     BOXES_COMPARED_WITH_ACCEPTANCE,
@@ -46,7 +47,6 @@ from fisheye.training.training_crop_materialization_publication import (
 )
 from fisheye.tune import detect_review_backend as backend
 from fisheye.utils import accept_detect_review
-from fisheye.utils import backfill_detect_review_status
 from fisheye.utils import bind_detect_review_boxes_from_crop_run as bind_tool
 from fisheye.utils import seed_refined_detect_from_keypoint_anchor as anchor_seed
 from fisheye.utils import seed_refined_detect_from_recovered_boxes as box_seed
@@ -867,6 +867,13 @@ def _marks_of_another_length(store: Path) -> None:
     instances.create_array("manual_edit_flags", data=np.zeros(2, dtype=bool))
 
 
+def _marks_that_are_not_booleans(store: Path) -> None:
+    # One value per row, all zero, but numbers: not the array the saves write.
+    instances = _run(store, "r+")["instances"]
+    del instances["manual_edit_flags"]
+    instances.create_array("manual_edit_flags", data=np.zeros(3, dtype=np.uint8))
+
+
 @pytest.mark.parametrize(
     ("change", "match"),
     [
@@ -877,6 +884,7 @@ def _marks_of_another_length(store: Path) -> None:
         (_save_time("2026-12-20T10:00:00"), "the time of its last save .* not a time with a UTC offset"),
         (_drop_the_edit_marks, "the run holds no instances/manual_edit_flags of one boolean per row and the run records no time"),
         (_marks_of_another_length, "the run holds no instances/manual_edit_flags of one boolean per row"),
+        (_marks_that_are_not_booleans, "the run holds no instances/manual_edit_flags of one boolean per row"),
     ],
 )
 def test_a_time_or_edit_mark_that_cannot_be_read_is_a_refusal_not_a_pass(
@@ -992,24 +1000,58 @@ def test_a_status_that_names_another_binding_version_is_refused(
             _gate(store)
 
 
-def test_the_status_backfill_tool_writes_no_binding_and_does_not_keep_the_field(
+def test_the_binding_writer_refuses_a_status_that_disagrees_with_it_about_a_binding(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    # backfill_detect_review_status completes a status that lacks a required
-    # key, copying what is there. It binds nothing, so it must not copy the claim.
+    """The status says a binding is written exactly when one is, or nothing is bound."""
+
     store, _ = _accepted_store(tmp_path, monkeypatch, capsys)
     run = _run(store, "r+")
     status = dict(run.attrs["detect_review_status"])
-    del status["method"]
-    run.attrs["detect_review_status"] = {**status, "state": "pending"}
-    _open(store, "r+")["refined_detect_runs"].attrs["latest"] = RUN
+    bound = dict(run.attrs[BOX_BINDING_ATTR])
+    without_field = {key: value for key, value in status.items() if key != BOX_BINDING_STATUS_KEY}
+    cases = [
+        # An approval that would be bound, whose status does not say so.
+        (without_field, "does not record a box binding .box_binding_schema_version. and this "
+                        "acceptance writes one of schema version 1"),
+        # A status that is not an approval and says a binding was written.
+        ({**status, "state": "needs_review"},
+         "records a box binding .box_binding_schema_version. and this acceptance does not write one"),
+        # An approval that names another version than the one written.
+        ({**status, BOX_BINDING_STATUS_KEY: 2}, "records a box binding .* writes one of schema version 1"),
+    ]
+    for written, message in cases:
+        run.attrs["detect_review_status"] = written
+        with pytest.raises(BoxBindingError, match=message):
+            write_box_binding_at_acceptance(run, RUN)
+        # Nothing was written: the binding on the run is the earlier one.
+        assert dict(_run(store).attrs[BOX_BINDING_ATTR]) == bound
+    run.attrs["detect_review_status"] = status
+    assert write_box_binding_at_acceptance(run, RUN)["boxes"] == bound["boxes"]
 
-    assert backfill_detect_review_status.main([str(store), "--apply", "--fill-missing"]) == 0
+
+def test_an_acceptance_whose_status_and_binding_disagree_fails_and_binds_nothing(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    # The command decides once whether it binds (acceptance_binds_boxes) and
+    # the writer checks the status it is given against that. Here the two
+    # are made to disagree: the status is written without the field.
+    store, spec_path = chain_fixtures._store_with_detector_run(tmp_path, monkeypatch)
+    chain_fixtures._seed_review(store)
+    monkeypatch.setattr(backend.detect_review_mod, "get_environment_info", lambda **_kwargs: {})
+    backend.resolve_review_context(str(store), refined_run=RUN, include_all=True)
+    monkeypatch.setattr(accept_detect_review, "acceptance_binds_boxes", lambda *_a, **_k: False)
     capsys.readouterr()
 
-    written = dict(_run(store).attrs["detect_review_status"])
-    assert written["method"] == "manual" and written["reviewer"] == status["reviewer"]
-    assert BOX_BINDING_STATUS_KEY not in written
+    code = accept_detect_review.main([
+        str(store), "--refined-run", RUN, "--strict", "--state", "approved",
+        "--intended-use", "training", "--reviewer", "tester",
+        "--selector-ineligible-candidate", "--json",
+    ])
+
+    assert code == 1
+    assert "does not record a box binding" in json.loads(capsys.readouterr().out)["error"]
+    assert BOX_BINDING_ATTR not in _run(store).attrs
 
 
 # --------------------------------------------------------------------------
@@ -1034,19 +1076,85 @@ def test_the_refusal_of_an_unbound_run_says_what_to_do_from_what_the_store_holds
     with pytest.raises(NamedRefinedRunError, match="carries no box binding") as with_crops:
         _admit(store)
     message = str(with_crops.value)
-    assert f"The store holds crop runs cut from this run ({CROP}): add the binding with " in message
-    assert "fisheye.utils.bind_detect_review_boxes_from_crop_run" in message
-    assert "changes neither the approval nor the crops" in message
     assert (
-        "Do not accept the run again to get a binding: a new approval is a new review "
-        "status, and crop runs cut from the present one, with everything made from them, "
-        "no longer bind to it."
+        f"The store holds crop runs cut from this run ({CROP}), and its record of its crops "
+        "(training_dataset_composition) is of the review status on the run now: add the "
+        "binding with fisheye.utils.bind_detect_review_boxes_from_crop_run, which writes it "
+        "only if a crop run proves the boxes and changes neither the approval nor the crops. "
+        "If it refuses, its message says why and what to do. Do not accept the run again "
+        "only to get a binding: a new approval is a new review status, and crop runs cut "
+        "from the present one, with everything made from them, no longer bind to it."
     ) in message
+    # And the backfill does bind here.
+    assert bind_tool.bind_detect_review_boxes_from_crop_run(store, refined_run=RUN)["status"] == "would_bind"
 
     # A crop run cut from another box run is not one of this run's.
     _crop_attr("source_refined_detect_run", "refined_of_another_review")(store)
     with pytest.raises(NamedRefinedRunError, match="The store holds no crop run cut from this run"):
         _admit(store)
+
+
+NOT_OF_THIS_REVIEW = (
+    f"The store holds crop runs cut from this run ({CROP}), but its record of its crops "
+    "(training_dataset_composition) is absent or is not of this run under the review status "
+    "on it now: crops were published for another box run since, or this run was accepted "
+    "again or its status changed after its crops were cut. Those crop runs do not bind to the present "
+    "approval, so fisheye.utils.bind_detect_review_boxes_from_crop_run refuses to bind the "
+    "boxes from them. Accept the run again with accept_detect_review, which records the "
+    "boxes; its crops are then cut again."
+)
+
+
+def test_the_advice_does_not_send_a_run_to_the_backfill_when_its_crops_are_of_another_status(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Accepted with a binding, crops cut, then the binding and the status field removed by hand.
+
+    The run then reads as one accepted before bindings existed, and nothing
+    here detects the hand edit. What the store does show is that its crops
+    were cut from another review status than the one on the run now, so the
+    backfill cannot bind from them, and the advice says that instead of
+    naming the backfill.
+    """
+
+    store, _ = _accepted_store(tmp_path, monkeypatch, capsys)
+    _add_crops(store, tmp_path)
+    run = _run(store, "r+")
+    status = dict(run.attrs["detect_review_status"])
+    del status[BOX_BINDING_STATUS_KEY]
+    run.attrs["detect_review_status"] = status
+    del run.attrs[BOX_BINDING_ATTR]
+
+    with pytest.raises(NamedRefinedRunError, match="carries no box binding") as refused:
+        _admit(store)
+    message = str(refused.value)
+    assert NOT_OF_THIS_REVIEW in message
+    assert "add the binding with" not in message
+    # The backfill does refuse, for the reason the advice gives.
+    assert ACCEPT_AGAIN in _refused(store, "it does not bind to the store's review")
+
+    # Accepted again, as the advice says: bound and admitted.
+    chain_fixtures._review_and_accept(store, monkeypatch)
+    capsys.readouterr()
+    assert _admit(store)["boxes_bound_to_approval"] == BOXES_COMPARED_WITH_ACCEPTANCE
+
+
+def test_the_advice_is_the_same_for_a_run_accepted_again_after_its_crops_were_cut(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    # Nothing edited by hand: accepted before bindings existed, crops cut,
+    # then accepted again before bindings existed. The crops are of the
+    # first approval.
+    store, _ = _store_accepted_before_bindings(tmp_path, monkeypatch, capsys)
+    with chain_fixtures.accepting_as_before_box_bindings():
+        chain_fixtures._review_and_accept(store, monkeypatch)
+    capsys.readouterr()
+
+    with pytest.raises(NamedRefinedRunError, match="carries no box binding") as refused:
+        _admit(store)
+
+    assert NOT_OF_THIS_REVIEW in str(refused.value)
+    _refused(store, "it does not bind to the store's review")
 
 
 # --------------------------------------------------------------------------

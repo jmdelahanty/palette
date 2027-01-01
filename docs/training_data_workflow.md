@@ -1232,6 +1232,187 @@ every later re-check: it reads the box run's own record and the box run's
 boxes and does not read the keypoint run again, so keypoints edited, or a
 keypoint review withdrawn, after the box run was accepted are not seen by it.
 
+#### The anchor from a reviewed mask instead of a keypoint
+
+The maintainer's rule (2026-12-23): "I don't want the user/pipeline to *only*
+be capable of deriving things from keypoints or *only* from segmentation
+masks". So the anchor has two sources, and the caller names one with
+`--anchor-source`; nothing falls back from one to the other:
+
+```bash
+# The anchor is a reviewed keypoint (the default; everything above).
+scripts/py -m fisheye.utils.seed_refined_detect_from_keypoint_anchor \
+  "$TRAINING_ZARR" --anchor-source keypoints \
+  --keypoints-run <approved refined keypoint run> \
+  --anchor swim_bladder --run-name refined_swim_bladder_boxes_YYYYMMDD
+
+# The anchor is the centre of a reviewed swim-bladder mask; no keypoint run is read.
+scripts/py -m fisheye.utils.seed_refined_detect_from_keypoint_anchor \
+  "$TRAINING_ZARR" --anchor-source masks \
+  --mask-run <approved refined subject-mask run> \
+  --anchor swim_bladder --run-name refined_swim_bladder_boxes_YYYYMMDD
+```
+
+A store whose subject masks were reviewed needs no keypoint step for this: the
+swim bladder has its own mask channel. What the mask source needs:
+
+- **The mask run** is one `refined_subject_masks_runs/<run>`, named exactly
+  (`latest` is not a run). It must be complete and hold dense `masks_roi`.
+- **The review.** The run's `swim_bladder` component must be approved by a
+  person for training (`component_review_statuses`: state `approved`, method
+  `manual`, intended use training), which is what the mask editor records.
+  The other components need not be approved.
+- **Which rows are reviewed.** Approving a component approves every row, also
+  rows a mask seed left empty and nobody drew. A row counts only where the
+  mask training export would train on it
+  (`fisheye.shared.subject_mask_seed_validity`: in a run made from a seed,
+  `seed_valid` or `edit_applied`, or the part marked absent by a person,
+  `marked_absent`). So a seed mask the model drew, that nobody edited, under
+  a component a person approved, is a reviewed row. The maintainer was asked
+  whether such a row counts as reviewed for the rig detector's boxes and
+  answered (2026-12-24): "yes". A row whose swim bladder a person marked
+  absent is a reviewed row with an empty mask; like any reviewed row whose
+  swim-bladder mask is empty, it has no centre and gives no box.
+- **The rule's name in the record.** The record's `mask_row_validity_rule`
+  is the name `subject_mask_seed_validity` reports for the run, the one the
+  mask training export records: `supervised_where_seed_valid_or_edit_applied`
+  for a seeded run that holds no absent mark, and
+  `supervised_where_seed_valid_or_edit_applied_or_marked_absent` for a run
+  that holds a mark on any part (`+target_valid_channels` is added when the
+  run restricts rows itself). The name says what was true of the mask run
+  when the boxes were placed. It is the run's name, not the swim bladder's:
+  marking an eye absent on one row, or clearing such a mark, changes it
+  although no swim-bladder row or pixel changed. So it is kept for the
+  record and is **not compared** when the basis is checked again; an
+  acceptance records both the name in the record
+  (`mask_row_validity_rule_when_seeded`) and the name at acceptance. A record
+  written before 2026-12-25 always named the rule without the mark.
+- **The point** is the centre of that row's swim-bladder pixels by the rule
+  `native_mask_tail_review --head-source masks` uses for the same point
+  (`mask_pixel_centroid_plus_half_pixel_continuous_edge_v1`: the mean of the
+  foreground pixel indices plus 0.5 px), so both give the same swim bladder.
+- **The point must be on the swim bladder.** A reviewed row gives no anchor
+  when its mask is empty (`mask_empty`); when the mask has more than one
+  8-connected piece (`mask_not_one_component`, counted with
+  `fisheye.shared.mask_geometry.connected_component_labels`): the mean of two
+  pieces can lie on water; when the mask touches the first or last row or
+  column of the crop (`mask_touches_crop_border`, the test the tail
+  derivation applies to the body): the swim bladder may be cut off, and the
+  centre of the part that is left is not its centre; or when the pixel that
+  holds the centre is not a pixel of the mask (`mask_centre_not_on_mask`, a
+  ring or a crescent).
+- **Where it is in the camera frame** comes from the crop run the masks were
+  drawn on (`roi_coordinates_full` plus the point's position in the crop), at
+  camera scale, exactly as for a keypoint.
+- Which boxes exist, their size and the edge rule are as above. Only
+  `--anchor swim_bladder` is offered from masks, and only on a sampled base
+  (a recovered store has no crop run with a stored corner).
+
+**Frames without an anchor.** A box whose row is not a reviewed row, or whose
+reviewed swim-bladder mask gives no centre on the swim bladder, has no
+anchor, and no box is invented for it. The command then lists those frames
+with the reason (`mask_row_not_reviewed`, `mask_empty`,
+`mask_not_one_component`, `mask_touches_crop_border`,
+`mask_centre_not_on_mask`, `no_mask_row`) and writes nothing. The usual
+remedy is in the mask editor: draw or correct the swim bladder on those rows,
+apply, and run again. Where that is not possible (the swim bladder cannot be
+seen, or is cut off by the crop), `--leave-frames-without-anchor` writes the
+boxes that do have an anchor and leaves those frames without a box
+(maintainer, 2026-12-24: "I agree, partial mode is good"). Such a run is never accepted on
+the masks' review. A person resolves each of those frames in the box app
+(draws a box, or marks the frame as having no fish), and the run is then
+accepted the usual way, after that review session. This needed no new
+acceptance rule: acceptance already refuses a run with a frame that has
+neither a box nor a recorded decision.
+
+The run is written like a keypoint-anchored one (unreviewed candidate,
+selector-ineligible, rows of kind `manual` with reason
+`mask_anchor_box_unreviewed`), but with a record of its own,
+`source_mask_anchor` (schema `palette.refined_detect_mask_anchor_boxes`), not
+`source_keypoint_anchor`: a mask centre is not a keypoint, and a separate
+record means nothing that reads the keypoint record can take a mask-derived
+run for a keypoint-derived one. It names the source kind
+`reviewed_subject_mask_centroid`, the mask run, the component and the review
+status seen, the rule that decided which rows were reviewed, the centre rule,
+the crop run, the accepted box review, the size and edge rules, any frames
+left without an anchor, the digest of the boxes written (`written_boxes`),
+and `mask_rows`: each mask row a box was placed on with the digest of its
+swim-bladder pixels under `palette.mask_derivation_row_pixels.v1`
+(`fisheye.shared.mask_row_pixel_digest`, the row digest rule of the
+tail-label currency check), with one digest over all of them
+(`mask_rows_sha256`).
+
+Acceptance without a review session uses its own basis:
+
+```bash
+scripts/py -m fisheye.utils.accept_detect_review "$TRAINING_ZARR" \
+  --refined-run refined_swim_bladder_boxes_YYYYMMDD \
+  --state approved --method algorithmic --intended-use training \
+  --reviewer <who decided> --notes "<who decided, when, and why>" \
+  --selector-ineligible-candidate --review-basis derived_from_reviewed_masks
+```
+
+It refuses unless, at that moment: the run carries the mask record with a box
+on every frame; its boxes are the boxes the tool wrote; the named mask run's
+`swim_bladder` component is still approved for training; and every mask row a
+box was placed on is still a reviewed row whose swim-bladder pixels have the
+recorded digest. Masks corrected after the boxes were made are refused with
+the rows named: seed the run again from the corrected masks.
+
+What is compared about the masks is the recorded rows, each of them:
+
+- it is a reviewed row of the swim bladder today (the swim bladder's column
+  of `refined_run_row_validity`, and of the run's own
+  `target_valid_channels` when it has one). A rule that changes so that a
+  recorded row no longer counts is refused here, with the rows named;
+- it has the pixels the tool read (the recorded row digests);
+- it is not marked absent. A person who marks a swim bladder absent has
+  erased its mask, so that row is refused on its pixels; a mark on a row
+  whose pixels are as recorded is refused as a row that says two things.
+
+A change to the mask run that touches none of the recorded rows leaves the
+acceptance standing for the admission, the export's re-check and the crop
+gate: an eye marked absent or a mark cleared on any row, or a row restriction
+that keeps every recorded row. A mask-derived
+run is refused on `derived_from_reviewed_keypoints` and a keypoint-derived
+run on `derived_from_reviewed_masks`, because each basis reads only its own
+record.
+
+The basis is one entry of the table of review bases
+(`fisheye.shared.detect_review_basis`), and its record one entry of the
+anchor records the named-run admission follows
+(`fisheye.shared.zarr.detect_training_box_source`). So the same check runs
+again, on the store as it is then, wherever an accepted run is taken:
+`prepare_detect_training --refined-run`, the merged export's re-admission,
+and the crop gate's validator. A swim-bladder pixel changed in a used row,
+the component set back to needs review, a moved box, or replaced masks each
+make all three refuse. A set made from such a run records, in
+`training_export.box_sources`, the box rule: the mask run, the component,
+the rule that decided which rows were reviewed, the centre rule, the digest
+over the mask rows used, the crop run, the accepted box review and the size
+and edge rules. The per-row digests stay on the run.
+
+What this basis does not check (stated, not hidden):
+
+- An approval with intended use `analysis_and_training` is accepted like one
+  with `training`.
+- The component's review status must say `approved`, `manual` and a training
+  use. A reviewer name and a time are not required by the check.
+- The mask run is the one the caller named. Another approved refined mask run
+  of the store, which `authoritative_run` does not name, can be used: nothing
+  checks that the named run was not superseded.
+- The record's digests are run attributes. They show a change of the masks or
+  the boxes; they are not signed, so a record rewritten together with the
+  masks is not detected.
+- A change of the crop run's corners after the boxes were placed, and a later
+  withdrawal of the accepted box review the boxes took their rows and size
+  from, are not noticed by this basis.
+- A run written with `--leave-frames-without-anchor` and later accepted after
+  a box review session is recorded as approved with method `manual`, like any
+  session-reviewed run. Its untouched mask-derived boxes are then covered by
+  that session's approval; the status does not say which boxes the reviewer
+  changed and which the tool placed (the run's record still does).
+
 ### The box binding: which boxes an approval is of
 
 An approval is a status on the run. For a training candidate the status holds
@@ -2104,12 +2285,25 @@ A run accepted after a review session that carries no binding is **refused**:
 its approval does not say which boxes it is an approval of. The refusal says
 what to do, from what the store holds:
 
-- the store holds crop runs cut from the run: add the binding from a crop run
-  (`bind_detect_review_boxes_from_crop_run`, below), which changes neither
-  the approval nor the crops. Do not accept the run again to get a binding. A
-  new approval is a new review status, and the crop runs cut from the present
-  one, with everything made from them, no longer bind to it;
+- the store holds crop runs cut from the run, and its record of its crops
+  (`training_dataset_composition`) is of the review status on the run now:
+  add the binding from a crop run (`bind_detect_review_boxes_from_crop_run`,
+  below), which changes neither the approval nor the crops and writes the
+  binding only if a crop run proves the boxes. Do not accept the run again
+  only to get a binding. A new approval is a new review status, and the crop
+  runs cut from the present one, with everything made from them, no longer
+  bind to it;
+- the store holds crop runs cut from the run, but its record of its crops is
+  of another box run or of another review status (the run was accepted again,
+  or its status changed, after the crops were cut): those crops do not bind
+  to the present approval and the backfill refuses. Accept the run again and
+  cut its crops again;
 - the store holds no crop run cut from the run: accept it again.
+
+The advice reads what the store holds, not why a run has no binding. A run
+whose binding and status field were both removed by hand reads as a run
+accepted before bindings existed; its status is then not the one its crops
+were cut from, so it gets the second advice.
 
 A run whose status says its approval was made with a binding
 (`box_binding_schema_version`) and which carries none is refused whatever its
