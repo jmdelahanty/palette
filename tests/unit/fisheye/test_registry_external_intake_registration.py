@@ -275,6 +275,44 @@ def test_an_external_import_is_registered_with_the_external_class(tmp_path) -> N
         registry.close()
 
 
+def test_the_views_show_where_the_video_of_an_external_recording_is(tmp_path) -> None:
+    """The stream is declared as the full-frame one, so the views can find it.
+
+    Without ``output_kind`` the stream row is written and both views skip it:
+    a registered external recording then reads as having no video.
+    """
+
+    recording = _imported(tmp_path)
+    video = Path(recording["recording_dir"]) / "cams" / f"Cam{SERIAL}.mp4"
+    registry = Registry(tmp_path / "registry.sqlite")
+    try:
+        _sync(registry, recording)
+        (stream,) = registry.conn.execute(
+            "SELECT s.* FROM acquisition_video_streams s JOIN datasets d USING (dataset_id) "
+            "WHERE d.recording_id = ?;",
+            (recording["recording_id"],),
+        ).fetchall()
+        assert (stream["stream_key"], stream["output_kind"]) == ("full", "full")
+        assert (stream["video_path"], stream["video_exists"]) == (f"cams/Cam{SERIAL}.mp4", 1)
+
+        discovery = _view(registry, "recording_discovery", recording["recording_id"])
+        assert discovery["full_stream_rows"] == 1
+        assert discovery["full_video_path"] == str(video)
+        assert discovery["full_video_exists"] == 1
+        assert discovery["full_video_bytes"] == video.stat().st_size
+        assert discovery["crop_stream_rows"] == 0 and discovery["crop_video_path"] is None
+
+        # No recorder summary exists for this producer: the encoder row is
+        # counted and states nothing.
+        overview = _view(registry, "recording_overview", recording["recording_id"])
+        assert overview["full_encoder_rows"] == 1
+        assert overview["full_encoder_summaries_read"] == 0
+        assert overview["crop_encoder_rows"] == 0
+        _assert_unknown_facts_are_null(registry, recording["recording_id"])
+    finally:
+        registry.close()
+
+
 def test_a_second_registration_of_the_same_recording_under_another_class_aborts(
     tmp_path,
 ) -> None:

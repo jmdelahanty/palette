@@ -786,6 +786,10 @@ def _manifest(
         "video_streams": {
             "streams": {
                 "full": {
+                    # The registry's views select a recording's video by
+                    # this word; without it the stream row exists and the
+                    # views show no video path.
+                    "output_kind": "full",
                     "video": camera.file("video").relative_path,
                     "frame_clock_metadata": camera.file("frame_table").relative_path,
                 }

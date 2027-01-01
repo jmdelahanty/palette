@@ -350,6 +350,7 @@ def test_the_manifest_is_the_operator_form_the_context_check_accepts(tmp_path) -
     assert manifest["video_streams"] == {
         "streams": {
             "full": {
+                "output_kind": "full",
                 "video": f"cams/Cam{SERIAL}.mp4",
                 "frame_clock_metadata": f"cams/Cam{SERIAL}_meta.csv",
             }
