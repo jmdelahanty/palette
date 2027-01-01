@@ -1851,12 +1851,25 @@ A run accepted after a review session that carries no binding is **refused**:
 its approval does not say which boxes it is an approval of. The refusal says
 what to do, from what the store holds:
 
-- the store holds crop runs cut from the run: add the binding from a crop run
-  (`bind_detect_review_boxes_from_crop_run`, below), which changes neither
-  the approval nor the crops. Do not accept the run again to get a binding. A
-  new approval is a new review status, and the crop runs cut from the present
-  one, with everything made from them, no longer bind to it;
+- the store holds crop runs cut from the run, and its record of its crops
+  (`training_dataset_composition`) is of the review status on the run now:
+  add the binding from a crop run (`bind_detect_review_boxes_from_crop_run`,
+  below), which changes neither the approval nor the crops and writes the
+  binding only if a crop run proves the boxes. Do not accept the run again
+  only to get a binding. A new approval is a new review status, and the crop
+  runs cut from the present one, with everything made from them, no longer
+  bind to it;
+- the store holds crop runs cut from the run, but its record of its crops is
+  of another box run or of another review status (the run was accepted again,
+  or its status changed, after the crops were cut): those crops do not bind
+  to the present approval and the backfill refuses. Accept the run again and
+  cut its crops again;
 - the store holds no crop run cut from the run: accept it again.
+
+The advice reads what the store holds, not why a run has no binding. A run
+whose binding and status field were both removed by hand reads as a run
+accepted before bindings existed; its status is then not the one its crops
+were cut from, so it gets the second advice.
 
 A run whose status says its approval was made with a binding
 (`box_binding_schema_version`) and which carries none is refused whatever its
