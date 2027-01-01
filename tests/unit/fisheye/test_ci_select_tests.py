@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 from scripts import ci_select_tests as select
 
@@ -48,6 +49,29 @@ FILES = {
         "FILES = sorted((ROOT / 'src').rglob('*.py'))\n"
     ),
     "tests/ci_guard_tests.txt": "# guards\ntests/unit/test_tree_guard.py\n",
+    # A test file that other test files take fixtures from.
+    "tests/unit/test_store_chain.py": "def chain():\n    return 1\n",
+    "tests/unit/test_uses_chain.py": "from tests.unit.test_store_chain import chain\n",
+    "tests/unit/test_uses_chain_relatively.py": "from . import test_store_chain\n",
+    # A package outside src/ that tests import.
+    "apps/__init__.py": "",
+    "apps/viewer/__init__.py": "",
+    "apps/viewer/widget.py": "W = 1\n",
+    "apps/viewer/panel.py": "from apps.viewer import widget\n",
+    "tests/unit/test_widget.py": "from apps.viewer.widget import W\n",
+    "tests/unit/test_panel.py": "import apps.viewer.panel\n",
+    "tests/unit/test_says_viewer.py": "WORD = 'viewer'\n",
+    # A scratch folder that tests put on sys.path.
+    "playgrounds/heart_scripts/_common.py": "X = 1\n",
+    "playgrounds/heart_scripts/measure.py": "from _common import X\n",
+    "playgrounds/unused/idea.py": "Y = 1\n",
+    "tests/unit/test_heart_folder.py": (
+        "import sys\nsys.path.insert(0, 'playgrounds/heart_scripts')\n"
+    ),
+    "tests/unit/test_measure.py": "SCRIPT = 'measure.py'\n",
+    # A data file loaded as stem + suffix.
+    "workflows/chains/seed_chain_v1.json": "{}\n",
+    "tests/unit/test_seed_chain.py": "NAME = 'seed_chain_v1'\n",
     "README.md": "readme\n",
     "docs/guide.md": "guide\n",
 }
@@ -260,6 +284,107 @@ def test_script_helper_fixture_and_config_changes(repo: Path) -> None:
     assert _selected(repo, "configs/rig.yaml") == {"test_rig.py"}
 
 
+def test_changed_test_file_selects_the_test_files_that_import_from_it(repo) -> None:
+    assert _selected(repo, "tests/unit/test_store_chain.py") == {
+        "test_store_chain.py",
+        "test_uses_chain.py",
+        "test_uses_chain_relatively.py",
+    }
+
+
+def test_package_init_outside_src_selects_tests_of_the_package(repo: Path) -> None:
+    # Importing apps.viewer.widget runs apps/viewer/__init__.py. The package's
+    # directory name is not matched as a word: test_says_viewer stays out.
+    assert _selected(repo, "apps/viewer/__init__.py") == {
+        "test_widget.py",
+        "test_panel.py",
+    }
+    assert _selected(repo, "apps/viewer/widget.py") == {
+        "test_widget.py",
+        "test_panel.py",
+    }
+
+
+def test_scratch_roots_are_related_to_tests_by_reference_not_assumed_inert(
+    repo: Path,
+) -> None:
+    assert _selected(repo, "playgrounds/heart_scripts/_common.py") == {
+        "test_heart_folder.py",  # puts the folder on sys.path
+        "test_measure.py",  # loads by file name a script that imports it
+    }
+    # Nothing refers to it: no test, and no full run either.
+    assert _selected(repo, "playgrounds/unused/idea.py") == set()
+    assert _decide(repo, "playgrounds/unused/idea.py").mode == "fast"
+
+
+def test_data_file_is_found_by_its_bare_stem_in_tests(repo: Path) -> None:
+    assert _selected(repo, "workflows/chains/seed_chain_v1.json") == {
+        "test_seed_chain.py"
+    }
+
+
+def test_rename_selects_by_the_old_name_too(repo: Path) -> None:
+    # The module was renamed: tests still importing the old name must run.
+    (repo / "src/fisheye/shared/geometry.py").rename(
+        repo / "src/fisheye/shared/shapes.py"
+    )
+    assert _selected(repo, "src/fisheye/shared/shapes.py") == set()
+    assert "test_geometry.py" in _selected(
+        repo, "src/fisheye/shared/shapes.py", "src/fisheye/shared/geometry.py"
+    )
+
+
+def test_github_reads_ask_for_labels_and_for_both_names_of_a_rename(monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        return select.subprocess.CompletedProcess(command, 0, "one\n\ntwo\n", "")
+
+    monkeypatch.setattr(select.subprocess, "run", fake_run)
+
+    assert select.pull_request_labels("o/r", "7") == ["one", "two"]
+    assert calls[-1][-3:] == ["repos/o/r/pulls/7", "--jq", ".labels[].name"]
+    assert select.pull_request_changed_files("o/r", "7") == ["one", "two"]
+    assert calls[-1][-4:] == [
+        "--paginate",
+        "repos/o/r/pulls/7/files?per_page=100",
+        "--jq",
+        ".[] | .filename, (.previous_filename // empty)",
+    ]
+
+    def failing_run(command, **kwargs):
+        raise select.subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(select.subprocess, "run", failing_run)
+    assert select.pull_request_labels("o/r", "7") is None
+    assert select.pull_request_changed_files("o/r", "7") is None
+
+
+def test_a_plan_that_runs_out_of_time_is_full(repo: Path) -> None:
+    plan = _decide(repo, "src/fisheye/shared/colors.py", budget_seconds=-1.0)
+    assert plan.mode == "full"
+    assert plan.reasons == ["the selection ran out of time"]
+    assert _decide(repo, "src/fisheye/shared/colors.py").mode == "fast"
+
+
+def test_a_plan_too_large_to_pass_on_is_full(repo: Path, monkeypatch) -> None:
+    assert _decide(repo, "src/fisheye/shared/colors.py").mode == "fast"
+    monkeypatch.setattr(select, "MAX_PLAN_BYTES", 40)
+    plan = _decide(repo, "src/fisheye/shared/colors.py")
+    assert plan.mode == "full"
+    assert "too large to pass on" in plan.reasons[0]
+
+
+def test_naming_lookup_matches_whole_words_and_multi_token_names(repo: Path) -> None:
+    index = select.RepositoryIndex.build(repo)
+    assert index.paths_naming(["rig_v1"]) == {"tests/unit/test_rig.py"}
+    assert index.paths_naming(["rig_v"]) == set()
+    assert index.paths_naming(["configs/rig.yaml"]) == {"tests/unit/test_rig.py"}
+    assert index.paths_naming(["rig.yaml"]) == {"tests/unit/test_rig.py"}
+    assert index.paths_naming(["ig.yaml", "", "..."]) == set()
+
+
 def test_classification_of_representative_paths() -> None:
     expected = {
         "src/fisheye/analysis/bouts.py": "source",
@@ -267,14 +392,14 @@ def test_classification_of_representative_paths() -> None:
         "tests/unit/fisheye/test_x.py": "test",
         "tests/unit/fisheye/x_fixtures.py": "test_support",
         "tests/fixtures/a/b.npz": "test_support",
-        "tests/fixtures/a/README.md": "documentation",
+        "tests/fixtures/a/README.md": "test_support",
         "scripts/check_x.py": "script",
         "scripts/run.sh": "referenced",
         "workflows/chain.smk": "referenced",
         "environment.yml": "referenced",
         "docs/diagnostics/zarr_array_schema_census.json": "documentation",
         ".claude/skills/a/SKILL.md": "documentation",
-        "playgrounds/a.py": "inert",
+        "playgrounds/a.py": "optional",
         "somewhere/new.py": "unknown",
         "tests/unit/fisheye/conftest.py": "infrastructure",
         "scripts/ci_new_tool.py": "infrastructure",
@@ -484,3 +609,90 @@ def test_real_repository_decisions() -> None:
     assert decide("tests/conftest.py").mode == "full"
     assert decide("tests/unit/fisheye/chaser_test_fixtures.py").mode == "full"
     assert decide("a_new_top_level_directory/file.bin").mode == "full"
+
+
+# ------------------------------------------------------ the workflow wiring
+
+
+def _ci_jobs() -> dict:
+    text = (REPOSITORY_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    return yaml.safe_load(text)["jobs"]
+
+
+def test_mode_job_publishes_exactly_what_the_plan_step_writes(
+    repo: Path, tmp_path, monkeypatch
+) -> None:
+    job = _ci_jobs()["ci-mode"]
+    step = job["steps"][-1]
+    assert step["id"] == "plan"
+    assert step["run"] == "python scripts/ci_select_tests.py plan"
+    assert step["env"] == {"GH_TOKEN": "${{ github.token }}"}
+    assert job["outputs"] == {
+        "mode": "${{ steps.plan.outputs.mode }}",
+        "parts": "${{ steps.plan.outputs.parts }}",
+        "plan": "${{ steps.plan.outputs.plan }}",
+    }
+    assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
+
+    # ... and the command really writes every one of those names.
+    changed = tmp_path / "changed.txt"
+    changed.write_text("docs/guide.md\n", encoding="utf-8")
+    output = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    select.main(
+        [
+            "--repo-root", str(repo), "plan", "--event", "pull_request",
+            "--head-ref", "feature", "--changed-files-from", str(changed),
+        ]
+    )
+    written = {line.split("=", 1)[0] for line in output.read_text().splitlines()}
+    assert set(job["outputs"]) <= written
+
+
+def test_fast_jobs_run_the_plan_and_the_gate() -> None:
+    jobs = _ci_jobs()
+    fast = jobs["fast-tests"]
+    assert fast["strategy"] == {
+        "fail-fast": False,
+        "matrix": {"part": "${{ fromJSON(needs.ci-mode.outputs.parts || '[0]') }}"},
+    }
+    run = fast["steps"][-1]
+    assert run == {
+        "name": "Run guard tests and the tests related to the change",
+        "env": {"CI_FAST_PLAN": "${{ needs.ci-mode.outputs.plan }}"},
+        "run": 'python scripts/ci_select_tests.py run-part --index "${{ matrix.part }}"',
+    }
+    assert all("if" not in step for step in fast["steps"])
+
+    gate = jobs["ci-fast"]["steps"][-1]
+    assert gate == {
+        "name": "Require a passing fast run",
+        "env": {
+            "CI_MODE": "${{ needs.ci-mode.outputs.mode }}",
+            "CI_FAST_NEEDS": "${{ toJSON(needs) }}",
+        },
+        "run": "python scripts/ci_select_tests.py gate",
+    }
+
+
+def test_run_part_and_gate_commands_read_those_environment_names(monkeypatch) -> None:
+    ran: list[list[str]] = []
+    plan = {"mode": "fast", "parts": [["tests/a.py"], ["tests/b.py"]]}
+    monkeypatch.setenv("CI_FAST_PLAN", json.dumps(plan))
+    monkeypatch.setattr(
+        select,
+        "run_part",
+        lambda plan, index: ran.append([plan["parts"][index][0]]) or 0,
+    )
+    assert select.main(["run-part", "--index", "1"]) == 0
+    assert ran == [["tests/b.py"]]
+    monkeypatch.delenv("CI_FAST_PLAN")
+    assert select.main(["run-part", "--index", "0"]) == 1
+
+    monkeypatch.setenv("CI_MODE", "fast")
+    monkeypatch.setenv("CI_FAST_NEEDS", json.dumps({"fast-tests": {"result": "success"}}))
+    assert select.main(["gate"]) == 0
+    monkeypatch.setenv("CI_FAST_NEEDS", json.dumps({"fast-tests": {"result": "failure"}}))
+    assert select.main(["gate"]) == 1
+    monkeypatch.setenv("CI_FAST_NEEDS", "not json")
+    assert select.main(["gate"]) == 1

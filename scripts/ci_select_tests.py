@@ -33,6 +33,7 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
+import time
 from typing import Iterable, Mapping, Sequence
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -60,6 +61,9 @@ FULL_ABOVE_FRACTION_OF_SUITE = 0.5
 MAX_PLAN_BYTES = 100_000
 # The pull-request files API stops at 3,000 entries.
 MAX_CHANGED_FILES = 2_500
+# The mode job has a 10-minute timeout; a plan that is still being worked out
+# after this long becomes a full run instead of a timed-out job.
+PLAN_BUDGET_SECONDS = 240.0
 
 INFRASTRUCTURE_FILES = frozenset(
     {
@@ -90,8 +94,23 @@ REFERENCED_ROOTS = (
     "tools/",
     "workflows/",
 )
-# Nothing under these is imported, packaged or read by a test.
-INERT_ROOTS = ("agents_todo/", "matlab/", "meeting_artifacts/", "playgrounds/")
+# A change here that no indexed file refers to needs no test; one that is
+# referred to is related to tests like any other file. Nothing is assumed.
+UNREFERENCED_OK_ROOTS = (
+    "agents_todo/",
+    "matlab/",
+    "meeting_artifacts/",
+    "playgrounds/",
+)
+# Python outside src/, scripts/ and tests/ that tests import or load by path.
+OTHER_PYTHON_ROOTS = (
+    "apps",
+    "diagnostics",
+    "experimental_training",
+    "playgrounds",
+    "tools",
+    "workflows",
+)
 
 # A test file is a source-scanning guard when it walks or parses files and
 # also locates the repository, or when its name marks it as a CI or check
@@ -141,8 +160,6 @@ def classify_changed_file(path: str, *, plugin_modules: frozenset[str] = frozens
         if pure.suffix == ".py" and (len(pure.parts) == 2 or pure.name == "__init__.py"):
             # tests/*.py are imported by conftest; __init__ makes a package.
             return "infrastructure"
-        if pure.suffix == ".md":
-            return "documentation"
         return "test_support"
     if (
         path.startswith(DOCUMENTATION_ROOTS)
@@ -150,8 +167,8 @@ def classify_changed_file(path: str, *, plugin_modules: frozenset[str] = frozens
         or path in DOCUMENTATION_FILES
     ):
         return "documentation"
-    if path.startswith(INERT_ROOTS):
-        return "inert"
+    if path.startswith(UNREFERENCED_OK_ROOTS):
+        return "optional"
     if path.startswith("src/"):
         return "source" if pure.suffix == ".py" else "source_data"
     if path.startswith("scripts/"):
@@ -216,6 +233,24 @@ def _word(text: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![A-Za-z0-9_]){re.escape(text)}(?![A-Za-z0-9_])")
 
 
+_TOKEN = re.compile(r"[A-Za-z0-9_]+")
+
+
+def _import_aliases(path: str) -> set[str]:
+    """Return the dotted names by which ``path`` can be imported."""
+
+    module = _module_name(path)
+    if not module:
+        return set()
+    names = {module}
+    if not path.startswith(("src/", "tests/")):
+        # Scripts, apps and playground files are also imported by bare name
+        # from their own directory.
+        names.add(module.split(".")[-1])
+        names.add(module.split(".", 1)[-1])
+    return names
+
+
 @dataclass
 class RepositoryIndex:
     """Text and imports of every Python file that can relate a change to a test."""
@@ -223,31 +258,29 @@ class RepositoryIndex:
     root: Path
     texts: dict[str, str] = field(default_factory=dict)
     imports: dict[str, set[str]] = field(default_factory=dict)
-    modules: dict[str, str] = field(default_factory=dict)  # dotted name -> path
     unparsed: list[str] = field(default_factory=list)
+    _by_token: dict[str, set[str]] | None = None
+    _by_import: dict[str, set[str]] | None = None
 
     @classmethod
     def build(cls, root: Path) -> "RepositoryIndex":
         index = cls(root=root)
-        for top in ("src", "scripts", "tests"):
-            for path in sorted((root / top).rglob("*.py")):
-                relative = path.relative_to(root).as_posix()
-                try:
-                    text = path.read_text(encoding="utf-8")
-                    tree = ast.parse(text)
-                except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+        files: list[Path] = sorted(root.glob("*.py"))
+        for top in ("src", "scripts", "tests", *OTHER_PYTHON_ROOTS):
+            files.extend(sorted((root / top).rglob("*.py")))
+        for path in files:
+            relative = path.relative_to(root).as_posix()
+            try:
+                text = path.read_text(encoding="utf-8")
+                tree = ast.parse(text)
+            except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+                if relative.startswith(("src/", "scripts/", "tests/")):
                     index.unparsed.append(relative)
-                    continue
-                module = _module_name(relative)
-                index.texts[relative] = text
-                index.imports[relative] = _imported_names(
-                    tree, module, path.name == "__init__.py"
-                )
-                if module:
-                    index.modules[module] = relative
-                    if top == "scripts":
-                        # Scripts also import each other by bare name.
-                        index.modules.setdefault(module.split(".", 1)[-1], relative)
+                continue
+            index.texts[relative] = text
+            index.imports[relative] = _imported_names(
+                tree, _module_name(relative), path.name == "__init__.py"
+            )
         return index
 
     @property
@@ -255,17 +288,44 @@ class RepositoryIndex:
         return [path for path in self.texts if _is_test_file(path)]
 
     def paths_naming(self, needles: Iterable[str]) -> set[str]:
-        patterns = [_word(needle) for needle in needles if needle]
-        return {
-            path
-            for path, text in self.texts.items()
-            if any(pattern.search(text) for pattern in patterns)
-        }
+        """Return the indexed files whose text contains a needle as a word.
+
+        One pass over every text builds a token index; each needle is then a
+        set lookup, confirmed by a pattern only when it is not one token.
+        """
+
+        if self._by_token is None:
+            self._by_token = {}
+            for path, text in self.texts.items():
+                for token in set(_TOKEN.findall(text)):
+                    self._by_token.setdefault(token, set()).add(path)
+        found: set[str] = set()
+        for needle in needles:
+            tokens = _TOKEN.findall(needle or "")
+            if not tokens:
+                continue
+            candidates = set.intersection(
+                *(self._by_token.get(token, set()) for token in tokens)
+            )
+            if tokens == [needle]:
+                found |= candidates
+            elif candidates:
+                pattern = _word(needle)
+                found |= {
+                    path for path in candidates if pattern.search(self.texts[path])
+                }
+        return found
 
     def paths_importing(self, modules: set[str]) -> set[str]:
-        return {
-            path for path, names in self.imports.items() if not names.isdisjoint(modules)
-        }
+        if self._by_import is None:
+            self._by_import = {}
+            for path, names in self.imports.items():
+                for name in names:
+                    self._by_import.setdefault(name, set()).add(path)
+        found: set[str] = set()
+        for module in modules:
+            found |= self._by_import.get(module, set())
+        return found
 
 
 def conftest_plugin_modules(root: Path) -> frozenset[str]:
@@ -329,13 +389,15 @@ class Selection:
 
 
 def _reference_needles(path: str) -> list[str]:
-    """Return the names by which code or a test can refer to a data file."""
+    """Return the names by which code or a test can refer to a file."""
 
     pure = PurePosixPath(path)
-    needles = [pure.name, path]
+    needles = [path]
+    if not pure.name.startswith("__"):
+        needles.append(pure.name)
+    parts = pure.parts
     if path.startswith("tests/"):
         # Fixture trees are usually addressed by directory: tests/fixtures/<name>/...
-        parts = pure.parts
         if len(parts) > 3:
             needles.append(parts[2])
         if len(parts) > 4:
@@ -343,9 +405,18 @@ def _reference_needles(path: str) -> list[str]:
     return [needle for needle in needles if len(needle) >= 4]
 
 
+def _stem_needles(path: str) -> list[str]:
+    """Return a data file's bare stem: loaders build names as stem + suffix."""
+
+    stem = PurePosixPath(path).name.split(".", 1)[0]
+    return [stem] if len(stem) >= 8 and not stem.startswith("__") else []
+
+
 def _module_needles(path: str) -> list[str]:
     module = _module_name(path)
-    if not module:
+    if not module or PurePosixPath(path).name == "__init__.py":
+        # A package is found through its importers; its directory name is
+        # too often an ordinary word.
         return []
     return [module.split(".")[-1]]
 
@@ -355,6 +426,7 @@ def select_tests(
     index: RepositoryIndex,
     *,
     dependent_depth: int = 1,
+    deadline: float | None = None,
 ) -> Selection:
     """Relate ``changed_files`` to test files. Never returns "nothing" on doubt."""
 
@@ -370,24 +442,26 @@ def select_tests(
         )
 
     def add_module(path: str) -> None:
-        module = _module_name(path)
-        if module:
-            changed_modules.add(module)
-            if path.startswith("scripts/"):
-                changed_modules.add(module.split(".", 1)[-1])
+        changed_modules.update(_import_aliases(path))
         named.update(_module_needles(path))
 
     for path in sorted(set(changed_files)):
+        if deadline is not None and time.monotonic() > deadline:
+            selection.full_reasons.append("the selection ran out of time")
+            break
         category = classify_changed_file(path, plugin_modules=plugin_modules)
         if category == "infrastructure":
             selection.full_reasons.append(f"CI or test infrastructure changed: {path}")
         elif category == "unknown":
             selection.full_reasons.append(f"cannot classify {path}")
-        elif category == "inert":
-            continue
         elif category == "test":
             if path in tests:
                 selection.tests.add(path)
+            # Other test files import fixtures and helpers from test files.
+            selection.tests |= tests & (
+                index.paths_importing(_import_aliases(path))
+                | index.paths_naming(_module_needles(path))
+            )
         elif category == "documentation":
             # Only tests that name the document; tree-wide scans are guards.
             selection.tests |= index.paths_naming([PurePosixPath(path).name]) & tests
@@ -407,8 +481,21 @@ def select_tests(
             if not related:
                 selection.full_reasons.append(f"no test refers to helper {path}")
             selection.tests |= related
-        else:  # test_support data, source_data, referenced
-            referrers = index.paths_naming(_reference_needles(path))
+        else:  # test_support data, source_data, referenced, optional
+            needles = _reference_needles(path)
+            if category == "optional" and len(PurePosixPath(path).parts) > 2:
+                # Tests put such a folder on sys.path and load scripts from it.
+                needles.append(PurePosixPath(path).parts[-2])
+            referrers = index.paths_naming(needles)
+            imported = False
+            if path.endswith(".py"):
+                # Its importers are followed below, like any changed module.
+                add_module(path)
+                imported = bool(index.paths_importing(_import_aliases(path)))
+            else:
+                # By stem alone only tests count: as a word in source it is
+                # too weak a link to treat that module as changed.
+                referrers |= index.paths_naming(_stem_needles(path)) & tests
             referrers.discard(path)
             if category == "source_data" and not referrers:
                 directory = str(PurePosixPath(path).parent) + "/"
@@ -425,7 +512,8 @@ def select_tests(
                     directory = str(PurePosixPath(path).parent) + "/"
                     referrers |= {item for item in tests if item.startswith(directory)}
             if not referrers:
-                selection.full_reasons.append(f"nothing refers to {path}")
+                if category != "optional" and not imported:
+                    selection.full_reasons.append(f"nothing refers to {path}")
                 continue
             selection.tests |= referrers & tests
             for referrer in referrers - tests:
@@ -437,18 +525,22 @@ def select_tests(
         # module that imports it (re-exports and thin wrappers), or names it.
         reach = set(changed_modules)
         frontier = set(changed_modules)
+        loaded_by_path: set[str] = set()
         for _ in range(dependent_depth):
             importers = index.paths_importing(frontier)
             frontier = set()
             for importer in importers - tests:
-                module = _module_name(importer)
-                if module and module not in reach:
-                    frontier.add(module)
-                    if importer.startswith("scripts/"):
-                        frontier.add(module.split(".", 1)[-1])
+                frontier |= _import_aliases(importer) - reach
+                name = PurePosixPath(importer).name
+                if not importer.startswith(("src/", "tests/")) and not name.startswith(
+                    "__"
+                ):
+                    # Tests load such scripts by file name, not by import.
+                    loaded_by_path.add(name)
             if not frontier:
                 break
             reach |= frontier
+        selection.tests |= index.paths_naming(loaded_by_path) & tests
         selection.tests |= index.paths_importing(reach) & tests
         selection.tests |= index.paths_naming(named) & tests
 
@@ -535,8 +627,11 @@ def decide(
     changed_files: Sequence[str] | None,
     root: Path = REPOSITORY_ROOT,
     index: RepositoryIndex | None = None,
+    budget_seconds: float = PLAN_BUDGET_SECONDS,
 ) -> Plan:
     """Return the run's mode and, for a fast run, what it executes."""
+
+    deadline = time.monotonic() + budget_seconds
 
     if event_name != "pull_request":
         return _full(f"event {event_name or 'unknown'} always runs the full suite")
@@ -563,7 +658,7 @@ def decide(
         return _full(f"CI or test infrastructure changed: {shown}")
 
     index = index or RepositoryIndex.build(root)
-    selection = select_tests(changed_files, index)
+    selection = select_tests(changed_files, index, deadline=deadline)
     if selection.full_reasons:
         return _full(*selection.full_reasons[:10])
 
