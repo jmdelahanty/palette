@@ -879,3 +879,73 @@ def test_the_keypoint_export_refuses_a_hybrid_crop_run_whose_manifest_the_reader
     _refuse(built.store, crop, "run_manifest of another schema")
     with pytest.raises(CropRunDeclaredStateRefusal, match="Invalid crop run_manifest"):
         _keypoint_export(tmp_path, manifest)
+
+
+# --- the row count the naming is decided on is recorded (review of PR #714, S3) -----------
+
+
+def _grow_by_one_row(store: Path, array_path: str) -> None:
+    array = _open(store, "r+")[array_path]
+    array.resize((int(array.shape[0]) + 1, *array.shape[1:]))
+
+
+@pytest.mark.parametrize("seeded", [False, True], ids=["never seeded", "from a v4 seed"])
+def test_a_crop_window_array_that_gains_a_row_after_the_export_is_a_recorded_change(
+    tmp_path: Path, seeded: bool, capsys
+) -> None:
+    """After it the reader refuses the crop run, so a re-export gives other rows (or none).
+
+    Only the shape of ``roi_coordinates_full`` is read, so it used to be noted
+    only when the refusal happened, and an export made before it read
+    ``unchanged``.
+    """
+
+    if seeded:
+        store, crop, run = _reviewed_hybrid(tmp_path), CROP, RUN
+        if "roi_coordinates_full" not in _open(store)[crop]:
+            _open(store, "r+")[crop].create_array("roi_coordinates_full", data=np.zeros((ROWS, 2), dtype=np.int32))
+    else:
+        store, crop, run = _plain_reviewed(tmp_path / "plain.zarr"), PLAIN_CROP, "refined_subject_masks_001"
+        _open(store, "r+")[crop].create_array("roi_coordinates_full", data=np.zeros((4, 2), dtype=np.int32))
+    rows = int(_open(store)[f"{crop}/roi_images"].shape[0])
+    out = _mask_export(store, tmp_path / "out.zarr", run=run)
+    (record,) = _training_export(out)[sd.SOURCE_RUN_DIGESTS_KEY]["sources"]
+    for part in sd.PARTS:
+        counts = {entry["path"]: entry["value"] for entry in record[part]["attributes"]
+                  if entry["name"] == "@row_count"}
+        assert counts == {f"{crop}/roi_images": rows, f"{crop}/roi_coordinates_full": rows}, part
+    assert _statuses(out) == ["unchanged"] and check.main(["--export", str(out)]) == 0
+    capsys.readouterr()
+
+    _grow_by_one_row(store, f"{crop}/roi_coordinates_full")
+    with pytest.raises(CropRunDeclaredStateRefusal, match="per-row arrays differ in length"):
+        crop_run_rows_excluded_for_unnamed_pixels(_open(store)[crop], run_id=crop.rpartition("/")[2])
+    assert check.main(["--export", str(out)]) != 0
+    assert "unchanged" not in capsys.readouterr().out.splitlines()[-1]
+    report = check.check_training_export_source_digests(out)["sources"][0]
+    assert report["status"] == "labels_and_images_changed"
+    assert any(f"{crop}/roi_coordinates_full @row_count was {rows}, is {rows + 1}" in line
+               for line in report["labels"]["attribute_differences"])
+    # What a re-export would now do: a run from a v4 seed is refused, any other exports every row.
+    if seeded:
+        with pytest.raises(ValueError, match="cannot be judged"):
+            _mask_export(store, tmp_path / "again.zarr", run=run)
+    else:
+        again = _mask_export(store, tmp_path / "again.zarr", run=run)
+        assert NOT_JUDGED_KEY in _training_export(again)
+
+
+def test_crop_images_that_gain_a_row_after_a_keypoint_export_are_a_recorded_change(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The keypoint record digests the crops at the rows exported, so their row count was in nothing."""
+
+    built, manifest = _keypoint_source(tmp_path, monkeypatch, success=[True, True, True])
+    crop = f"crop_runs/{built.crop_run}"
+    out, _result = _keypoint_export(tmp_path, manifest)
+    (record,) = _training_export(out)[sd.SOURCE_RUN_DIGESTS_KEY]["sources"]
+    assert {(e["path"], e["value"]) for e in record["labels"]["attributes"] if e["name"] == "@row_count"} == {
+        (f"{crop}/roi_images", 3), (f"{crop}/roi_coordinates_full", 3)}
+    assert _statuses(out) == ["unchanged"]
+    _grow_by_one_row(built.store, f"{crop}/roi_images")
+    assert _statuses(out) == ["labels_and_images_changed"]

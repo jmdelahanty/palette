@@ -502,9 +502,8 @@ class ReadNotingGroup:
       reader that finds either wrong does not read the values);
     - a child array with more axes that is there: the array itself when the
       reader reads it whole. A read of part of one is refused: it could not be
-      recorded. Its presence and shape are not noted (the readers this is for
-      count the rows of a run's pixel array, which the consumer copies and
-      records itself);
+      recorded. Its presence and shape are noted only when the reader says
+      it decides on them (:meth:`note_shape`);
     - a child group that is there: its ``@members``; it is handed out wrapped
       in the same way.
 
@@ -558,13 +557,13 @@ class ReadNotingGroup:
     def note_shape(self, name: Any) -> None:
         """Note the shape of the child array ``name`` (``@row_count``, ``@row_shape``), when it is there.
 
-        For a reader that is about to refuse the group over the shape of an
-        array it did not read: the shape decided the refusal, and is not
-        noted otherwise.
+        For a reader that decides on the shape of an array it does not read:
+        the shape is not noted otherwise. A one-axis array is noted whole
+        when it is looked at, shape included, so nothing is added for it.
         """
 
         child = self._child(name)
-        if isinstance(child, _NotedArray):
+        if isinstance(child, _NotedArray) and child.ndim != 1:
             path = self._child_path(name)
             self._reads.note_attribute(path, NODE_ROW_COUNT, bool(child.shape), child.shape[0] if child.shape else None)
             self._reads.note_attribute(path, NODE_ROW_SHAPE, True, list(child.shape[1:]))

@@ -192,7 +192,7 @@ def test_a_refined_dense_source_records_one_valid_entry(tmp_path: Path, refined:
     # for in the crop run is in both parts.
     assert source["images"]["absent"] == [f"{CROP}/pixel_source_codes", f"{CROP}/roi_coordinates_full"]
     # What the rule asks of the crop run: its compression record, its strict manifest, who wrote
-    # its pixels.
+    # its pixels, and how many rows its pixel array has (the row count the naming is decided on).
     crop_attributes = [
         (CROP, "acquisition_encoder_contract", False),
         (CROP, "roi_pixel_provider", False),
@@ -200,7 +200,11 @@ def test_a_refined_dense_source_records_one_valid_entry(tmp_path: Path, refined:
         (CROP, "source_crop_compression", False),
         (CROP, "source_pixels", False),
         (CROP, "training_materialization_provider", False),
+        (f"{CROP}/roi_images", "@row_count", True),
+        (f"{CROP}/roi_images", "@row_shape", True),
     ]
+    assert _attribute(source["labels"], f"{CROP}/roi_images", "@row_count")["value"] == 4
+    assert _attribute(source["images"], f"{CROP}/roi_images", "@row_shape")["value"] == [16, 16]
     assert [(entry["path"], entry["name"], entry["present"]) for entry in source["labels"]["attributes"]] == [
         ("", "dataset_id", True),
         *crop_attributes,
@@ -214,7 +218,8 @@ def test_a_refined_dense_source_records_one_valid_entry(tmp_path: Path, refined:
     ]
     # The crop run was the mask run's own: what named it decides the images too.
     assert [(entry["path"], entry["name"], entry["value"]) for entry in source["images"]["attributes"]] == [
-        *((path, name, None) for path, name, _present in crop_attributes),
+        *((path, name, {"@row_count": 4, "@row_shape": [16, 16]}.get(name))
+          for path, name, _present in crop_attributes),
         (REFINED, "source_crop_run", "crop_001"),
     ]
     assert {key: source[key] for key in (
@@ -303,7 +308,7 @@ def test_a_named_run_does_not_depend_on_latest(tmp_path: Path, refined: Path) ->
     assert _attribute(source["labels"], "refined_subject_masks_runs", "latest") is None
     assert _attribute(source["labels"], REFINED, "source_crop_run") is None
     # Nothing chose the crop run; of it, only what the rule for rows without named pixels asked.
-    assert {entry["path"] for entry in source["images"]["attributes"]} == {CROP}
+    assert {entry["path"] for entry in source["images"]["attributes"]} == {CROP, f"{CROP}/roi_images"}
     root = _open(refined, "r+")
     root["refined_subject_masks_runs"].create_group("refined_subject_masks_002")
     root["refined_subject_masks_runs"].attrs["latest"] = "refined_subject_masks_002"
@@ -1085,7 +1090,10 @@ def test_a_missing_mask_chunk_reads_as_empty_masks_and_is_a_label_change(
         (f"{REFINED}/available_channels", _garbage_chunks, "labels_changed"),
         (f"{CROP}/bbox_norm_coords", _garbage_metadata, "labels_changed"),
         (f"{CROP}/roi_images", _garbage_chunks, "images_changed"),
-        (f"{CROP}/roi_images", _garbage_metadata, "images_changed"),
+        # The row count of the crop images is what the rule for rows without named crop pixels
+        # decides on, so it is recorded with the labels too: crop images whose metadata no
+        # longer parses can no longer say which label rows a re-export would leave out.
+        (f"{CROP}/roi_images", _garbage_metadata, "labels_and_images_changed"),
     ],
 )
 def test_a_stored_array_that_can_no_longer_be_read_is_a_change_not_a_crash(
@@ -1095,7 +1103,11 @@ def test_a_stored_array_that_can_no_longer_be_read_is_a_change_not_a_crash(
     damage(refined, array)
     source = _report(export)["sources"][0]
     assert source["status"] == status
-    part = "images" if status == "images_changed" else "labels"
+    part = "labels" if status == "labels_changed" else "images"
+    if status == "labels_and_images_changed":
+        assert source["labels"]["array_differences"] == []
+        (row_count,) = [line for line in source["labels"]["attribute_differences"] if "@row_count" in line]
+        assert row_count.startswith(f"{array} @row_count was 4, can no longer be read (")
     (difference,) = source[part]["array_differences"]
     assert difference.startswith(f"{array}: the array can no longer be read (")
     assert check.main(["--export", str(export), "--json"]) == 1

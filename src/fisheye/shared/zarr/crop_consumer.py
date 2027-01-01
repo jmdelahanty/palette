@@ -470,11 +470,14 @@ UNNAMED_REASON_NO_ROWS = "no_rows"
 
 
 def _note_row_axes(crop_group: Any) -> None:
-    """Before refusing a run over its row-axis arrays: tell a read-noting group their shapes.
+    """Tell a read-noting group the shapes of the run's row-axis arrays.
 
-    The shapes are what the refusal is decided on and are not noted
-    otherwise, so a consumer that records its reads and goes on past the
-    refusal would not see the run repaired.
+    The row count decides the naming (every per-row array must have it, and a
+    run whose arrays disagree is refused), and only the shapes are read, so
+    nothing else would note it: an array that later gains or loses a row
+    would not show to a consumer that records its reads. Each of the three
+    arrays is noted by its shape when it is there and as absent when it is
+    not.
     """
 
     if isinstance(crop_group, ReadNotingGroup):
@@ -492,13 +495,13 @@ def _stored_row_count(crop_group: Any, *, run_id: str) -> int:
     Only shapes are read.
     """
 
+    _note_row_axes(crop_group)
     lengths: dict[str, int] = {}
     for name in _ROW_AXIS_ARRAYS:
         if name not in crop_group:
             continue
         shape = getattr(crop_group[name], "shape", None)
         if shape is None or len(shape) < 1:
-            _note_row_axes(crop_group)
             raise CropRunDeclaredStateRefusal(
                 f"Crop run {run_id!r} {name} is not an array with a row axis; "
                 "its rows cannot be counted."
@@ -506,14 +509,12 @@ def _stored_row_count(crop_group: Any, *, run_id: str) -> int:
         lengths[name] = int(shape[0])
     row_axis = [name for name in ("roi_images", "roi_coordinates_full") if name in lengths]
     if not row_axis:
-        _note_row_axes(crop_group)
         raise CropRunDeclaredStateRefusal(
             f"Crop run {run_id!r} stores neither roi_images nor roi_coordinates_full; "
             "its rows cannot be counted."
         )
     row_count = lengths[row_axis[0]]
     if any(length != row_count for length in lengths.values()):
-        _note_row_axes(crop_group)
         raise CropRunDeclaredStateRefusal(
             f"Crop run {run_id!r} per-row arrays differ in length ({lengths}); "
             "its rows cannot be named."
@@ -585,10 +586,11 @@ def crop_run_row_pixel_sources(
     ``reads``, when given, is told everything this reader and the readers it
     calls ask of the run, as they ask it (paths relative to the run): every
     attribute asked for by name, present or not; every array looked for and
-    not there; and the per-row arrays (``pixel_source_codes`` and the four
-    row-evidence arrays) as stored
-    (``fisheye.shared.training_export_source_digest.ReadNotingGroup``).  The
-    row count of ``roi_images`` / ``roi_coordinates_full`` is not noted.
+    not there; the per-row arrays (``pixel_source_codes`` and the four
+    row-evidence arrays) as stored; and the shape of ``roi_images`` and
+    ``roi_coordinates_full`` (``@row_count``, ``@row_shape``), whose row
+    count the naming is decided on
+    (``fisheye.shared.training_export_source_digest.ReadNotingGroup``).
     Nothing is read twice, and the result is the same with or without it.
     """
 

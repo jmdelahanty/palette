@@ -2014,7 +2014,10 @@ whole (they decide the rows, like the success array); in both parts, the
 crop run's attributes as the rule asked for them (the provider, the
 compression record, the encoder contract, the code map, the pixel
 verification and the others the evidence reads, present or not) and the
-arrays it looked for and did not find. The excluded rows are not exported,
+arrays it looked for and did not find, with `@row_count` / `@row_shape` of
+`roi_images` and `roi_coordinates_full` (the keypoint record digests the
+crops at the exported rows only, so their row count is in nothing else).
+The excluded rows are not exported,
 so they are not among the selected rows. A crop run that becomes a hybrid
 run after the export shows as `images_changed` through the provider
 attribute.
@@ -2157,8 +2160,12 @@ made before pixel formats were named) that is: `absent`
 no crop windows, `crop_runs/<crop run>/roi_coordinates_full`; `attributes`
 `acquisition_encoder_contract`, `roi_pixel_provider`, `run_manifest`,
 `source_crop_compression`, `source_pixels` and
-`training_materialization_provider` of the crop run, each with its presence.
-No array is added to such a source's digest. On a hybrid crop run the label
+`training_materialization_provider` of the crop run, each with its presence,
+and `@row_count` / `@row_shape` of `roi_images` (and of `roi_coordinates_full`
+when the run has it): the rule decides on the row count of those arrays
+without reading them, so a crop run that gains or loses a row shows as a
+change (since the review of PR #714; before, the count was noted only when
+the reader refused the run). No array is added to such a source's digest. On a hybrid crop run the label
 arrays also hold `pixel_source_codes` and, when the run has fallback rows,
 the four row-evidence arrays, and the attributes are the ones the evidence
 reads. With rows left out the label arrays also hold the mask run's
