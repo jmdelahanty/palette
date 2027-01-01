@@ -709,6 +709,44 @@ def _frame_decision(session: DetectReviewSession, frame_idx: int) -> tuple[int, 
     return int(session.frame_decision_codes[frame]), int(session.frame_reason_codes[frame])
 
 
+def reopen_run_review(
+    run_group: Any, *, editor: Optional[str], notes: str
+) -> Optional[dict[str, object]]:
+    """Set an approved refined detection run back to needs review; ``None`` when it is not approved.
+
+    ``run_group`` must be the run as it is stored now (opened for this call),
+    not a handle kept by a long session. The status is written once. What the
+    approval recorded beside its state (the acceptance receipt, its authority
+    scope, the box binding's schema version) is kept whole inside the new
+    status as ``previous_review_status``; a status kept there claims nothing
+    (``fisheye.shared.detect_review_box_binding``). Nothing else recorded at
+    approval (the authoritative run, the box binding, ``operations``) is
+    touched. Returns the status that was withdrawn.
+    """
+
+    held = run_group.attrs.get("detect_review_status")
+    if not isinstance(held, Mapping) or str(held.get("state") or "").strip().lower() != "approved":
+        return None
+    held = dict(held)
+    reviewer = editor or os.environ.get("USER") or os.environ.get("USERNAME")
+    timestamp = datetime.now(timezone.utc).isoformat()
+    run_group.attrs["detect_review_status"] = {
+        "state": REOPENED_STATE,
+        "method": REOPENED_METHOD,
+        "intended_use": str(held.get("intended_use") or "training"),
+        "timestamp": timestamp,
+        "timestamp_utc": timestamp,
+        "resolved_group": "refined",
+        "preference_chain": ["refined"],
+        "authoritative_approval": {"attempted": False, "reason": "review_state_not_approved"},
+        **({"reviewer": reviewer} if reviewer else {}),
+        "notes": str(notes),
+        # One level: an earlier reopening's record is not carried inside this one.
+        "previous_review_status": {key: value for key, value in held.items() if key != "previous_review_status"},
+    }
+    return held
+
+
 def reopen_review_after_edit(
     session: DetectReviewSession,
     *,
@@ -727,8 +765,7 @@ def reopen_review_after_edit(
     per-frame reviewed-negative decisions. A save that changes neither, or a
     set that is not approved, is left alone and ``None`` is returned.
 
-    The state is written by ``apply_review_status``; nothing else recorded at
-    approval (the authoritative run, an acceptance binding) is cleared here.
+    The state is written by ``reopen_run_review``.
     """
 
     counts = {"added": int(added), "updated": int(updated), "removed": int(removed)}
@@ -741,20 +778,16 @@ def reopen_review_after_edit(
     session.refined_run = open_zarr_group_direct(session.zarr_path, mode="a")["refined_detect_runs"][
         session.refined_run_name
     ]
-    held = session.refined_run.attrs.get("detect_review_status")
-    if not isinstance(held, Mapping) or str(held.get("state") or "").strip().lower() != "approved":
-        return None
     what = [f"{count} {name}" for name, count in counts.items() if count]
     if decision_changed:
         what.append("frame decision changed")
-    apply_review_status(
-        session,
-        state=REOPENED_STATE,
-        method=REOPENED_METHOD,
-        intended_use=str(held.get("intended_use") or "training"),
-        reviewer=session.edit_user,
+    held = reopen_run_review(
+        session.refined_run,
+        editor=session.edit_user,
         notes=f"box edit saved after approval (frame {int(frame_idx)}: {', '.join(what)})",
     )
+    if held is None:
+        return None
     return {
         "state": REOPENED_STATE,
         "method": REOPENED_METHOD,
@@ -1165,14 +1198,20 @@ def apply_manual_edit(
 
     stored_bbox = np.asarray(session.payload["bbox_norm_coords"], dtype=np.float64).reshape(-1, 4)[row_idx]
     had_box = bool(np.all(np.isfinite(stored_bbox)))
+    # The save also writes the session's class on the row: the same box with
+    # another class is a changed label.
+    stored_class = int(np.asarray(session.payload["class_ids"], dtype=np.int32).reshape(-1)[row_idx])
     review_reopened = reopen_review_after_edit(
         session,
         frame_idx=frame_idx,
         added=int(normalized_bbox is not None and not had_box),
         removed=int(normalized_bbox is None and had_box),
         updated=int(
-            normalized_bbox is not None and had_box and not np.array_equal(
-                stored_bbox.astype(np.float32), np.asarray(normalized_bbox, dtype=np.float32).reshape(4)
+            normalized_bbox is not None and had_box and (
+                stored_class != int(session.manual_class_id)
+                or not np.array_equal(
+                    stored_bbox.astype(np.float32), np.asarray(normalized_bbox, dtype=np.float32).reshape(4)
+                )
             )
         ),
     )

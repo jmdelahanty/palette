@@ -185,6 +185,89 @@ def test_apply_manual_edit_writes_manual_correction(monkeypatch: pytest.MonkeyPa
     assert result["action"] == "manual_correction"
 
 
+APPROVED_FOR_TRAINING = {
+    "state": "approved", "method": "manual", "intended_use": "training", "reviewer": "acceptor",
+    "timestamp_utc": "2026-12-22T05:57:30+00:00", "box_binding_schema_version": 1,
+    "authority_scope": "selector_ineligible_training_candidate",
+}
+
+
+def _session_on_a_stored_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status):
+    """The single-frame session with its run in a real store, and a writer that records what it saw."""
+
+    path = tmp_path / "analysis.zarr"
+    run = zarr.open_group(str(path), mode="w").create_group("refined_detect_runs").create_group("refined")
+    if status is not None:
+        run.attrs["detect_review_status"] = dict(status)
+    run.attrs["detect_review_box_binding"] = {"written": "at acceptance"}
+    run.attrs["operations"] = ["from_scratch_start"]
+    session = _single_frame_session(editable=True)
+    session.zarr_path = str(path)
+    session.edit_user = "alice"
+    seen: list[dict[str, object]] = []
+
+    def stored_run():
+        return zarr.open_group(str(path), mode="r", use_consolidated=False)["refined_detect_runs/refined"]
+
+    def writer(*_args, **_kwargs) -> None:
+        # The status as the store holds it when the boxes are written.
+        seen.append(dict(stored_run().attrs.get("detect_review_status") or {}))
+
+    monkeypatch.setattr(backend.detect_review_mod, "_write_dense_curated_edit_payload", writer)
+    monkeypatch.setattr(backend, "_reload_refined_payload", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        backend, "load_frame_payload",
+        lambda *_args, **_kwargs: {"bbox_norm": [0.5, 0.5, 0.2, 0.2], "status": {"status_label": "present"}},
+    )
+    return session, stored_run, seen
+
+
+def test_a_box_saved_in_the_video_review_on_an_approved_run_reopens_its_review_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session, stored_run, seen = _session_on_a_stored_run(tmp_path, monkeypatch, APPROVED_FOR_TRAINING)
+    result = backend.apply_manual_edit(session, parent_frame_index=0, bbox_norm=[0.5, 0.5, 0.2, 0.2])
+    assert result["review_reopened"] == {
+        "state": "needs_review", "method": "reopened_by_box_edit",
+        "refined_group_path": "refined_detect_runs/refined", "frames": 1, "added": 1, "removed": 0,
+        "approved_by": "acceptor", "approved_method": "manual", "approved_at_utc": "2026-12-22T05:57:30+00:00",
+    }
+    # Written before the boxes: a failed write leaves an unchanged run waiting, never a changed run approved.
+    assert [status["state"] for status in seen] == ["needs_review"]
+    status = dict(stored_run().attrs["detect_review_status"])
+    assert (status["state"], status["method"], status["intended_use"], status["reviewer"]) == (
+        "needs_review", "reopened_by_box_edit", "training", "alice")
+    assert "video review: 1 frame(s), 1 added, 0 removed" in status["notes"]
+    assert status["previous_review_status"] == APPROVED_FOR_TRAINING
+    # Nothing else recorded at acceptance is touched.
+    assert stored_run().attrs["detect_review_box_binding"] == {"written": "at acceptance"}
+    assert stored_run().attrs["operations"] == ["from_scratch_start"]
+    # A further save on the reopened run writes no second status.
+    again = backend.apply_manual_edit(session, parent_frame_index=0, bbox_norm=None)
+    assert again["review_reopened"] is None and dict(stored_run().attrs["detect_review_status"]) == status
+
+
+@pytest.mark.parametrize("status", [None, {"state": "needs_review", "method": "manual"}, {"state": "rejected"}])
+def test_a_box_saved_in_the_video_review_on_a_run_that_is_not_approved_changes_no_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status
+) -> None:
+    session, stored_run, seen = _session_on_a_stored_run(tmp_path, monkeypatch, status)
+    result = backend.apply_manual_edit(session, parent_frame_index=0, bbox_norm=[0.5, 0.5, 0.2, 0.2])
+    assert result["review_reopened"] is None and len(seen) == 1
+    assert stored_run().attrs.get("detect_review_status") == status
+
+
+def test_a_batch_saved_in_the_video_review_reports_the_reopened_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session, stored_run, seen = _session_on_a_stored_run(tmp_path, monkeypatch, APPROVED_FOR_TRAINING)
+    result = backend.apply_manual_edits_batch(session, edits=[{"frame": 0, "bbox_norm": [0.5, 0.5, 0.2, 0.2]}])
+    assert [item["ok"] for item in result["items"]] == [True]
+    (reopened,) = result["review_reopened"]
+    assert reopened["refined_group_path"] == "refined_detect_runs/refined" and reopened["approved_by"] == "acceptor"
+    assert stored_run().attrs["detect_review_status"]["state"] == "needs_review"
+
+
 def test_apply_manual_edits_batch_groups_one_refined_write(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = {
         "frame_indices": np.asarray([0, 1], dtype=np.int32),

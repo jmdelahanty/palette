@@ -79,6 +79,8 @@ class VideoDetectReviewSession:
     manual_score: float = 1.0
     manual_class_id: int = 0
     current_frame: int = 0
+    # Who is editing, for the review reopened by a save on an approved run.
+    edit_user: Optional[str] = None
 
 
 class ClippedFrameRecords:
@@ -529,7 +531,12 @@ def _write_payload(
     row_indices: np.ndarray,
     added: int,
     removed: int,
-) -> None:
+) -> Optional[dict[str, object]]:
+    """Write the edited rows; returns what was reopened when the run was approved, else ``None``."""
+
+    reopened = _reopen_review_before_write(
+        session, record, frames=int(row_indices.shape[0]), added=int(added), removed=int(removed)
+    )
     source_context = {
         "editor": "video_detect_review_web",
         "edit_mode": "manual",
@@ -548,7 +555,7 @@ def _write_payload(
             command_label="video_detect_review_web",
             source_context=source_context,
         )
-        return
+        return reopened
 
     if "source_surface_source_detect_row_index" not in payload:
         raise RuntimeError("Nested clipped refined-detect edits require canonical sparse instances.")
@@ -605,6 +612,46 @@ def _write_payload(
         command="video_detect_review_web",
         source_context=source_context,
     )
+    return reopened
+
+
+def _reopen_review_before_write(
+    session: VideoDetectReviewSession, record: FrameRecord, *, frames: int, added: int, removed: int
+) -> Optional[dict[str, object]]:
+    """Withdraw an approval of the run about to be written, before the write.
+
+    Every save here rewrites the row (its box, class, score, source kind and
+    the edited-by-hand flag), so every save on an approved run reopens its
+    review, as a box save in the frame editor does
+    (``detect_review_backend.reopen_run_review``). The run is opened again for
+    this: the session's handle holds the attributes as they were when it was
+    opened, and would miss an approval given since.
+    """
+
+    from fisheye.tune.detect_review_backend import REOPENED_METHOD, REOPENED_STATE, reopen_run_review
+
+    group = _group_at_path(open_zarr_group_direct(Path(session.zarr_path), mode="a"), record.refined_group_path)
+    held = reopen_run_review(
+        group,
+        editor=session.edit_user,
+        notes=(
+            f"box edit saved after approval (video review: {int(frames)} frame(s), "
+            f"{int(added)} added, {int(removed)} removed)"
+        ),
+    )
+    if held is None:
+        return None
+    return {
+        "state": REOPENED_STATE,
+        "method": REOPENED_METHOD,
+        "refined_group_path": str(record.refined_group_path),
+        "frames": int(frames),
+        "added": int(added),
+        "removed": int(removed),
+        "approved_by": held.get("reviewer"),
+        "approved_method": held.get("method"),
+        "approved_at_utc": held.get("timestamp_utc") or held.get("timestamp"),
+    }
 
 
 def _resolve_source_surface_row_for_frame(payload: Mapping[str, object], *, frame: int, row_idx: int) -> int | None:
@@ -1084,7 +1131,7 @@ def apply_manual_edit(
         updated,
         bbox_norm=bbox_norm,
     )
-    _write_payload(
+    reopened = _write_payload(
         session,
         record,
         updated,
@@ -1093,7 +1140,8 @@ def apply_manual_edit(
         removed=int(mutation["removed"]),
     )
     _reload_refined_payload(session, record)
-    return _manual_edit_result(session, parent_frame_index=int(parent_frame_index), action=str(mutation["action"]))
+    result = _manual_edit_result(session, parent_frame_index=int(parent_frame_index), action=str(mutation["action"]))
+    return {**result, "review_reopened": reopened}
 
 
 def apply_manual_edits_batch(
@@ -1138,6 +1186,7 @@ def apply_manual_edits_batch(
 
     results: list[dict[str, object] | None] = [None] * len(normalized)
     group_timings: list[dict[str, object]] = []
+    reopened_reviews: list[dict[str, object]] = []
     for group_key, group_items in groups.items():
         group_started = time.perf_counter()
         first_record = group_items[0]["record"]
@@ -1173,7 +1222,7 @@ def apply_manual_edits_batch(
         write_error: Exception | None = None
         if successes:
             try:
-                _write_payload(
+                reopened = _write_payload(
                     session,
                     first_record,
                     updated,
@@ -1184,6 +1233,8 @@ def apply_manual_edits_batch(
                     added=added,
                     removed=removed,
                 )
+                if reopened is not None:
+                    reopened_reviews.append(reopened)
                 _reload_refined_payload(session, first_record)
             except Exception as exc:
                 write_error = exc
@@ -1223,4 +1274,5 @@ def apply_manual_edits_batch(
     return {
         "items": [item for item in results if item is not None],
         "groups": group_timings,
+        "review_reopened": reopened_reviews,
     }

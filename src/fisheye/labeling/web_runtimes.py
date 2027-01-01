@@ -293,6 +293,7 @@ def _get_video_detect_runtime(state: Any, session: Mapping[str, object]) -> Vide
         manual_score=float(scope.get("manual_score") or 1.0),
         manual_class_id=int(scope.get("manual_class_id") or 0),
     )
+    review_session.edit_user = str(session.get("user") or "") or None
     total_frames = int(len(review_session.frame_records))
     scoped_frames = _int_list_from_scope(scope, "target_frames")
     if scoped_frames:

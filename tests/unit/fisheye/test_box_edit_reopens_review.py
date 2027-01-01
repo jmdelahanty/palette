@@ -130,6 +130,8 @@ def test_an_edit_that_changes_boxes_reopens_an_approved_set(box_store, edit):
     assert status["reviewer"] == "alice"
     assert status["notes"].startswith("box edit saved after approval (frame 0: ")
     assert status["authoritative_approval"] == {"attempted": False, "reason": "review_state_not_approved"}
+    # The approval that was withdrawn is kept whole inside the new status.
+    assert status["previous_review_status"] == APPROVED
     # A further edit on the reopened set records nothing new.
     again = backend.apply_detection_collection(session, position=_position(session, 2), detections=[])
     assert again["removed"] == 1 and again["review_reopened"] is None
@@ -250,6 +252,16 @@ def test_a_single_box_edit_on_a_frame_axis_run_follows_the_same_rule(monkeypatch
     same = backend.apply_manual_edit(session, position=0, bbox_norm=[0.5, 0.5, 0.25, 0.5])
     assert same["review_reopened"] is None
     assert refined.attrs["detect_review_status"] == APPROVED
+    # The same box saved with another class is a changed label.
+    session.manual_class_id = int(session.manual_class_id) + 1
+    other_class = backend.apply_manual_edit(session, position=0, bbox_norm=[0.5, 0.5, 0.25, 0.5])
+    assert other_class["review_reopened"]["updated"] == 1
+    # Approved again and edited again: the kept status is the latest approval only.
+    refined.attrs["detect_review_status"] = {
+        **APPROVED, "previous_review_status": {"state": "approved", "reviewer": "earlier"}}
+    assert backend.apply_manual_edit(session, position=0, bbox_norm=[0.4, 0.5, 0.25, 0.5])["review_reopened"]
+    assert refined.attrs["detect_review_status"]["previous_review_status"] == APPROVED
+    refined.attrs["detect_review_status"] = dict(APPROVED)
     cleared = backend.apply_manual_edit(session, position=0, bbox_norm=None)
     assert cleared["review_reopened"]["removed"] == 1
     assert refined.attrs["detect_review_status"]["state"] == "needs_review"
