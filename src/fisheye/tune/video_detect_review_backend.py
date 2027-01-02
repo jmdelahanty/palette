@@ -532,8 +532,14 @@ def _write_payload(
     added: int,
     removed: int,
 ) -> Optional[dict[str, object]]:
-    """Write the edited rows; returns what was reopened when the run was approved, else ``None``."""
+    """Write the edited rows; returns what was reopened when the run was approved, else ``None``.
 
+    What this function itself refuses is refused before the review is
+    reopened: a save that writes nothing must not withdraw an approval.
+    """
+
+    if record.refined_family_path is not None and "source_surface_source_detect_row_index" not in payload:
+        raise RuntimeError("Nested clipped refined-detect edits require canonical sparse instances.")
     reopened = _reopen_review_before_write(
         session, record, frames=int(row_indices.shape[0]), added=int(added), removed=int(removed)
     )
@@ -556,9 +562,6 @@ def _write_payload(
             source_context=source_context,
         )
         return reopened
-
-    if "source_surface_source_detect_row_index" not in payload:
-        raise RuntimeError("Nested clipped refined-detect edits require canonical sparse instances.")
 
     status_labels = np.asarray(payload["status_labels"], dtype=object).reshape(-1)
     bbox_norm = np.asarray(payload["bbox_norm_coords"], dtype=np.float64).reshape(-1, 4)

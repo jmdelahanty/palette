@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import numpy as np
 import pyarrow as pa
@@ -266,6 +267,19 @@ def test_a_batch_saved_in_the_video_review_reports_the_reopened_run(
     (reopened,) = result["review_reopened"]
     assert reopened["refined_group_path"] == "refined_detect_runs/refined" and reopened["approved_by"] == "acceptor"
     assert stored_run().attrs["detect_review_status"]["state"] == "needs_review"
+
+
+def test_a_video_save_the_writer_refuses_leaves_the_approval_as_it_was(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A clipped run without the sparse surface cannot be written; the refusal comes before the reopen."""
+    session, stored_run, seen = _session_on_a_stored_run(tmp_path, monkeypatch, APPROVED_FOR_TRAINING)
+    session.frame_records[0] = dataclasses.replace(session.frame_records[0], refined_family_path="refined_detect_runs")
+    before = dict(stored_run().attrs)
+    with pytest.raises(RuntimeError, match="require canonical sparse instances"):
+        backend.apply_manual_edit(session, parent_frame_index=0, bbox_norm=[0.5, 0.5, 0.2, 0.2])
+    assert seen == [] and dict(stored_run().attrs) == before
+    assert stored_run().attrs["detect_review_status"] == APPROVED_FOR_TRAINING
 
 
 def test_apply_manual_edits_batch_groups_one_refined_write(monkeypatch: pytest.MonkeyPatch) -> None:

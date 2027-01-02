@@ -2314,8 +2314,11 @@ edit putting the review back to `needs_review`, is done by the labeling
 app's box save paths (`detect_review_backend.reopen_run_review`, called by
 the frame editor's saves and by the video review's saves before they write).
 The status becomes `needs_review` with method `reopened_by_box_edit`, and the
-withdrawn status is kept inside it as `previous_review_status`. A save that
-changes no box, class or frame decision leaves the approval alone. A reopened
+withdrawn status is kept inside it as `previous_review_status`. In the frame
+editor a save that changes no box, class or frame decision leaves the
+approval alone. In the video review every save on an approved run reopens it,
+including one that changes nothing: each save there rewrites the row, and the
+two are not compared. A reopened
 run is approved again only by `accept_detect_review`; moving a box back does
 not restore the approval. The desktop and standalone box tools do not apply
 this rule; for a box they change on an approved run, the binding is what
