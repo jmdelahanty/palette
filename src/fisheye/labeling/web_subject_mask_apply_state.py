@@ -86,6 +86,7 @@ def classify_apply_checkpoints(runtime, checkpoints, *, apply_id, edit_revision,
     ``base_component_sha256``; other revision mismatches are stale.
     """
 
+    from . import web_mask_absent as mask_absent
     from . import web_mask_tail_border as tail_border
     from .web_runtimes import _subject_mask_checkpoint_mask, _subject_mask_row_identity
 
@@ -99,6 +100,7 @@ def classify_apply_checkpoints(runtime, checkpoints, *, apply_id, edit_revision,
     committed_checkpoint_ids: list[str] = []
     committed_rows: list[int] = []
     tail_border_actions: list[dict[str, object]] = []
+    marked_absent: list[bool] = []
     masks_array = runtime.refined.group["masks_roi"]
     tail_border.preflight_run(runtime)
     row_chunk: int | None = None
@@ -155,6 +157,7 @@ def classify_apply_checkpoints(runtime, checkpoints, *, apply_id, edit_revision,
                             f"expected {expected_value}, got {current_identity.get(key)}"
                         )
         edited_mask = _subject_mask_checkpoint_mask(checkpoint)
+        absent_flag = mask_absent.apply_row_flag(runtime, checkpoint, roi_idx=roi_idx, edited_mask=edited_mask)
         if row_chunk is None:
             row_chunk = int(masks_array.chunks[0])
         chunk_index = roi_idx // row_chunk
@@ -174,6 +177,7 @@ def classify_apply_checkpoints(runtime, checkpoints, *, apply_id, edit_revision,
         checkpoint_ids.append(str(checkpoint.get("checkpoint_id") or ""))
         applied_rows.append(roi_idx)
         edited_stacks.append(edited_stack)
+        marked_absent.append(absent_flag)
         before_area_total += int(before_mask.sum())
         after_area_total += int(edited_mask.sum())
     return SimpleNamespace(
@@ -187,6 +191,8 @@ def classify_apply_checkpoints(runtime, checkpoints, *, apply_id, edit_revision,
         committed_checkpoint_ids=committed_checkpoint_ids,
         committed_rows=committed_rows,
         tail_border_actions=tail_border_actions,
+        # One flag per row of ``applied_rows``; ``None`` when no written row is marked.
+        marked_absent=mask_absent.writer_flags(marked_absent),
     )
 
 

@@ -51,6 +51,7 @@ from fisheye.labeling.admin_apply_on_behalf import _request, private_assignee_se
 from fisheye.labeling.assignment_store import LabelingStore
 from fisheye.labeling.store_backup import DEFAULT_BACKUP_DIR, backup_labeling_store
 from fisheye.labeling.task_assignee_sql import task_assignee_sql, task_assignment_status_sql
+from fisheye.labeling.web_mask_absent import PAYLOAD_KEY as ABSENT_KEY
 
 REBASE_EVENT = "rebase_stale_mask_saves"
 REBASE_REASON = "rebased_unchanged_base"
@@ -279,13 +280,16 @@ def rebase_stale_saves(
             task_id=task_id, recording_id=str(plan["recording_id"]), user=actor,
             event_type=REBASE_EVENT, target={"labeler": plan["assignee"], "row_count": len(rows)}, before=audit,
         )
-        masks = {
-            r["checkpoint_id"]: json.loads(r["payload_json"])["mask"]
+        payloads = {
+            r["checkpoint_id"]: json.loads(r["payload_json"])
             for r in store.conn.execute(
                 "SELECT checkpoint_id, payload_json FROM labeling_session_checkpoints WHERE task_id = ? AND state = 'active';",
                 (task_id,),
             )
         }
+        masks = {checkpoint_id: payload["mask"] for checkpoint_id, payload in payloads.items()}
+        # A save that marked the part absent is re-saved with its mark (web_mask_absent).
+        marks = {checkpoint_id: payload.get(ABSENT_KEY) is True for checkpoint_id, payload in payloads.items()}
         failures = []
         with private_assignee_session(
             store, store_path, task_id, assignee=str(plan["assignee"]), actor=actor, client_label=REBASE_CLIENT_LABEL,
@@ -297,6 +301,7 @@ def rebase_stale_saves(
                     continue
                 status, saved = _request(base_url, "/save", {
                     "mask": masks[row["checkpoint_id"]], "target_token": nav["state"]["target_token"], "advance": False,
+                    **({ABSENT_KEY: True} if marks[row["checkpoint_id"]] else {}),
                 })
                 if status != 200 or not saved.get("ok"):
                     failures.append({"roi_idx": row["roi_idx"], "step": "save", "error": saved.get("details") or saved.get("error")})
@@ -314,7 +319,8 @@ def rebase_stale_saves(
             now = after.get(int(row["roi_idx"]))
             if (now and int(now["target_edit_revision"] or 0) == plan["current_revision"]
                     and now["user"] == plan["assignee"]
-                    and json.loads(now["payload_json"])["mask"] == masks[row["checkpoint_id"]]):
+                    and json.loads(now["payload_json"])["mask"] == masks[row["checkpoint_id"]]
+                    and (json.loads(now["payload_json"]).get(ABSENT_KEY) is True) == marks[row["checkpoint_id"]]):
                 verified += 1
         outcome = {"ok": not failures and verified == len(rows), "rebased_rows": verified, "row_count": len(rows), "failures": failures}
         store.record_event(
