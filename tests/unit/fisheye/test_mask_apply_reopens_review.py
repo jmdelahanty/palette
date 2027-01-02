@@ -16,6 +16,7 @@ from tests.unit.fisheye.test_labeling_web_routes import _running_server
 from tests.unit.fisheye.test_mask_tail_apply_refresh import browser_context, reviewed_archive  # noqa: F401
 from tests.unit.fisheye import test_web_mask_absent_mark as absent
 from tests.unit.fisheye.test_web_mask_absent_mark import (  # noqa: F401  (fixtures)
+    _node_scratch_outside_tmp,  # autouse: without it the seeded tests skip
     no_registry,
     seeded,
     seeded_store,
@@ -125,6 +126,31 @@ def test_an_edit_applied_after_approval_reopens_the_review_and_says_so(served):
     status, same = editor.apply("a3")
     assert status == 200 and same["result"]["review_reopened"] is None, same
     assert _review(path, run_path)[0]["state"] == "approved"
+
+
+def test_an_unchanged_row_of_a_run_never_made_from_a_seed_keeps_the_approval(served):
+    """Older runs hold rows whose mask differs from the source run's with the applied-edit flag off.
+    Every row of such a run counts as labelled whatever the flag says, so re-saving one unchanged
+    turns the flag on (the writer's rule) and leaves the approval alone."""
+    from fisheye.shared import subject_mask_seed_validity as seed_validity
+
+    path, store, base, run_path = served
+    assert seed_validity.refined_run_row_validity_terms(_run(path, run_path)) is None
+    writable = zarr.open_group(str(path), mode="r+", use_consolidated=False)[run_path]
+    column = list(writable.attrs["mask_labels"]).index(COMPONENT)
+    stored = _edited(path, run_path, 1, slice(4, 9), slice(4, 9))
+    writable["masks_roi"][1, column] = stored  # written by a tool that sets no flag
+    assert not bool(np.asarray(writable["edit_applied"][1, column]))
+
+    editor = Editor(base, store, "original-mask")
+    assert editor.review("approved")[0] == 200
+    approved = _review(path, run_path)[0]
+    editor.save(1, stored)
+    status, out = editor.apply("unchanged")
+    assert status == 200 and out["result"]["review_reopened"] is None, out
+    assert _review(path, run_path)[0] == approved
+    assert bool(np.asarray(_run(path, run_path)["edit_applied"][1, column]))
+    np.testing.assert_array_equal(np.asarray(_run(path, run_path)["masks_roi"][1, column]), stored)
 
 
 def test_a_state_other_than_approved_is_left_alone(served):
@@ -298,3 +324,28 @@ def test_identical_pixels_that_turn_the_applied_edit_flag_on_reopen_the_review(s
     status, out = missing.apply("same-pixels-again")
     assert status == 200 and out["result"]["review_reopened"] is None, out
     assert _eye_left_review(path)["state"] == "approved"
+
+
+def test_identical_pixels_on_a_row_the_seed_already_made_valid_keep_the_approval(seeded):
+    """The same flag flip on a row whose seed was valid: it counted as labelled before and it
+    counts after, so nothing an approval covered has changed."""
+    path, store, tasks, base, shape = seeded
+    run = zarr.open_group(str(path), mode="r+", use_consolidated=False)[
+        f"refined_subject_masks_runs/{absent.EDITABLE}"]
+    column = list(run.attrs["mask_labels"]).index("eye_left")
+    row = next(r for r in range(int(run["masks_roi"].shape[0])) if bool(run["seed_valid"][r, column]))
+    assert row != absent.EMPTY_ROW
+    stored = np.asarray(run["masks_roi"][row, column]).copy()
+    stored[0:2, 0:2] = 1 - stored[0:2, 0:2]
+    run["masks_roi"][row, column] = stored  # written by a tool that sets no flag
+    assert not absent._cell(path, "edit_applied", "eye_left", row)
+
+    editors = _approve_eye_left(store, tasks, base)
+    approved = _eye_left_review(path)
+    assert approved["state"] == "approved"
+    seeded_task = editors["seeded"]
+    assert seeded_task.save(row, stored)[0] == 200
+    status, out = seeded_task.apply("same-pixels-valid-seed")
+    assert status == 200 and out["result"]["review_reopened"] is None, out
+    assert absent._cell(path, "edit_applied", "eye_left", row) is True
+    assert _eye_left_review(path) == approved

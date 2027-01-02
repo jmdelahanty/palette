@@ -202,19 +202,24 @@ def classify_apply_checkpoints(runtime, checkpoints, *, apply_id, edit_revision,
 
 
 def rows_the_apply_changes(runtime, rows, edited_stacks, marks, pixels_differ) -> list[int]:
-    """Rows for which an Apply leaves something else stored than is there now.
+    """Rows for which an Apply changes what an approval of the part covered.
 
-    Three things count, because each changes what an approval of the part
-    covered: the pixels, the absent mark, and the applied-edit flag. A row is
-    valid for training where ``seed_valid | edit_applied | marked_absent``, so
-    a mark set on a row that stays empty, or an applied-edit flag the writer
-    turns on for pixels it does not change, would make a row valid under a
+    Three things count: the pixels, the absent mark, and whether the row
+    counts as labelled. A row of a run made from a seed counts as labelled
+    where ``seed_valid | edit_applied | marked_absent``, so a mark set on a
+    row that stays empty, or an applied-edit flag the writer turns on for
+    pixels it does not change, would make a row a training row under a
     standing approval. A re-saved identical mask with the same mark, on a row
-    whose flag already says what the writer would write, is not a change.
+    that counts as labelled the same way afterwards, is not a change.
 
     The flag is computed as the writer computes it (the written mask against
-    the seed it keeps, else the source run's mask), for rows that differ in
-    nothing else, and only where the run has the flag.
+    the seed it keeps, else the source run's mask), only for rows that differ
+    in nothing else. In a run that was never made from a seed every row
+    counts as labelled whatever the flag says, so the flag is not looked at
+    there: older runs hold rows whose mask differs from their source with the
+    flag off, and re-saving one unchanged must not withdraw an approval. A run
+    whose seed validity cannot be read is treated as the strict case: a flag
+    the write would flip counts.
     """
 
     if not rows:
@@ -230,22 +235,36 @@ def rows_the_apply_changes(runtime, rows, edited_stacks, marks, pixels_differ) -
         seed_validity.marked_absent_cells(group, None, name, [int(row) for row in rows])
         if mask_absent.markable(name) else [False] * len(rows)
     )
-    flags = group["edit_applied"] if "edit_applied" in group else None
     changed: list[int] = []
+    same: list[int] = []
     for offset, row in enumerate(rows):
         if pixels_differ[offset] or bool(marks[offset]) != bool(stored_marks[offset]):
             changed.append(int(row))
-            continue
-        if flags is None:
-            continue
-        seed = review_mod._source_seed_mask_for_component(runtime.refined, name, int(row))  # type: ignore[attr-defined]
+        else:
+            same.append(offset)
+    if not same or "edit_applied" not in group:
+        return changed
+    try:
+        terms = seed_validity.refined_run_row_validity_terms(group, None, [name])
+    except seed_validity.SeedValidityError:
+        seed_valid = None  # unreadable: strict
+    else:
+        if terms is None:
+            return changed  # never made from a seed: the flag decides nothing
+        seed_valid = np.asarray(terms.seed_valid, dtype=bool)[:, 0]
+    flags = group["edit_applied"]
+    for offset in same:
+        row = int(rows[offset])
+        if bool(marks[offset]) or (seed_valid is not None and bool(seed_valid[row])):
+            continue  # labelled before and after, whatever the flag
+        seed = review_mod._source_seed_mask_for_component(runtime.refined, name, row)  # type: ignore[attr-defined]
         if seed is None:
-            seed = review_mod._source_mask_for_component(runtime.source, name, int(row))  # type: ignore[attr-defined]
+            seed = review_mod._source_mask_for_component(runtime.source, name, row)  # type: ignore[attr-defined]
         written = np.asarray(edited_stacks[offset][runtime.comp_idx], dtype=np.uint8)
         would_be_applied = not np.array_equal(written, np.asarray(seed, dtype=np.uint8))
-        if would_be_applied != bool(np.asarray(flags[int(row), runtime.comp_idx])):
-            changed.append(int(row))
-    return changed
+        if would_be_applied != bool(np.asarray(flags[row, runtime.comp_idx])):
+            changed.append(row)
+    return sorted(changed)
 
 
 def commit_mask_edit_revision(runtime, *, apply_id, revision):
