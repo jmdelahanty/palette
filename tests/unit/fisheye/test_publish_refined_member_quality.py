@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -453,6 +455,42 @@ def test_recipe_refusals(recording: Path, tmp_path: Path) -> None:
     assert plan.recipe.key == (CONN_ID, 1)
 
 
+# The node-local roots the scratch guard accepts, besides $TMPDIR (its
+# refusal message names them).
+_NODE_LOCAL_ROOTS = ("/tmp", "/nvme1", "/scratch", "/lscratch", "/local", "/dev/shm")
+
+
+def _shared_writable_directory(candidates: tuple[Path, ...] | None = None) -> Path:
+    """An existing, writable directory outside every node-local root.
+
+    Chosen from candidates rather than taken to be this checkout, which may
+    itself be below /tmp (a worktree under $TMPDIR).
+    """
+
+    local = {
+        Path(tempfile.gettempdir()).expanduser().resolve(),
+        *(Path(root) for root in _NODE_LOCAL_ROOTS),
+    }
+    if candidates is None:
+        candidates = (Path(__file__).resolve().parents[3], Path.home(), Path("/var/tmp"))
+    for candidate in candidates:
+        resolved = candidate.expanduser().resolve()
+        if (
+            resolved.is_dir()
+            and os.access(resolved, os.W_OK | os.X_OK)
+            and not any(resolved == root or root in resolved.parents for root in local)
+        ):
+            return resolved
+    pytest.skip("no writable directory outside the node-local roots on this host")
+
+
+def test_shared_directory_is_chosen_outside_node_local_roots(tmp_path: Path) -> None:
+    # A checkout below /tmp is passed over, not used as the "shared" mount.
+    chosen = _shared_writable_directory((tmp_path, Path("/var/tmp"), Path.home()))
+    assert chosen != tmp_path.resolve()
+    assert tmp_path.resolve() not in (chosen, *chosen.parents)
+
+
 def test_scratch_refusals(recording: Path, tmp_path: Path) -> None:
     with pytest.raises(driver.RefinedMemberQualityRefusal, match="existing directory"):
         driver.plan_refined_member_quality(
@@ -466,7 +504,7 @@ def test_scratch_refusals(recording: Path, tmp_path: Path) -> None:
             **_options(recording, tmp_path, scratch_root=a_file)
         )
     # An existing, writable directory on a shared (non node-local) mount.
-    shared = Path(__file__).resolve().parents[3]
+    shared = _shared_writable_directory()
     with pytest.raises(driver.RefinedMemberQualityRefusal, match="node-local"):
         driver.plan_refined_member_quality(
             **_options(recording, tmp_path, scratch_root=shared)
