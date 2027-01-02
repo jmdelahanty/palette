@@ -573,6 +573,7 @@ def register_admin_api_routes(app: Flask, state: Any) -> None:
             from fisheye.labeling.tail_successor_lineage import (
                 newer_version_of,
             )
+            from fisheye.labeling.web_keypoint_review_reopen import reopen_after_admin_correction
 
             # Same lock as keypoint checkpoint Apply: rows share chunks/shards.
             with archive_metadata_publication_lock(zarr_path):
@@ -602,6 +603,21 @@ def register_admin_api_routes(app: Flask, state: Any) -> None:
                 )
                 before = dict(backend_module.load_roi_payload(review_session, position=0))
                 before_points = before.get("points") if isinstance(before.get("points"), list) else []
+                # Before the write, as in checkpoint Apply: a correction that
+                # changes the row's stored state withdraws a standing approval
+                # of the version. The correction is run without writing first,
+                # so one the writer refuses raises here and reopens nothing.
+                review_reopened = reopen_after_admin_correction(
+                    state.store,
+                    SimpleNamespace(
+                        task_id=task_id, recording_id=str(task.get("recording_id") or ""),
+                        user=str(user or ""), review_session=review_session,
+                    ),
+                    backend_module,
+                    roi_idx=roi_idx,
+                    points=points,
+                    user=str(user or ""),
+                )
                 result = backend_module.save_roi_correction(
                     review_session,
                     position=0,
@@ -669,6 +685,7 @@ def register_admin_api_routes(app: Flask, state: Any) -> None:
                     "reason_updated": result.get("reason_updated"),
                     "readback": readback,
                     "notes": notes,
+                    "review_reopened": review_reopened,
                 },
             )
             admin_review = None
@@ -705,6 +722,7 @@ def register_admin_api_routes(app: Flask, state: Any) -> None:
                 "delta_count": len(deltas),
                 "deltas": deltas,
                 "correction_event": correction_event,
+                "review_reopened": review_reopened,
                 "admin_review": admin_review or {},
                 "operator_action": (
                     "Admin keypoint correction was applied to the refined keypoint run and recorded as a distinct audit event."
