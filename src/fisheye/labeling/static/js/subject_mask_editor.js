@@ -1180,7 +1180,9 @@
       for (const key of ["edit_revision", "unapplied_session_edit_count", "has_unapplied_session_edits",
         "pending_apply_effect_count", "resumable_apply_id", "qc_status", "qc_edit_revision",
         "component_review_completion_guard", "component_review_completion_ready", "tail_refresh",
-        "apply_effects_background", "apply_effects_status"]) {
+        "apply_effects_background", "apply_effects_status",
+        // An Apply that edits approved pixels sets the review back to needs_review.
+        "component_review_status", "run_review_status", "task_review_scope"]) {
         if (Object.prototype.hasOwnProperty.call(state, key)) payload.state[key] = state[key];
       }
       renderSummary();
@@ -1234,7 +1236,20 @@
         const staleSuffix = stale > 0
           ? " Skipped " + stale + " stale saved edit(s)" + (stalePreview ? " at ROI " + stalePreview : "") + "; revisit and save those ROI(s) again."
           : "";
-        setStatus("Applied " + applied + " saved edit(s) to Zarr; revision " + before + " -> " + after + "." + staleSuffix + nextStep + mutationStatusSuffix(result));
+        const reopened = result.result.review_reopened;
+        const reopenedSuffix = reopened
+          ? (reopened.run_state_before === "approved" ? " This component was approved; " : " This task's rows were approved; ")
+            + reopened.changed_row_count + " edited row(s) set the review back to needs_review. Approve again when the edits are done."
+          : "";
+        if (reopened && payload && result.state) {
+          // Shown even when another action started during the Apply: the review
+          // state belongs to the part, not to the row on screen.
+          for (const key of ["component_review_status", "run_review_status", "task_review_scope"]) {
+            if (Object.prototype.hasOwnProperty.call(result.state, key)) payload.state[key] = result.state[key];
+          }
+          renderSummary();
+        }
+        setStatus("Applied " + applied + " saved edit(s) to Zarr; revision " + before + " -> " + after + "." + staleSuffix + reopenedSuffix + nextStep + mutationStatusSuffix(result));
       } catch (error) {
         uncertainApplyId = applyId;
         if (error?.operatorSupport?.error === "subject_mask_apply_effects_pending") {

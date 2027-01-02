@@ -18,6 +18,9 @@ from collections.abc import Callable, Mapping
 DEFERRED_REVIEW_EVENT = "subject_mask_review_status_deferred"
 REVIEW_STATUS_EVENT = "set_review_status"
 DEFERRABLE_REVIEW_STATES = frozenset({"needs_review"})
+REOPENED_STATE = "needs_review"
+REOPENED_METHOD = "reopened_by_mask_edit"
+_REOPENED_ROW_LIMIT = 50
 
 
 def _review_target(runtime) -> dict[str, str]:
@@ -180,3 +183,72 @@ __all__ = [
     "pending_deferred_review",
     "record_deferred_review",
 ]
+
+
+def reopen_review_after_applied_edit(
+    store,
+    runtime,
+    *,
+    user: str,
+    apply_id: str,
+    changed_rows: list[int],
+    refresh_registry: Callable[..., bool],
+    registry_scope: Mapping[str, object],
+) -> dict[str, object] | None:
+    """Set an approved component back to ``needs_review`` when an Apply changes its rows.
+
+    ``changed_rows`` are the rows whose pixels or absent mark the write
+    changes, or that it makes count as labelled or stop counting
+    (``web_subject_mask_apply_state.rows_the_apply_changes``).
+    An approval certifies the pixels that were there when it was given; a
+    review record holds no revision or digest, so after an edit the stored
+    ``approved`` would be read by the export, the catalogue and the registry as
+    covering pixels nobody approved. The caller holds the refined run lock and
+    calls this *before* writing the pixels: a crash in between leaves an
+    unedited component at ``needs_review``, never an edited one at ``approved``,
+    and the retried Apply still sees the rows as changed.
+
+    Reopens when the run's component is ``approved``, or when this task covers
+    only some rows and its own recorded state is ``approved`` (its approval
+    counts toward the run's). Written through ``apply_review_status_locked``,
+    like a labeler's own ``needs_review``: the task event, the run status and
+    the registry are updated together. Returns ``None`` when nothing changed
+    or nothing was approved.
+    """
+
+    if not changed_rows:
+        return None
+    from .partial_task_review import runtime_task_review_scope
+
+    reviews = runtime.refined.group.attrs.get("component_review_statuses")
+    held = reviews.get(runtime.component_name) if isinstance(reviews, Mapping) else None
+    held = dict(held) if isinstance(held, Mapping) else {}
+    run_state = str(held.get("state") or "pending")
+    scoped = runtime_task_review_scope(store, runtime, workflow_kind="subject_mask_component")
+    task_state = str(scoped.get("state") or "pending") if scoped is not None else None
+    if run_state != "approved" and task_state != "approved":
+        return None
+    rows = sorted(int(row) for row in changed_rows)
+    apply_review_status_locked(
+        store,
+        runtime,
+        user=user,
+        request={
+            "state": REOPENED_STATE,
+            "method": REOPENED_METHOD,
+            "intended_use": held.get("intended_use"),
+            "notes": f"mask edit applied after approval (apply {apply_id}, {len(rows)} row(s) changed)",
+        },
+        refresh_registry=refresh_registry,
+        registry_scope=registry_scope,
+    )
+    return {
+        "component_name": str(runtime.component_name),
+        "state": REOPENED_STATE,
+        "run_state_before": run_state,
+        "task_state_before": task_state,
+        "approved_by": held.get("reviewer") if run_state == "approved" else None,
+        "approved_at_utc": held.get("timestamp_utc") if run_state == "approved" else None,
+        "changed_row_count": len(rows),
+        "changed_rows": rows[:_REOPENED_ROW_LIMIT],
+    }

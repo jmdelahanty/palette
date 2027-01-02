@@ -37,7 +37,7 @@ from .web_subject_mask_apply_effects import (
 )
 from .web_subject_mask_apply_effects_worker import ApplyEffectsWorker, start_worker_for_state, wait_for_prior_apply_effects
 from .partial_task_review import apply_keypoint_review_status
-from .web_subject_mask_deferred_review import DEFERRABLE_REVIEW_STATES, apply_review_status_locked, record_deferred_review
+from .web_subject_mask_deferred_review import DEFERRABLE_REVIEW_STATES, apply_review_status_locked, record_deferred_review, reopen_review_after_applied_edit
 from .web_subject_mask_apply_state import (
     component_row_sha256,
     classify_apply_checkpoints,
@@ -2751,9 +2751,7 @@ def _make_handler(state: ServerState):
                                     )
                                 else:
                                     if edited_stacks:
-                                        compute_worker_limit_raw = str(
-                                            os.environ.get("PALETTE_SUBJECT_MASK_APPLY_COMPUTE_WORKERS", "4")
-                                        ).strip()
+                                        compute_worker_limit_raw = str(os.environ.get("PALETTE_SUBJECT_MASK_APPLY_COMPUTE_WORKERS", "4")).strip()
                                         try:
                                             compute_worker_limit = int(compute_worker_limit_raw)
                                         except ValueError:
@@ -2767,6 +2765,11 @@ def _make_handler(state: ServerState):
                                             ),
                                         )
                                         compute_workers_used = int(compute_workers)
+                                        # An edit to approved pixels reopens the review, before the pixels are written.
+                                        plan.review_reopened = reopen_review_after_applied_edit(
+                                            state.store, runtime, user=user, apply_id=apply_id, changed_rows=plan.changed_rows,
+                                            refresh_registry=_refresh_registry_for_scope, registry_scope=registry_scope_from_row(session),
+                                        )
                                         canonical_write_started = True
                                         review_mod._apply_refined_subject_roi_rows(  # type: ignore[attr-defined]
                                             source=runtime.source,
@@ -2823,7 +2826,7 @@ def _make_handler(state: ServerState):
                                             "before_area_px_total": before_area_total,
                                             "after_area_px_total": after_area_total,
                                             "compute_workers": int(compute_workers_used),
-                                            "canonical_zarr_mutated": True,
+                                            "canonical_zarr_mutated": True, "review_reopened": plan.review_reopened,
                                             **derived,
                                         }
                                         applied_holder["event"] = state.store.record_event(
