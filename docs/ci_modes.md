@@ -53,7 +53,12 @@ neither mode controls.
 
 After the second probe the part cap was raised from 8 to 16, the number of
 runners a full run uses, so that a large selection still finishes near the
-7-minute target per part. Not yet measured with 16 parts.
+7-minute target per part. Measured with 16 parts on a third probe (the same
+one-line change to a widely imported module): 132 related test files plus 94
+guards in 16 parts; 6.5 to 15.1 minutes of pytest per part, 8.9 to 17.6
+minutes per job; 23.2 minutes wall, about 19 minutes without runner waits.
+The script's own estimate for that selection was a longest part of 11.6
+minutes, so the estimates below ran about 30% low in this one case.
 
 Estimated, not measured. Replaying the last 25 merged pull requests (22 fast,
 3 full) against the duration baseline, with 142 s of setup per test job and no

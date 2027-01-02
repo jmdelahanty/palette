@@ -77,8 +77,11 @@
   change is a green `ci-fast` on the pull request's head: that is the
   admission evidence. A pull request that ran in full mode, automatically or
   with the `ci-full` label, is admitted on a green `ci-required` instead,
-  because its `ci-fast` is skipped. Building a batch is not itself merging
-  or integrating into `main`. The batch branch is the merge candidate, and
+  because its `ci-fast` is skipped; when every other job of that full run
+  succeeded and `ci-required` failed only with "Tested merge parents do not
+  match the pull request" (main moved during the run), the pull request is
+  still admitted, since the batch's own full run is the merge evidence.
+  Building a batch is not itself merging or integrating into `main`. The batch branch is the merge candidate, and
   its full green run is the merge evidence for every member.
 - Merge evidence is the full run, all 16 test shards and every other job
   ending in a green `ci-required`, on the exact merge candidate that contains
