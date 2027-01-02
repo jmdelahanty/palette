@@ -133,10 +133,18 @@ def _store_accepted_before_bindings(
     return store, values
 
 
-def _save_in_the_review_app(store: Path, monkeypatch, *, row: int = 1, move: float = 0.01) -> None:
-    """Open the run in the box review backend and save one frame's box, moved by ``move``."""
+def _save_in_the_review_app(
+    store: Path, monkeypatch, *, row: int = 1, move: float = 0.01, reopens_review: bool = True
+) -> None:
+    """Open the run in the box review backend and save one frame's box, moved by ``move``.
+
+    ``reopens_review`` false saves as the app did before a box edit put an
+    approved run back to needs review: the status is left as it was.
+    """
 
     monkeypatch.setattr(backend.detect_review_mod, "get_environment_info", lambda **_kwargs: {})
+    if not reopens_review:
+        monkeypatch.setattr(backend, "reopen_review_after_edit", lambda *_args, **_kwargs: None)
     session = backend.resolve_review_context(str(store), refined_run=RUN, include_all=True)
     shown = backend.load_frame_payload(session, row)["detections"]
     assert len(shown) == 1
@@ -730,6 +738,11 @@ def test_a_run_saved_in_the_review_app_after_its_approval_is_not_bound_from_late
     the saved boxes and hold them. The store records the save, and the
     backfill refuses on it. A save that moved nothing is refused too: the
     time says a save happened, not what it changed.
+
+    The save is made as the app made it before a box edit reopened the
+    review: stores saved that way exist, still approved, and are what the
+    backfill must refuse. With the rule, the same save reopens the review
+    (test_box_edit_reopens_review.py).
     """
 
     store, values = _store_accepted_before_bindings(tmp_path, monkeypatch, capsys, crops=False)
@@ -738,7 +751,7 @@ def test_a_run_saved_in_the_review_app_after_its_approval_is_not_bound_from_late
     boxes_approved = _rows(_run(store))[1].copy()
     assert _last_save(store) is None and _marks(store) == [False, False, False]
 
-    _save_in_the_review_app(store, monkeypatch, row=1, move=move)
+    _save_in_the_review_app(store, monkeypatch, row=1, move=move, reopens_review=False)
 
     # The save recorded its time on the run and marked the row it changed.
     # The status is as it was: still approved.

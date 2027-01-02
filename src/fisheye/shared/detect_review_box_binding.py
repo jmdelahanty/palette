@@ -70,7 +70,10 @@ afterwards do bind.
 Decision: maintainer, 2026-12-24 ("record a fingerprint of the boxes at
 approval, backfill existing sets only where the crop version proves the
 boxes, and put a set back to 'needs review' when a box is edited." "I
-agree"). The third part is the labeling save path's and is not done here.
+agree"). The third part is done by the box editors' save paths
+(``fisheye.tune.detect_review_backend.reopen_run_review``): a saved edit on
+an approved run writes ``needs_review`` before the boxes, and keeps the
+withdrawn status inside the new one as ``previous_review_status``.
 """
 
 from __future__ import annotations

@@ -2310,9 +2310,19 @@ A run whose status says its approval was made with a binding
 basis: the binding was removed.
 
 Decision: "record a fingerprint of the boxes at approval, backfill existing sets only where the crop version proves the boxes, and put a set back to 'needs review' when a box is edited." Maintainer, 2026-12-24: "I agree". The third part, a saved box
-edit putting the review back to `needs_review`, belongs to the box review
-save path and is not part of this route. Until it exists, a box saved on an
-approved run leaves the status `approved`; the binding is what refuses it.
+edit putting the review back to `needs_review`, is done by the labeling
+app's box save paths (`detect_review_backend.reopen_run_review`, called by
+the frame editor's saves and by the video review's saves before they write).
+The status becomes `needs_review` with method `reopened_by_box_edit`, and the
+withdrawn status is kept inside it as `previous_review_status`. In the frame
+editor a save that changes no box, class or frame decision leaves the
+approval alone. In the video review every save on an approved run reopens it,
+including one that changes nothing: each save there rewrites the row, and the
+two are not compared. A reopened
+run is approved again only by `accept_detect_review`; moving a box back does
+not restore the approval. The desktop and standalone box tools do not apply
+this rule; for a box they change on an approved run, the binding is what
+refuses it.
 
 What the manifest records when a run is named:
 

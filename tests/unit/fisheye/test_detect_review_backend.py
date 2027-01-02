@@ -284,6 +284,7 @@ def test_mark_negative_and_completion_guard(monkeypatch) -> None:
         "detection_count": 0,
         "frame_label_state": "negative",
         "frame_label_reason": "subject_outside_dish",
+        "review_reopened": None,  # the set was not approved (test_box_edit_reopens_review)
     }
     assert after["ready"] is True
     assert after["negative_frame_count"] == 1

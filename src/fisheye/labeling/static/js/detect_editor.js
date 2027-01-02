@@ -277,6 +277,15 @@
       }
     }
 
+    // The sentence for a save that put an approved box set back to needs
+    // review (``result.review_reopened``); empty for any other save.
+    function reviewReopenedNote(response) {
+      const reopened = response?.result?.review_reopened;
+      if (!reopened || reopened.state !== "needs_review") return "";
+      return " This box set was approved; the edit to frame " + reopened.frame_idx
+        + " set its review back to needs_review. It must be accepted again before it is used for training.";
+    }
+
     async function save(advance) {
       try {
         const result = await api("/save", {
@@ -293,7 +302,8 @@
           })
         });
         await loadCurrent();
-        setStatus("Saved " + result.result.action + "." + mutationStatusSuffix(result));
+        const reopenedNote = reviewReopenedNote(result);
+        setStatus("Saved " + result.result.action + "." + mutationStatusSuffix(result) + reopenedNote, Boolean(reopenedNote));
       } catch (error) {
         showOperatorSupport(error, "session_request_failed");
       }
@@ -316,7 +326,8 @@
         });
         const markedFrame = result.result.frame_idx;
         await loadCurrent();
-        setStatus("Marked frame " + markedFrame + " negative (subject outside dish)." + mutationStatusSuffix(result));
+        const reopenedNote = reviewReopenedNote(result);
+        setStatus("Marked frame " + markedFrame + " negative (subject outside dish)." + mutationStatusSuffix(result) + reopenedNote, Boolean(reopenedNote));
       } catch (error) {
         showOperatorSupport(error, "negative_frame_error");
       }

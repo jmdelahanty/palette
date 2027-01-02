@@ -253,6 +253,8 @@ def _get_detect_runtime(state: Any, session: Mapping[str, object]) -> DetectRunt
         manual_score=float(scope.get("manual_score") or 1.0),
         manual_class_id=int(scope.get("manual_class_id") or 0),
     )
+    # Named on the review record if this session's edit reopens an approved box set.
+    review_session.edit_user = str(session.get("user") or "") or None
     runtime = DetectRuntimeSession(
         session_id=session_id,
         task_id=str(session.get("task_id") or ""),
@@ -291,6 +293,7 @@ def _get_video_detect_runtime(state: Any, session: Mapping[str, object]) -> Vide
         manual_score=float(scope.get("manual_score") or 1.0),
         manual_class_id=int(scope.get("manual_class_id") or 0),
     )
+    review_session.edit_user = str(session.get("user") or "") or None
     total_frames = int(len(review_session.frame_records))
     scoped_frames = _int_list_from_scope(scope, "target_frames")
     if scoped_frames:

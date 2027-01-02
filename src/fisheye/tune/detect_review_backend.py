@@ -14,8 +14,11 @@ import zarr
 
 from fisheye.shared.zarr.detect_frame_decisions import (
     FRAME_DECISION_NEGATIVE,
+    FRAME_DECISION_UNREVIEWED,
+    FRAME_REASON_NONE,
     FRAME_REVIEW_CONTRACT_ATTR,
     FRAME_REVIEW_CONTRACT_ID,
+    REASON_CODE_BY_LABEL,
     clear_detect_frame_decision,
     load_detect_frame_decisions,
     set_detect_frame_negative,
@@ -49,6 +52,9 @@ class DetectReviewSession:
         default_factory=lambda: np.empty((0,), dtype=np.uint16)
     )
     review_axis: str = "frame"
+    # Who is editing, for the review record written when an edit reopens an
+    # approved set (``reopen_review_after_edit``). The labeling app sets it.
+    edit_user: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.frame_decision_codes.size == 0:
@@ -693,6 +699,107 @@ def _set_source_decision(
     np.asarray(payload["source_surface_reason_labels"], dtype=object).reshape(-1)[int(source_row)] = reason
 
 
+REOPENED_STATE = "needs_review"
+REOPENED_METHOD = "reopened_by_box_edit"
+
+
+def _frame_decision(session: DetectReviewSession, frame_idx: int) -> tuple[int, int]:
+    """The stored (decision code, reason code) of one frame."""
+    frame = int(frame_idx)
+    return int(session.frame_decision_codes[frame]), int(session.frame_reason_codes[frame])
+
+
+def reopen_run_review(
+    run_group: Any, *, editor: Optional[str], notes: str
+) -> Optional[dict[str, object]]:
+    """Set an approved refined detection run back to needs review; ``None`` when it is not approved.
+
+    ``run_group`` must be the run as it is stored now (opened for this call),
+    not a handle kept by a long session. The status is written once. What the
+    approval recorded beside its state (the acceptance receipt, its authority
+    scope, the box binding's schema version) is kept whole inside the new
+    status as ``previous_review_status``; a status kept there claims nothing
+    (``fisheye.shared.detect_review_box_binding``). Nothing else recorded at
+    approval (the authoritative run, the box binding, ``operations``) is
+    touched. Returns the status that was withdrawn.
+    """
+
+    held = run_group.attrs.get("detect_review_status")
+    if not isinstance(held, Mapping) or str(held.get("state") or "").strip().lower() != "approved":
+        return None
+    held = dict(held)
+    reviewer = editor or os.environ.get("USER") or os.environ.get("USERNAME")
+    timestamp = datetime.now(timezone.utc).isoformat()
+    run_group.attrs["detect_review_status"] = {
+        "state": REOPENED_STATE,
+        "method": REOPENED_METHOD,
+        "intended_use": str(held.get("intended_use") or "training"),
+        "timestamp": timestamp,
+        "timestamp_utc": timestamp,
+        "resolved_group": "refined",
+        "preference_chain": ["refined"],
+        "authoritative_approval": {"attempted": False, "reason": "review_state_not_approved"},
+        **({"reviewer": reviewer} if reviewer else {}),
+        "notes": str(notes),
+        # One level: an earlier reopening's record is not carried inside this one.
+        "previous_review_status": {key: value for key, value in held.items() if key != "previous_review_status"},
+    }
+    return held
+
+
+def reopen_review_after_edit(
+    session: DetectReviewSession,
+    *,
+    frame_idx: int,
+    added: int = 0,
+    updated: int = 0,
+    removed: int = 0,
+    decision_changed: bool = False,
+) -> Optional[dict[str, object]]:
+    """Set an approved box set back to needs review when an edit changes its labels.
+
+    Called by the save functions below with what the save is about to change,
+    before they write, so a failed write can leave an unchanged set waiting
+    for review but never a changed set approved. A set's labels are its box
+    rows (a box added, removed, or changed in coordinates or class) and its
+    per-frame reviewed-negative decisions. A save that changes neither, or a
+    set that is not approved, is left alone and ``None`` is returned.
+
+    The state is written by ``reopen_run_review``.
+    """
+
+    counts = {"added": int(added), "updated": int(updated), "removed": int(removed)}
+    if not (any(counts.values()) or decision_changed):
+        return None
+    # A session can stay open for hours while the set is accepted by another
+    # process. Its run handle holds the attributes as they were when it was
+    # opened: reading through it would miss that approval, and writing through
+    # it would drop attributes written since. Use the run as it is stored now.
+    session.refined_run = open_zarr_group_direct(session.zarr_path, mode="a")["refined_detect_runs"][
+        session.refined_run_name
+    ]
+    what = [f"{count} {name}" for name, count in counts.items() if count]
+    if decision_changed:
+        what.append("frame decision changed")
+    held = reopen_run_review(
+        session.refined_run,
+        editor=session.edit_user,
+        notes=f"box edit saved after approval (frame {int(frame_idx)}: {', '.join(what)})",
+    )
+    if held is None:
+        return None
+    return {
+        "state": REOPENED_STATE,
+        "method": REOPENED_METHOD,
+        "frame_idx": int(frame_idx),
+        **counts,
+        "frame_decision_changed": bool(decision_changed),
+        "approved_by": held.get("reviewer"),
+        "approved_method": held.get("method"),
+        "approved_at_utc": held.get("timestamp_utc") or held.get("timestamp"),
+    }
+
+
 def apply_detection_collection(
     session: DetectReviewSession,
     *,
@@ -870,6 +977,17 @@ def apply_detection_collection(
             )[order],
         }
     )
+    # Saving boxes on a frame also clears its reviewed-negative decision.
+    review_reopened = reopen_review_after_edit(
+        session,
+        frame_idx=frame_idx,
+        added=added_count,
+        updated=updated_count,
+        removed=len(deleted_rows),
+        decision_changed=bool(requested) and _frame_decision(session, frame_idx) != (
+            int(FRAME_DECISION_UNREVIEWED), int(FRAME_REASON_NONE)
+        ),
+    )
     detect_review_mod._write_dense_curated_edit_payload(  # type: ignore[attr-defined]
         session.root,
         zarr_path=session.zarr_path,
@@ -908,6 +1026,7 @@ def apply_detection_collection(
         "status": frame_payload["status"],
         "frame_label_state": frame_payload["frame_label_state"],
         "frame_label_reason": frame_payload["frame_label_reason"],
+        "review_reopened": review_reopened,
     }
 
 
@@ -934,6 +1053,16 @@ def apply_negative_frame_decision(
             "Mark negative is only valid when the frame has no retained detections. "
             "Remove and save false-positive detections first."
         )
+    # An unknown reason is refused by the writer below, before anything changes.
+    requested_reason = REASON_CODE_BY_LABEL.get(str(reason).strip().lower())
+    review_reopened = None
+    if requested_reason is not None and requested_reason != int(FRAME_REASON_NONE):
+        review_reopened = reopen_review_after_edit(
+            session,
+            frame_idx=frame_idx,
+            decision_changed=_frame_decision(session, frame_idx)
+            != (int(FRAME_DECISION_NEGATIVE), int(requested_reason)),
+        )
     decisions = set_detect_frame_negative(
         session.root,
         source_refined_detect_run=session.refined_run_name,
@@ -950,6 +1079,7 @@ def apply_negative_frame_decision(
         "detection_count": 0,
         "frame_label_state": frame_payload["frame_label_state"],
         "frame_label_reason": frame_payload["frame_label_reason"],
+        "review_reopened": review_reopened,
     }
 
 
@@ -1066,6 +1196,25 @@ def apply_manual_edit(
         added = 1
         removed = 0
 
+    stored_bbox = np.asarray(session.payload["bbox_norm_coords"], dtype=np.float64).reshape(-1, 4)[row_idx]
+    had_box = bool(np.all(np.isfinite(stored_bbox)))
+    # The save also writes the session's class on the row: the same box with
+    # another class is a changed label.
+    stored_class = int(np.asarray(session.payload["class_ids"], dtype=np.int32).reshape(-1)[row_idx])
+    review_reopened = reopen_review_after_edit(
+        session,
+        frame_idx=frame_idx,
+        added=int(normalized_bbox is not None and not had_box),
+        removed=int(normalized_bbox is None and had_box),
+        updated=int(
+            normalized_bbox is not None and had_box and (
+                stored_class != int(session.manual_class_id)
+                or not np.array_equal(
+                    stored_bbox.astype(np.float32), np.asarray(normalized_bbox, dtype=np.float32).reshape(4)
+                )
+            )
+        ),
+    )
     detect_review_mod._write_dense_curated_edit_payload(  # type: ignore[attr-defined]
         session.root,
         zarr_path=session.zarr_path,
@@ -1088,6 +1237,7 @@ def apply_manual_edit(
         "row_idx": row_idx,
         "bbox_norm": _finite_bbox_or_none(np.asarray(session.payload["bbox_norm_coords"], dtype=np.float64).reshape(-1, 4)[row_idx]),
         "status": load_frame_payload(session, position)["status"],
+        "review_reopened": review_reopened,
     }
 
 
