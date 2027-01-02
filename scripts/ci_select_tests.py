@@ -54,7 +54,14 @@ FAST_NOT_MERGE_EVIDENCE = (
 ISOLATED_TEST_FILES = ("tests/unit/fisheye/test_finalize_subject_masks.py",)
 
 TARGET_PART_SECONDS = 420.0
-MAX_FAST_PARTS = 8
+# As many runners as the full run's shards. With a cap of 8, a change to a
+# widely imported module ran parts of 16 to 25 minutes against this target.
+MAX_FAST_PARTS = 16
+# A bare file name, stem or folder name is a search word only while at most
+# this many test files contain it. "README.md", "environment" or "fisheye"
+# say nothing about which tests a file belongs to; such a file is related to
+# tests by its full path and by whatever more specific name remains.
+MAX_FILES_SHARING_A_NAME = 20
 # A fast run this large saves nothing over the full run and proves less.
 FULL_ABOVE_FRACTION_OF_SUITE = 0.5
 # The plan travels to each part as one environment variable.
@@ -316,6 +323,28 @@ class RepositoryIndex:
                 }
         return found
 
+    def paths_naming_specifically(
+        self,
+        needles: Iterable[str],
+        *,
+        always: Iterable[str] = (),
+        within: set[str] | None = None,
+    ) -> set[str]:
+        """Like ``paths_naming``, ignoring names too many test files contain.
+
+        ``always`` names (a full path) are never ignored; ``within`` limits
+        the result to those files.
+        """
+
+        keep = set(always)
+        found: set[str] = set()
+        for needle in needles:
+            hits = self.paths_naming([needle])
+            shared_by = sum(1 for path in hits if _is_test_file(path))
+            if needle in keep or shared_by <= MAX_FILES_SHARING_A_NAME:
+                found |= hits if within is None else hits & within
+        return found
+
     def paths_importing(self, modules: set[str]) -> set[str]:
         if self._by_import is None:
             self._by_import = {}
@@ -467,7 +496,9 @@ def select_tests(
             )
         elif category == "documentation":
             # Only tests that name the document; tree-wide scans are guards.
-            selection.tests |= index.paths_naming([PurePosixPath(path).name]) & tests
+            selection.tests |= index.paths_naming_specifically(
+                [path, PurePosixPath(path).name], always=[path], within=tests
+            )
         elif category in {"source", "script"}:
             add_module(path)
         elif category == "test_support" and path.endswith(".py"):
@@ -489,7 +520,7 @@ def select_tests(
             if category == "optional" and len(PurePosixPath(path).parts) > 2:
                 # Tests put such a folder on sys.path and load scripts from it.
                 needles.append(PurePosixPath(path).parts[-2])
-            referrers = index.paths_naming(needles)
+            referrers = index.paths_naming_specifically(needles, always=[path])
             imported = False
             if path.endswith(".py"):
                 # Its importers are followed below, like any changed module.
@@ -498,7 +529,9 @@ def select_tests(
             else:
                 # By stem alone only tests count: as a word in source it is
                 # too weak a link to treat that module as changed.
-                referrers |= index.paths_naming(_stem_needles(path)) & tests
+                referrers |= index.paths_naming_specifically(
+                    _stem_needles(path), within=tests
+                )
             referrers.discard(path)
             if category == "source_data" and not referrers:
                 directory = str(PurePosixPath(path).parent) + "/"

@@ -73,7 +73,13 @@ FILES = {
     # A data file loaded as stem + suffix.
     "workflows/chains/seed_chain_v1.json": "{}\n",
     "tests/unit/test_seed_chain.py": "NAME = 'seed_chain_v1'\n",
+    # The stem as a word in source is too weak a link to follow.
+    "src/fisheye/analysis/mentions.py": "NOTE = 'see seed_chain_v1'\n",
+    "tests/unit/test_mentions.py": "from fisheye.analysis import mentions\n",
     "README.md": "readme\n",
+    "tests/fixtures/rig_v1/README.md": "what the fixture is\n",
+    "environment.yml": "name: env\n",
+    "tests/unit/test_environment_file.py": "SPEC = 'environment.yml'\n",
     "docs/guide.md": "guide\n",
 }
 
@@ -88,6 +94,12 @@ def repo(tmp_path: Path) -> Path:
     for number in range(30):
         (tmp_path / f"tests/unit/test_filler_{number}.py").write_text(
             "def test_x():\n    assert True\n" * 40, encoding="utf-8"
+        )
+    # Names that many files contain say nothing about any one of them.
+    for number in range(select.MAX_FILES_SHARING_A_NAME + 1):
+        (tmp_path / f"tests/unit/test_generic_{number}.py").write_text(
+            "DOC = 'fixtures README.md'\nWORD = 'environment unit'\n",
+            encoding="utf-8",
         )
     return tmp_path
 
@@ -198,7 +210,14 @@ def test_an_unparseable_python_file_is_full(repo: Path) -> None:
 
 
 def test_a_change_related_to_most_of_the_suite_is_full(repo: Path) -> None:
-    plan = _decide(repo, *(f"tests/unit/test_filler_{n}.py" for n in range(30)))
+    plan = _decide(
+        repo,
+        *(f"tests/unit/test_filler_{n}.py" for n in range(30)),
+        *(
+            f"tests/unit/test_generic_{n}.py"
+            for n in range(select.MAX_FILES_SHARING_A_NAME + 1)
+        ),
+    )
     assert plan.mode == "full"
     assert "% of the suite" in plan.reasons[0]
 
@@ -227,7 +246,34 @@ def test_docs_and_skills_changes_run_only_the_guards(repo: Path, changed) -> Non
 
 
 def test_a_changed_document_selects_the_tests_that_name_it(repo: Path) -> None:
-    assert _selected(repo, "README.md") == {"test_readme.py"}
+    assert _selected(repo, "docs/guide.md") == set()
+    (repo / "tests/unit/test_guide.py").write_text("DOC = 'guide.md'\n")
+    assert _selected(repo, "docs/guide.md") == {"test_guide.py"}
+    # The root README's path is its name, so every test naming it is related.
+    named = _selected(repo, "README.md")
+    assert "test_readme.py" in named
+    assert len(named) == select.MAX_FILES_SHARING_A_NAME + 2
+
+
+def test_generic_bare_names_are_not_search_words(repo: Path) -> None:
+    # "README.md" is in too many files to mean this README: the fixture
+    # folder's name relates it to its tests instead.
+    assert _selected(repo, "tests/fixtures/rig_v1/README.md") == {"test_rig.py"}
+    assert _decide(repo, "tests/fixtures/rig_v1/README.md").mode == "fast"
+    # "environment.yml" is specific; the word "environment" is not.
+    assert _selected(repo, "environment.yml") == {"test_environment_file.py"}
+    assert _decide(repo, "environment.yml").mode == "fast"
+    # A README nothing else points at, outside tests/: only its path counts.
+    assert _selected(repo, "docs/design/x/README.md") == set()
+
+    index = select.RepositoryIndex.build(repo)
+    # The generic files and the one that names environment.yml.
+    generic = select.MAX_FILES_SHARING_A_NAME + 2
+    assert len(index.paths_naming(["environment"])) == generic
+    assert index.paths_naming_specifically(["environment"]) == set()
+    assert len(index.paths_naming_specifically(["environment"], always=["environment"])) == generic
+    assert index.paths_naming_specifically(["rig_v1"]) == {"tests/unit/test_rig.py"}
+    assert index.paths_naming_specifically(["rig_v1"], within=set()) == set()
 
 
 # ---------------------------------------------------------- the selection
@@ -423,6 +469,13 @@ def test_parts_are_balanced_and_complete() -> None:
     assert parts[0] == ["tests/test_0.py"]
     many = {f"tests/test_{n}.py": 400.0 for n in range(40)}
     assert len(select.split_into_parts(list(many), many)) == select.MAX_FAST_PARTS
+    # The second GitHub probe: 226 files, about 148 test-minutes. With as many
+    # parts as the full run has shards, none runs far beyond the target.
+    assert select.MAX_FAST_PARTS == 16
+    probe = {f"tests/test_{n}.py": 148 * 60 / 226 for n in range(226)}
+    parts = select.split_into_parts(list(probe), probe)
+    assert len(parts) == 16
+    assert max(sum(probe[path] for path in part) for part in parts) < 600
     assert select.split_into_parts(["tests/a.py"], {"tests/a.py": 0.1}) == [
         ["tests/a.py"]
     ]
@@ -606,6 +659,20 @@ def test_real_repository_decisions() -> None:
     assert len(files) == len(set(files))
     assert set(select.read_guard_manifest(REPOSITORY_ROOT)) <= set(files)
     assert 1 <= len(source.parts) <= select.MAX_FAST_PARTS
+
+    for readme, folder in (
+        ("tests/fixtures/orange_dish_rim_v4/README.md", "orange_dish_rim_v4"),
+        ("tests/fixtures/recording_transfer_v3_2/README.md", "recording_transfer_v3_2"),
+    ):
+        plan = decide(readme)
+        assert plan.mode == "fast", plan.reasons
+        folder_tests = index.paths_naming([folder]) & set(index.test_files)
+        assert folder_tests
+        assert folder_tests <= {path for part in plan.parts for path in part}
+        assert plan.selected <= 2 * len(folder_tests) + 5
+    environment = decide("environment.yml")
+    assert environment.mode == "fast", environment.reasons
+    assert 0 < environment.selected <= select.MAX_FILES_SHARING_A_NAME
 
     assert decide(".github/workflows/ci.yml").mode == "full"
     assert decide("tests/conftest.py").mode == "full"
