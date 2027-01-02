@@ -35,6 +35,7 @@ import re
 from typing import Any, Callable, Mapping
 
 from fisheye.intake.outcomes import IntakeRefused
+from fisheye.shared.external_intake_record import EXTERNAL_ORIGIN_MEASURED
 from fisheye.shared.external_producer_profiles import (
     ExternalProducerProfile,
     producer_profile,
@@ -47,7 +48,7 @@ from fisheye.shared.recording_transfer_snapshot import CONTROL_DIR, MARKER_NAME
 
 INSPECTION_SCHEMA = "palette.intake.external_inspection.v1"
 
-ORIGIN_MEASURED = "measured_by_palette"
+ORIGIN_MEASURED = EXTERNAL_ORIGIN_MEASURED
 ORIGIN_SOURCE_FILE = "read_from_source_file"
 ORIGIN_MISSING = "missing"
 MISSING_REASON = "not_written_by_this_producer"

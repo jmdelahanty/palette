@@ -1,9 +1,15 @@
 """The intake class: which route admitted a recording into Palette.
 
-One label, written once by ``fisheye.intake`` into the recording manifest and
-the analysis Zarr root under the same names, and never changed afterwards
-(docs/design/2026-12-24-external-orange-intake, section 7). A recording that
-carries no label was admitted before the label existed; nothing relabels it.
+One label, written once into the recording manifest and the analysis Zarr root
+under the same names, and never changed afterwards
+(docs/design/2026-12-24-external-orange-intake, section 7). Today only the
+external import writes it (``external_unsealed_v1``). The lab's sealed route
+writes no label, so a recording that carries none was admitted by the sealed
+route or before the label existed; nothing relabels it, and nothing writes
+``sealed_transfer_v2`` yet. The registry compares a store's root with its
+``recordings`` row: a sealed store whose root states any class is refused
+there. If the sealed importer ever writes the label, its registration must
+write the row's class in the same change.
 
 A reader that must treat the two routes differently (a frame-clock loader, a
 set builder) reads ``intake_class`` and, for an external recording,

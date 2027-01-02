@@ -65,6 +65,16 @@ from fisheye.shared.external_producer_profiles import (
     UnknownProducerProfile,
     producer_profile,
 )
+from fisheye.shared.external_intake_record import (
+    EXTERNAL_CHROMA_METHOD,
+    EXTERNAL_CHROMA_NEUTRAL_TOLERANCE,
+    EXTERNAL_CHROMA_NEUTRAL_VALUE,
+    EXTERNAL_DELIVERY_ATTR,
+    EXTERNAL_INTAKE_RECORD_ATTR,
+    EXTERNAL_INTAKE_RECORD_SCHEMA,
+    EXTERNAL_RECORDING_CONTEXT_ORIGIN_ATTR,
+    EXTERNAL_ROUTE_DEFAULT_ORIGIN,
+)
 from fisheye.shared.intake_class import (
     INTAKE_CLASS_ATTR,
     INTAKE_CLASS_EXTERNAL,
@@ -106,13 +116,17 @@ STATUS_NAME = "external_import.status.json"
 VERIFICATION_SCHEMA = "palette.intake.external_import_verification.v1"
 
 # The record of what this import took in, kept on the analysis Zarr root. The
-# import receipt binds its digest (``producer.config_sha256``).
-RECORD_ATTR = "external_intake"
-RECORD_SCHEMA = "palette.external_intake_record.v1"
+# import receipt binds its digest (``producer.config_sha256``). The names and
+# the chroma rule's fixed values are owned by
+# ``fisheye.shared.external_intake_record``, where a reader that may not
+# import this module (the registry's verifier, the training base step) finds
+# them; the names below are kept as this module's public names.
+RECORD_ATTR = EXTERNAL_INTAKE_RECORD_ATTR
+RECORD_SCHEMA = EXTERNAL_INTAKE_RECORD_SCHEMA
 
 # The cameras of one folder each get their own session id; this field links
 # them (design section 4).
-DELIVERY_ATTR = "external_delivery"
+DELIVERY_ATTR = EXTERNAL_DELIVERY_ATTR
 DELIVERY_SCHEMA = "palette.external_delivery.v1"
 
 EXTERNAL_IMPORT_LOCK_KIND = ".external_import.lock"
@@ -126,8 +140,8 @@ ROUTE_DEFAULT_CONTEXT = {
     "recording_subtype": "free",
     "behavior_mode": "free",
 }
-RECORDING_CONTEXT_ORIGIN_ATTR = "recording_context_origin"
-ROUTE_DEFAULT_ORIGIN = "external_route_default_not_declared"
+RECORDING_CONTEXT_ORIGIN_ATTR = EXTERNAL_RECORDING_CONTEXT_ORIGIN_ATTR
+ROUTE_DEFAULT_ORIGIN = EXTERNAL_ROUTE_DEFAULT_ORIGIN
 
 MATERIALIZED_BY_LINK = "hard_link"
 MATERIALIZED_BY_COPY = "copy_across_filesystems"
@@ -144,9 +158,9 @@ _WRITE_BITS = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
 # four equal channels has no colour, so both chroma planes hold the neutral
 # value in every sample. The tolerance is zero: the one recording measured
 # (2026-12-24) held 128 in every chroma sample of six frames.
-CHROMA_METHOD = "ffmpeg_rawvideo_native_chroma_planes_v1"
-CHROMA_NEUTRAL_VALUE = 128
-CHROMA_NEUTRAL_TOLERANCE = 0
+CHROMA_METHOD = EXTERNAL_CHROMA_METHOD
+CHROMA_NEUTRAL_VALUE = EXTERNAL_CHROMA_NEUTRAL_VALUE
+CHROMA_NEUTRAL_TOLERANCE = EXTERNAL_CHROMA_NEUTRAL_TOLERANCE
 CHROMA_SAMPLE_FRACTIONS = (0.0, 0.5, 0.95)
 # 8-bit planar 4:2:0, the only layouts the default measurement reads.
 CHROMA_PIXEL_FORMATS = ("yuv420p", "yuvj420p")
@@ -982,29 +996,22 @@ def _import_camera(
 def verify_external_import(zarr_path: Path | str, *, hash_files: bool = True) -> dict[str, Any]:
     """Check one store recording against its external import receipt. Reads only.
 
-    The identity claim is collected from the manifest and the Zarr root; there
-    must be exactly one receipt, issued by this route; the receipt must match
-    the live identity and acquisition authority; the ``external_intake``
-    record must be the one the receipt binds and must agree with the manifest
-    and the root; every file must be in place, read-only and of the recorded
-    size, with the recorded sha256 (``hash_files``) or, without a full read,
-    the recorded modification time; and the published clock must be the
-    record's and must rebuild from the store's frame table.
+    The check itself is the registry's ``verify_external_recording_import``,
+    which is also what the registry runs before it writes a row for the
+    recording: the identity claim is collected from the manifest and the Zarr
+    root; there must be exactly one receipt, issued by this route; the
+    receipt must match the live identity and acquisition authority; the
+    ``external_intake`` record must be the one the receipt binds and must
+    agree with the manifest and the root; every file must be in place,
+    read-only and of the recorded size, with the recorded sha256
+    (``hash_files``) or, without a full read, the recorded modification time;
+    and the published clock must be the record's and must rebuild from the
+    store's frame table.
     """
-
-    import zarr
 
     from fisheye.registry.recording_identity_authority import (
         RecordingIdentityAuthorityError,
-        _verify_live_import_receipt,
-        collect_regular_source_recording_identity,
-        recording_directory_for_source_target,
-    )
-    from fisheye.shared.acquisition_frame_clock import (
-        EXTERNAL_FRAME_TABLE_SOURCE_KIND,
-        acquisition_frame_clock_source_sha256,
-        load_external_acquisition_frame_clock_source,
-        resolve_acquisition_frame_clock,
+        verify_external_recording_import,
     )
 
     def fail(message: str) -> ExternalImportVerificationError:
@@ -1012,82 +1019,20 @@ def verify_external_import(zarr_path: Path | str, *, hash_files: bool = True) ->
 
     resolved = Path(zarr_path).resolve()
     try:
-        claim_evidence = collect_regular_source_recording_identity(resolved)
-        minting = claim_evidence.identity.session_id_minting
-        if minting is None:
-            raise fail("the identity claim carries no session_id_minting block")
-        paths = recording_import_receipt_paths(resolved)
-        if len(paths) != 1:
-            raise fail(f"{len(paths)} import receipts; an external recording has exactly one")
-        receipt = RecordingImportReceipt.from_path(paths[0])
-        if receipt.producer_id != EXTERNAL_RECORDING_IMPORT_PRODUCER_ID:
-            raise fail("the import receipt was not issued by the external route")
-        _verify_live_import_receipt(
-            resolved_path=resolved, evidence=claim_evidence, receipt=receipt
+        claim_evidence, receipt, recording_dir, record = verify_external_recording_import(
+            resolved, hash_files=hash_files
         )
-        recording_dir = recording_directory_for_source_target(resolved)
-        manifest = strict_json(recording_dir / "recording_manifest.json")
-        root = zarr.open_group(str(resolved), mode="r", zarr_format=3, use_consolidated=False)
-        record = root.attrs.get(RECORD_ATTR)
-        if type(record) is not dict or record.get("schema_id") != RECORD_SCHEMA:
-            raise fail(f"the root carries no {RECORD_SCHEMA} record")
-        if canonical_json_sha256(record) != receipt.config_sha256:
-            raise fail("the external_intake record is not the one the receipt binds")
-        for name in (INTAKE_CLASS_ATTR, PRODUCER_PROFILE_ID_ATTR):
-            if not (record.get(name) == root.attrs.get(name) == manifest.get(name)):
-                raise fail(f"{name} differs between the record, the root and the manifest")
-        if record[INTAKE_CLASS_ATTR] != INTAKE_CLASS_EXTERNAL:
-            raise fail("the recording is not of the external intake class")
-        if record["identity"] != claim_evidence.identity.manifest_fields():
-            raise fail("the record's identity is not the claimed identity")
-        if record["delivery"] != manifest.get(DELIVERY_ATTR):
-            raise fail("the record's delivery is not the manifest's")
-        if record["files"]["frame_table"]["sha256"] != minting.frame_table_sha256:
-            raise fail("the session id was not minted from the stored frame table")
-        try:
-            published = zarr.open_group(
-                str(resolved), mode="r", zarr_format=3, use_consolidated=True
-            )
-        except ValueError as exc:
-            raise fail(f"the store has no consolidated metadata: {exc}") from exc
-        if published.attrs.get(RECORD_ATTR) != record:
-            raise fail("the consolidated metadata does not carry the external_intake record")
-        for role, item in record["files"].items():
-            if "relative_path" not in item:
-                continue  # stored as missing
-            path = recording_dir / item["relative_path"]
-            info = path.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_mode & _WRITE_BITS:
-                raise fail(f"{item['relative_path']} is not a read-only regular file")
-            if info.st_size != item["size_bytes"]:
-                raise fail(f"{item['relative_path']} has another size than recorded")
-            if hash_files:
-                if file_ref(recording_dir, item["relative_path"])["sha256"] != item["sha256"]:
-                    raise fail(f"{item['relative_path']} has another sha256 than recorded")
-            elif info.st_mtime_ns != item["mtime_ns"]:
-                raise fail(f"{item['relative_path']} was modified after it was recorded")
-        clock = resolve_acquisition_frame_clock(root, required=True)
-        if (
-            clock.record_sha256 != record["frame_clock"]["record_sha256"]
-            or clock.record["source"]["kind"] != EXTERNAL_FRAME_TABLE_SOURCE_KIND
-        ):
-            raise fail("the published frame clock is not the external clock the record names")
-        source = load_external_acquisition_frame_clock_source(
-            recording_dir,
-            camera_id=claim_evidence.identity.camera_id,
-            frame_table_path=record["files"]["frame_table"]["relative_path"],
-            producer_profile_id=record[PRODUCER_PROFILE_ID_ATTR],
-            expected_frame_count=clock.row_count,
-        )
-        rebuilt = acquisition_frame_clock_source_sha256(
-            source, schema_version=clock.record["schema_version"]
-        )
-        if rebuilt != clock.record_sha256:
-            raise fail("the frame clock does not rebuild from the stored frame table")
     except ExternalImportVerificationError:
         raise
     except (OSError, ValueError, KeyError, TypeError, RecordingIdentityAuthorityError) as exc:
-        raise fail(f"{type(exc).__name__}: {exc}") from exc
+        # The caller tells a store that could not be read (retry) from one that
+        # does not verify (refusal) by the cause. The registry's verifier wraps
+        # a read failure in its own error, so the read failure is looked for
+        # along the chain of causes.
+        cause: BaseException | None = exc
+        while cause is not None and not isinstance(cause, OSError):
+            cause = cause.__cause__
+        raise fail(f"{type(exc).__name__}: {exc}") from (cause or exc)
     return {
         "schema": VERIFICATION_SCHEMA,
         "zarr_path": str(resolved),
@@ -1096,7 +1041,7 @@ def verify_external_import(zarr_path: Path | str, *, hash_files: bool = True) ->
         "session_uuid": claim_evidence.identity.session_uuid,
         "camera_id": claim_evidence.identity.camera_id,
         "receipt_sha256": receipt.receipt_sha256,
-        "receipt_path": str(paths[0]),
+        "receipt_path": str(recording_import_receipt_paths(resolved)[0]),
         "producer_git_sha": receipt.producer_git_sha,
         "external_intake_record_sha256": receipt.config_sha256,
         "video_sha256": record["files"]["video"]["sha256"],

@@ -766,7 +766,7 @@ def _extract_recording_context(
         stimulus_runs_available = context.get("stimulus_runs_available")
 
     declared_dish = first_text("dish_design") or _decode_attr(acquisition.get("dish_design"))
-    return {
+    return RegistryRecordingIdentityMixin.declared_intake_class_context(attrs, {
         "recording_id": str(recording_id),
         "session_uuid": metadata.session_uuid or first_text("session_uuid", "session_id"),
         "recording_name": first_text("recording_name") or Path(recording_path).name,
@@ -790,7 +790,7 @@ def _extract_recording_context(
         "recording_context_schema_version": _optional_int(first_text("recording_context_schema_version")),
         "recording_intent": first_text("recording_intent"),
         "data_origin": first_text("data_origin"),
-    }
+    })
 
 
 def _optional_int(value: Optional[str]) -> Optional[int]:
@@ -6582,13 +6582,13 @@ class Registry(
     ) -> None:
         """Project registry metadata after identity has been decided elsewhere."""
 
-        protocol_name, protocol_hash = _extract_protocol(root)
-        snapshot, snapshot_source, raw_snapshot = _extract_snapshot(root)
+        external, acquisition = self._external_projection(root, recording_id, _extract_acquisition(
+            root, snapshot_camera_metadata(recording_directory_for_source_target(
+                Path(zarr_path).resolve()), verified_camera_id) if authoritative_current_source else None))
+        protocol_name, protocol_hash = (None, None) if external else _extract_protocol(root)
+        snapshot, snapshot_source, raw_snapshot = (None,) * 3 if external else _extract_snapshot(root)
         provenance = _extract_provenance(snapshot, raw_snapshot)
-        context = _extract_session_context(root)
-        acquisition = _extract_acquisition(root, snapshot_camera_metadata(
-            recording_directory_for_source_target(Path(zarr_path).resolve()), verified_camera_id
-        ) if authoritative_current_source else None)
+        context = {} if external else _extract_session_context(root)
         recording_context = _extract_recording_context(
             root,
             zarr_path,
@@ -6632,7 +6632,7 @@ class Registry(
                 self.replace_recording_orientation_status(recording_id, extract_recording_orientation_status(
                     recording_dir, session_uuid=metadata.session_uuid, camera_id=verified_camera_id))
             else:
-                self.upsert_recording(**recording_context)
+                self.upsert_recording(**self.without_intake_class(recording_context))
         self.upsert_provenance(
             dataset_id,
             provenance=provenance,
@@ -6650,8 +6650,8 @@ class Registry(
                 snapshot_source=snapshot_source,
                 require_existing_recording=authoritative_current_source,
             )
-            self.replace_recording_fish_resolutions(dataset_id, extract_recording_fish_resolution_rows(
-                root, recording_id=recording_id, updated_utc=_utc_now()))
+            self.replace_recording_fish_resolutions(dataset_id, [] if external else (
+                extract_recording_fish_resolution_rows(root, recording_id=recording_id, updated_utc=_utc_now())))
         self.replace_detection_sources(dataset_id, _build_detection_source_records(root))
         acquisition_rows = _extract_acquisition_video_stream_rows(
             root, zarr_path=zarr_path, recording_id=recording_id, zarr_use=zarr_use
