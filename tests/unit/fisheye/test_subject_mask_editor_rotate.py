@@ -73,6 +73,39 @@ def test_a_rotation_that_splits_the_mask_says_so():
         mask[19 - i // 3, 14 + i] = 1
     out = _run(mask, [{"name": "tool", "press": {"key": "t"}}, {"name": "turn", "run": "nudgeRotation(33)"}])
     assert "split the mask" in out["turn"]["status"] and "press R" in out["turn"]["status"]
+    assert "6 pieces" in out["turn"]["status"]
+    # R is offered only past the component's piece limit: 6 pieces under a limit of 2, not of 6.
+    steps = [{"name": "tool", "press": {"key": "t"}}, {"name": "turn", "run": "nudgeRotation(33)"}]
+    assert "press R" in _run(mask, steps, max_pieces=2)["turn"]["status"]
+    within = _run(mask, steps, max_pieces=6)["turn"]["status"]
+    assert "split the mask" in within and "press R" not in within
+
+
+def test_row_payload_carries_the_qc_piece_limit(reviewed_archive, tmp_path, monkeypatch):
+    """The editor's stray-piece limit is the finalizer's QC limit for the component."""
+    from fisheye.labeling import web_runtimes
+    from fisheye.refinement import finalize_subject_masks as finalizer
+
+    for name in ("subject_body", "swim_bladder", "eye_left", "eye_right", "eyes_union", "not_a_known_name"):
+        assert web_runtimes._subject_mask_max_pieces(name) == finalizer._component_metric_qc_policy(name).max_component_count == 1
+    store, _runtime = browser_context(reviewed_archive, tmp_path)
+    store.upsert_labeling_user(user_id="reviewer", status="active")
+    session = store.create_session(task_id="original-mask", user="reviewer")
+    route = f"/api/sessions/{session.session_id}/subject-mask"
+    try:
+        with _running_server(store, user="reviewer") as base:
+            status, row = request(base, route + "/roi/current")
+            assert status == 200 and row["component_name"] == "subject_body" and row["max_pieces"] == 1
+            real = finalizer._component_metric_qc_policy
+            monkeypatch.setattr(
+                finalizer, "_component_metric_qc_policy",
+                lambda name: finalizer._ComponentMetricQcPolicy(component_name=name, max_component_count=2)
+                if name == "subject_body" else real(name),
+            )
+            status, row = request(base, route + "/roi/current")
+            assert status == 200 and row["max_pieces"] == 2
+    finally:
+        store.close()
 
 
 @pytest.mark.parametrize("bad", [

@@ -1274,6 +1274,14 @@ def _subject_mask_tail_border_status(runtime, *, store, roi_idx: int, mask: np.n
     }
 
 
+def _subject_mask_max_pieces(component_name: str) -> int:
+    """Pieces the QC policy allows this component; the editor's stray-piece limit."""
+
+    from fisheye.refinement import finalize_subject_masks as finalizer
+
+    return int(finalizer._component_metric_qc_policy(str(component_name)).max_component_count)  # type: ignore[attr-defined]
+
+
 def _subject_mask_current_payload(
     runtime: SubjectMaskRuntimeSession,
     *,
@@ -1344,6 +1352,7 @@ def _subject_mask_current_payload(
         "roi_image": _raw_array_payload(roi_image),
         "mask": _raw_array_payload(mask),
         "mask_area_px": int(mask.sum()),
+        "max_pieces": _subject_mask_max_pieces(runtime.component_name),
         "session_checkpoint": session_checkpoint,
         "tail_crop_border": tail_border,
         "state": _subject_mask_runtime_state(runtime, store=store),
