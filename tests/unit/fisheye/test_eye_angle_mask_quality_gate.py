@@ -1197,20 +1197,25 @@ def test_gated_materializer_with_in_archive_quality_run(
 # ---------------------------------------------------------------------------
 
 
-def _default_policy_digest(profile_id: str) -> str:
+def _default_policy_digest(profile_id: str, version: int = 1) -> str:
     from fisheye.shared.zarr.subject_mask_quality_recipes import (
         resolve_subject_mask_quality_recipe,
     )
 
-    recipe = resolve_subject_mask_quality_recipe(profile_id, 1)
+    recipe = resolve_subject_mask_quality_recipe(profile_id, version)
     return recipe.profile(recipe.default_policy()).policy_digest
 
 
 def test_allow_list_pins_each_recipe_to_its_registered_default_policy() -> None:
     assert eye_writer.EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES
     for profile_id, version, policy_digest in eye_writer.EYE_ANGLE_MASK_QUALITY_GATE_ADMITTED_RECIPES:
-        assert version == 1
-        assert policy_digest == _default_policy_digest(profile_id)
+        # Every entry is version 1 except body-containment version 2.
+        assert version == 1 or (
+            profile_id
+            == "subject_v1_lr_eye_pair_connectivity_body_containment_observation_local"
+            and version == 2
+        )
+        assert policy_digest == _default_policy_digest(profile_id, version)
     assert (
         _default_policy_digest("subject_v1_lr_raw_agreement_observation_local")
         == "55fac4469ee194b4e5a74ae93e6c795637f9306e81fac4887eb07465be4d6384"

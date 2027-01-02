@@ -21,10 +21,15 @@ policy (the consumer decides which recipes it admits) and grants no selector
 or review status.
 
 A component-generic record (``palette.subject_mask_quality_component_verdict_record``
-v1, ``build_subject_mask_quality_component_verdict_record``) seals the same
+v2, ``build_subject_mask_quality_component_verdict_record``) seals the same
 admission for one named component's ``proposed_component_usable`` column (for
 example ``subject_body``) plus that column's digest; its caller names the
-recipes it admits.  The eye-verdict record above is unchanged.
+recipes it admits.  Optionally (``judged_metric_id=``) it also seals the
+``observation_metric_valid`` column of one observation metric the run
+declares, for recipes whose metric validity marks the rows they judged (a
+three-state consumer: unusable / not judged / usable).  The module applies
+no recipe policy: the caller names the metric.  The eye-verdict record above
+is unchanged.
 """
 
 from __future__ import annotations
@@ -1182,7 +1187,28 @@ def _validate_live_sealed_quality_run(
 SUBJECT_MASK_QUALITY_COMPONENT_VERDICT_RECORD_SCHEMA_ID = (
     "palette.subject_mask_quality_component_verdict_record"
 )
-SUBJECT_MASK_QUALITY_COMPONENT_VERDICT_RECORD_SCHEMA_VERSION = 1
+# Version 2 added ``judged_column`` (null, or the sealed validity column of a
+# caller-named observation metric).  No version 1 record was ever persisted
+# (no src caller built one); version 1 records are refused, never upgraded.
+SUBJECT_MASK_QUALITY_COMPONENT_VERDICT_RECORD_SCHEMA_VERSION = 2
+SUBJECT_MASK_QUALITY_JUDGED_ARRAY = "observation_metric_valid"
+_JUDGED_COLUMN_FIELDS = frozenset(
+    {
+        "array",
+        "metric_id",
+        "metric_version",
+        "column",
+        "shape",
+        "dtype",
+        "digest_algorithm",
+        "sha256",
+        "array_declaration",
+        "judged_row_count",
+    }
+)
+# ``judged_metric_id`` left at this default is not checked by the grammar
+# validators; ``None`` means "the record must seal no judged column".
+_JUDGED_NOT_CHECKED = object()
 _COMPONENT_RECORD_FIELDS = frozenset(
     {
         "schema_id",
@@ -1206,6 +1232,7 @@ _COMPONENT_RECORD_FIELDS = frozenset(
         "arrays",
         "verdict_column",
         "component_unusable_row_count",
+        "judged_column",
         "validation",
         "quality_store",
         "refined_source_arrays_verified",
@@ -1302,12 +1329,105 @@ def _verdict_column_sha256(
     return digest.hexdigest(), unusable
 
 
+def _judged_metric_request(judged_metric_id: Any) -> Optional[str]:
+    if judged_metric_id is None:
+        return None
+    if type(judged_metric_id) is not str or not judged_metric_id or (
+        judged_metric_id != judged_metric_id.strip()
+    ):
+        raise ValueError(
+            "judged_metric_id must be None or one exact observation metric id."
+        )
+    return judged_metric_id
+
+
+def _judged_column_entry(
+    group: Any,
+    admission: Mapping[str, Any],
+    metric_id: str,
+    *,
+    block_rows: int,
+) -> dict[str, Any]:
+    """Seal ``observation_metric_valid[:, column]`` of one declared metric.
+
+    The column is resolved from the admitted manifest's declared observation
+    metrics (the manifest must be the one the admission sealed); the whole
+    array's declaration (its manifest digest, checked by the publication
+    validator) is recorded beside the column digest computed here.
+    """
+
+    run_path = str(admission["run_path"])
+    manifest = group.attrs.get(SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE)
+    if not isinstance(manifest, Mapping) or canonical_json_sha256(
+        dict(manifest)
+    ) != admission["manifest_sha256"]:
+        raise ValueError(
+            f"Subject-mask quality run {run_path} manifest changed during admission."
+        )
+    payload = manifest["payload"]
+    profile = quality_profile_from_manifest(payload["logical_schema"]["profile"])
+    metric_ids = [str(metric.metric_id) for metric in profile.observation_metrics]
+    if metric_ids.count(metric_id) != 1:
+        raise ValueError(
+            f"Subject-mask quality run {run_path} declares no observation metric "
+            f"{metric_id!r} (observation metrics: {metric_ids!r})."
+        )
+    column = metric_ids.index(metric_id)
+    definition = profile.observation_metrics[column]
+    declaration = payload["logical_content"]["document"]["arrays"][
+        SUBJECT_MASK_QUALITY_JUDGED_ARRAY
+    ]
+    row_count = int(admission["row_count"])
+    shape = [int(value) for value in declaration["shape"]]
+    if (
+        declaration.get("digest_algorithm") != SUBJECT_MASK_QUALITY_ARRAY_DIGEST_ALGORITHM
+        or shape != [row_count, len(metric_ids)]
+        or str(declaration["dtype"]) != "bool"
+    ):
+        raise ValueError(
+            f"Subject-mask quality {run_path}/{SUBJECT_MASK_QUALITY_JUDGED_ARRAY} "
+            "declaration is not one row-aligned bool array over the declared metrics."
+        )
+    array = group[SUBJECT_MASK_QUALITY_JUDGED_ARRAY]
+    if tuple(int(value) for value in array.shape) != tuple(shape) or np.dtype(
+        array.dtype
+    ) != np.dtype(bool):
+        raise ValueError(
+            f"Subject-mask quality {run_path}/{SUBJECT_MASK_QUALITY_JUDGED_ARRAY} "
+            "shape or dtype differs from its declaration."
+        )
+    column_digest, not_judged = _verdict_column_sha256(
+        array, column, block_rows=int(block_rows)
+    )
+    return {
+        "array": SUBJECT_MASK_QUALITY_JUDGED_ARRAY,
+        "metric_id": metric_id,
+        "metric_version": int(definition.metric_version),
+        "column": column,
+        "shape": [row_count],
+        "dtype": "bool",
+        "digest_algorithm": SUBJECT_MASK_QUALITY_ARRAY_DIGEST_ALGORITHM,
+        "sha256": column_digest,
+        "array_declaration": {
+            "shape": shape,
+            "dtype": "bool",
+            "digest_algorithm": SUBJECT_MASK_QUALITY_ARRAY_DIGEST_ALGORITHM,
+            "sha256": _require_sha256(
+                declaration["sha256"],
+                name=f"{SUBJECT_MASK_QUALITY_JUDGED_ARRAY} sha256",
+            ),
+        },
+        "judged_row_count": row_count - not_judged,
+    }
+
+
 def build_subject_mask_quality_component_verdict_record(
     root: Any,
     run_name: Any,
     *,
     component: Any,
     admitted_recipes: Any,
+    judged_metric_id: Any = None,
     quality_store: Any = None,
     block_rows: int = SUBJECT_MASK_QUALITY_EYE_VERDICT_BLOCK_ROWS,
 ) -> dict[str, Any]:
@@ -1330,10 +1450,21 @@ def build_subject_mask_quality_component_verdict_record(
     shape and sha256), the whole ``proposed_component_usable`` declaration
     and the sha256 of the requested component's column, computed here from
     the admitted array.
+
+    ``judged_metric_id`` (record version 2): ``None`` seals
+    ``judged_column: null``.  Otherwise it must name exactly one observation
+    metric the run's profile declares (refused if not), and the record seals
+    ``judged_column``: ``observation_metric_valid`` (whose whole-array
+    declaration is recorded too), the metric id and version, its column,
+    shape, dtype, the sha256 of that bool column and its count of valid
+    ("judged") rows.  This module does not decide what validity means; the
+    recipe's policy does (for example body-containment version 2's
+    ``present_organs_mostly_outside_subject_body_count``).
     """
 
     if type(component) is not str or not component:
         raise ValueError("A subject-mask quality component must be one exact label.")
+    metric_id = _judged_metric_request(judged_metric_id)
     admitted = _admitted_recipe_set(admitted_recipes)
     admission = build_subject_mask_quality_eye_verdict_record(
         root, run_name, quality_store=quality_store, block_rows=block_rows
@@ -1367,8 +1498,71 @@ def build_subject_mask_quality_component_verdict_record(
             "sha256": column_digest,
         },
         "component_unusable_row_count": unusable,
+        "judged_column": (
+            None
+            if metric_id is None
+            else _judged_column_entry(
+                group, admission, metric_id, block_rows=int(block_rows)
+            )
+        ),
     }
     return {**body, "record_sha256": canonical_json_sha256(body)}
+
+
+def _require_judged_column_grammar(record: Mapping[str, Any]) -> None:
+    entry = record.get("judged_column")
+    if entry is None:
+        return
+    row_count = record["row_count"]
+
+    def fail() -> None:
+        raise ValueError(
+            "Subject-mask quality component-verdict record judged column is not exact."
+        )
+
+    if not isinstance(entry, Mapping) or set(entry) != _JUDGED_COLUMN_FIELDS:
+        fail()
+    declaration = entry["array_declaration"]
+    if (
+        entry["array"] != SUBJECT_MASK_QUALITY_JUDGED_ARRAY
+        or type(entry["metric_id"]) is not str
+        or not entry["metric_id"]
+        or type(entry["metric_version"]) is not int
+        or entry["metric_version"] < 1
+        or type(entry["column"]) is not int
+        or entry["shape"] != [row_count]
+        or entry["dtype"] != "bool"
+        or entry["digest_algorithm"] != SUBJECT_MASK_QUALITY_ARRAY_DIGEST_ALGORITHM
+        or not _is_sha256_text(entry["sha256"])
+        or type(entry["judged_row_count"]) is not int
+        or not 0 <= entry["judged_row_count"] <= row_count
+        or not isinstance(declaration, Mapping)
+        or set(declaration) != {"shape", "dtype", "digest_algorithm", "sha256"}
+        or not isinstance(declaration["shape"], list)
+        or len(declaration["shape"]) != 2
+        or declaration["shape"][0] != row_count
+        or type(declaration["shape"][1]) is not int
+        or not 0 <= entry["column"] < declaration["shape"][1]
+        or declaration["dtype"] != "bool"
+        or declaration["digest_algorithm"] != SUBJECT_MASK_QUALITY_ARRAY_DIGEST_ALGORITHM
+        or not _is_sha256_text(declaration["sha256"])
+    ):
+        fail()
+
+
+def _require_judged_metric(record: Mapping[str, Any], judged_metric_id: Any) -> None:
+    """Refuse a record sealed for another judged metric than requested."""
+
+    if judged_metric_id is _JUDGED_NOT_CHECKED:
+        return
+    requested = _judged_metric_request(judged_metric_id)
+    entry = record["judged_column"]
+    sealed = None if entry is None else entry["metric_id"]
+    if sealed != requested:
+        raise ValueError(
+            f"Subject-mask quality component-verdict record seals judged metric "
+            f"{sealed!r}, not {requested!r}."
+        )
 
 
 def validate_subject_mask_quality_component_verdict_record(
@@ -1376,11 +1570,15 @@ def validate_subject_mask_quality_component_verdict_record(
     *,
     component: Any = None,
     admitted_recipes: Any = None,
+    judged_metric_id: Any = _JUDGED_NOT_CHECKED,
 ) -> dict[str, Any]:
     """Grammar and self-digest of one sealed component record (no archive reads).
 
     With ``component`` the record must be for that component; with
-    ``admitted_recipes`` its recipe must be one of them.
+    ``admitted_recipes`` its recipe must be one of them; with
+    ``judged_metric_id`` (``None`` included: then no judged column may be
+    sealed) its judged column must be for exactly that metric.  Only record
+    version 2 is accepted; a version 1 record is refused.
     """
 
     if not isinstance(value, Mapping) or set(value) != _COMPONENT_RECORD_FIELDS:
@@ -1461,6 +1659,7 @@ def validate_subject_mask_quality_component_verdict_record(
         raise ValueError(
             "Subject-mask quality component-verdict record unusable row count is invalid."
         )
+    _require_judged_column_grammar(record)
     _require_strict_shared_record_fields(record, kind="component-verdict")
     if component is not None and label != component:
         raise ValueError(
@@ -1471,6 +1670,7 @@ def validate_subject_mask_quality_component_verdict_record(
         _require_admitted_recipe(
             record, _admitted_recipe_set(admitted_recipes), component=label
         )
+    _require_judged_metric(record, judged_metric_id)
     return record
 
 
@@ -1529,6 +1729,60 @@ class SubjectMaskQualityComponentVerdicts:
                 "column differs from its sealed digest."
             )
 
+    @property
+    def judged_metric_id(self) -> Optional[str]:
+        """The observation metric whose validity column was sealed, if any."""
+
+        entry = self.record["judged_column"]
+        return None if entry is None else str(entry["metric_id"])
+
+    def _judged_entry(self) -> Mapping[str, Any]:
+        entry = self.record["judged_column"]
+        if entry is None:
+            raise ValueError(
+                f"Subject-mask quality run {self.run_path} component-verdict record "
+                "seals no judged column; admit it with judged_metric_id=."
+            )
+        return entry
+
+    @property
+    def judged_array(self) -> Any:
+        return self.group[str(self._judged_entry()["array"])]
+
+    def judged(self, start_row: int, stop_row: int) -> np.ndarray:
+        """Rows ``[start_row, stop_row)`` of the sealed judged column, owned bool.
+
+        True where the named observation metric is valid (the recipe judged
+        the row); refused when the record seals no judged column.
+        """
+
+        column = int(self._judged_entry()["column"])
+        if not 0 <= int(start_row) <= int(stop_row) <= self.row_count:
+            raise ValueError("Subject-mask quality judged rows are out of bounds.")
+        block = np.asarray(self.judged_array[int(start_row) : int(stop_row)], dtype=bool)
+        return np.ascontiguousarray(block[:, column])
+
+    def judged_column_sha256(
+        self, *, block_rows: int = SUBJECT_MASK_QUALITY_EYE_VERDICT_BLOCK_ROWS
+    ) -> str:
+        return _verdict_column_sha256(
+            self.judged_array,
+            int(self._judged_entry()["column"]),
+            block_rows=int(block_rows),
+        )[0]
+
+    def require_judged_column_digest(
+        self, *, block_rows: int = SUBJECT_MASK_QUALITY_EYE_VERDICT_BLOCK_ROWS
+    ) -> None:
+        """Refuse unless the stored judged column still has the sealed digest."""
+
+        entry = self._judged_entry()
+        if self.judged_column_sha256(block_rows=block_rows) != entry["sha256"]:
+            raise ValueError(
+                f"Subject-mask quality run {self.run_path} judged column "
+                f"({entry['metric_id']}) differs from its sealed digest."
+            )
+
     def require_row_identity(
         self,
         *,
@@ -1554,6 +1808,7 @@ def resolve_subject_mask_quality_component_verdicts(
     *,
     component: Any,
     admitted_recipes: Any,
+    judged_metric_id: Any = None,
     sealed_record: Optional[Mapping[str, Any]] = None,
     validate_live: bool = True,
     quality_store: Any = None,
@@ -1566,7 +1821,11 @@ def resolve_subject_mask_quality_component_verdicts(
     requires ``sealed_record`` and checks its grammar, component, admitted
     recipe, run name and the verdict array's shape and dtype only (the caller
     binds the payload it reads, e.g. with
-    :meth:`SubjectMaskQualityComponentVerdicts.require_verdict_column_digest`).
+    :meth:`SubjectMaskQualityComponentVerdicts.require_verdict_column_digest`
+    and ``require_judged_column_digest``).
+
+    ``judged_metric_id`` is exact in both modes: the record must seal the
+    judged column of that metric, or none when it is ``None``.
     """
 
     name = exact_subject_mask_quality_run_name(run_name)
@@ -1577,6 +1836,7 @@ def resolve_subject_mask_quality_component_verdicts(
             name,
             component=component,
             admitted_recipes=admitted_recipes,
+            judged_metric_id=judged_metric_id,
             quality_store=quality_store,
         )
         if sealed_record is not None and dict(sealed_record) != record:
@@ -1590,7 +1850,10 @@ def resolve_subject_mask_quality_component_verdicts(
                 "A sealed component-verdict record is required without live validation."
             )
         record = validate_subject_mask_quality_component_verdict_record(
-            sealed_record, component=component, admitted_recipes=admitted_recipes
+            sealed_record,
+            component=component,
+            admitted_recipes=admitted_recipes,
+            judged_metric_id=judged_metric_id,
         )
         if record["run_name"] != name or (
             quality_store is not None and record["quality_store"] != store_identity
@@ -1618,6 +1881,18 @@ def resolve_subject_mask_quality_component_verdicts(
             f"{SUBJECT_MASK_QUALITY_EYE_VERDICT_ARRAY} shape or dtype differs from "
             "its sealed record."
         )
+    judged = record["judged_column"]
+    if judged is not None:
+        judged_array = group.get(str(judged["array"]))
+        if judged_array is None or tuple(
+            int(value) for value in judged_array.shape
+        ) != tuple(judged["array_declaration"]["shape"]) or np.dtype(
+            judged_array.dtype
+        ) != np.dtype(bool):
+            raise ValueError(
+                f"Subject-mask quality {record['run_path']}/{judged['array']} shape "
+                "or dtype differs from its sealed record."
+            )
     return verdicts
 
 
@@ -1626,6 +1901,7 @@ def validate_live_subject_mask_quality_component_verdict_record(
     record: Mapping[str, Any],
     *,
     admitted_recipes: Any,
+    judged_metric_id: Any = _JUDGED_NOT_CHECKED,
 ) -> dict[str, Any]:
     """Require the quality run a sealed component record names to be that run.
 
@@ -1638,7 +1914,7 @@ def validate_live_subject_mask_quality_component_verdict_record(
     """
 
     record = validate_subject_mask_quality_component_verdict_record(
-        record, admitted_recipes=admitted_recipes
+        record, admitted_recipes=admitted_recipes, judged_metric_id=judged_metric_id
     )
     return _validate_live_sealed_quality_run(root, record, subject="subject-mask")
 
@@ -1652,6 +1928,7 @@ __all__ = [
     "SUBJECT_MASK_QUALITY_EYE_VERDICT_COMPONENTS",
     "SUBJECT_MASK_QUALITY_EYE_VERDICT_RECORD_SCHEMA_ID",
     "SUBJECT_MASK_QUALITY_EYE_VERDICT_RECORD_SCHEMA_VERSION",
+    "SUBJECT_MASK_QUALITY_JUDGED_ARRAY",
     "SUBJECT_MASK_QUALITY_ROW_IDENTITY_ARRAYS",
     "SUBJECT_MASK_QUALITY_RUNS_FAMILY",
     "SubjectMaskQualityComponentVerdicts",

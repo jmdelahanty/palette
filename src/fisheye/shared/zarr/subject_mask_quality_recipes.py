@@ -32,9 +32,13 @@ from fisheye.shared.zarr.subject_mask_quality_producer import (
 from fisheye.shared.zarr.subject_mask_quality_body_containment import (
     SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_PROFILE_ID,
     SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_PROFILE_VERSION,
+    SUBJECT_V1_LR_BODY_CONTAINMENT_V2_QUALITY_PROFILE_VERSION,
     SubjectV1LrBodyContainmentQualityPolicy,
+    SubjectV1LrBodyContainmentV2QualityPolicy,
     body_containment_quality_profile_for_policy,
+    body_containment_v2_quality_profile_for_policy,
     compute_subject_mask_body_containment_quality_block,
+    compute_subject_mask_body_containment_v2_quality_block,
 )
 from fisheye.shared.zarr.subject_mask_quality_eye_pair_connectivity import (
     SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_PROFILE_ID,
@@ -130,6 +134,17 @@ SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_RECIPE = SubjectMaskQualityRecipe(
     compute_block=compute_subject_mask_body_containment_quality_block,
 )
 
+# Version 2 of the same profile id: the body is proposed unusable only when
+# at least two present organs agree it misses them; the judged marker is the
+# validity column of observation metric 9.  Same non-raw-bound grammar.
+SUBJECT_V1_LR_BODY_CONTAINMENT_V2_QUALITY_RECIPE = SubjectMaskQualityRecipe(
+    profile_id=SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_PROFILE_ID,
+    profile_version=SUBJECT_V1_LR_BODY_CONTAINMENT_V2_QUALITY_PROFILE_VERSION,
+    policy_type=SubjectV1LrBodyContainmentV2QualityPolicy,
+    profile_for_policy=body_containment_v2_quality_profile_for_policy,
+    compute_block=compute_subject_mask_body_containment_v2_quality_block,
+)
+
 # The recipe every persisted producer uses when none is selected.  Changing it
 # would change the bytes of every default quality run.
 SUBJECT_MASK_QUALITY_DEFAULT_RECIPE_KEY: SubjectMaskQualityRecipeKey = (
@@ -146,7 +161,23 @@ SUBJECT_MASK_QUALITY_RECIPES: Mapping[
             SUBJECT_V1_LR_RAW_AGREEMENT_QUALITY_RECIPE,
             SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_RECIPE,
             SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_RECIPE,
+            SUBJECT_V1_LR_BODY_CONTAINMENT_V2_QUALITY_RECIPE,
         )
+    }
+)
+
+# The version a recipe NAME (profile id) resolves to when no version is
+# given, for profile ids with more than one registered version.  Before
+# version 2 existed the body-containment name could only mean version 1, so
+# it keeps meaning version 1: existing job scripts and planners that pass
+# only the name are unchanged.  A later version is selected explicitly
+# (``--quality-recipe-version``).  A profile id with several versions and no
+# entry here is refused by name.
+SUBJECT_MASK_QUALITY_NAME_DEFAULT_VERSIONS: Mapping[str, int] = MappingProxyType(
+    {
+        SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_PROFILE_ID: (
+            SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_PROFILE_VERSION
+        ),
     }
 )
 
@@ -261,7 +292,12 @@ def subject_mask_quality_recipe_names() -> tuple[str, ...]:
 
 
 def subject_mask_quality_recipe_by_name(name: object) -> SubjectMaskQualityRecipe:
-    """Resolve one selectable recipe name to its unique registered recipe."""
+    """Resolve one selectable recipe name to its registered recipe.
+
+    A name with one registered version resolves to it; a name with several
+    resolves to its ``SUBJECT_MASK_QUALITY_NAME_DEFAULT_VERSIONS`` entry
+    (never silently to the latest).
+    """
 
     resolved = str(name).strip()
     matches = [
@@ -269,6 +305,13 @@ def subject_mask_quality_recipe_by_name(name: object) -> SubjectMaskQualityRecip
         for recipe in SUBJECT_MASK_QUALITY_RECIPES.values()
         if recipe.profile_id == resolved
     ]
+    if len(matches) > 1 and resolved in SUBJECT_MASK_QUALITY_NAME_DEFAULT_VERSIONS:
+        matches = [
+            recipe
+            for recipe in matches
+            if recipe.profile_version
+            == SUBJECT_MASK_QUALITY_NAME_DEFAULT_VERSIONS[resolved]
+        ]
     if len(matches) != 1:
         raise ValueError(
             f"Unknown subject-mask quality recipe {resolved!r}; expected one of "
@@ -296,9 +339,11 @@ def selected_subject_mask_quality_recipe_name(name: object) -> str | None:
 __all__ = [
     "SUBJECT_MASK_QUALITY_DEFAULT_RECIPE_KEY",
     "SUBJECT_MASK_QUALITY_EXTRA_INPUT_RAW_CHANNELS",
+    "SUBJECT_MASK_QUALITY_NAME_DEFAULT_VERSIONS",
     "SUBJECT_MASK_QUALITY_PERSISTED_EXTRA_INPUTS",
     "SUBJECT_MASK_QUALITY_RECIPES",
     "SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_RECIPE",
+    "SUBJECT_V1_LR_BODY_CONTAINMENT_V2_QUALITY_RECIPE",
     "SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_RECIPE",
     "SUBJECT_V1_LR_QUALITY_RECIPE",
     "SUBJECT_V1_LR_RAW_AGREEMENT_QUALITY_RECIPE",

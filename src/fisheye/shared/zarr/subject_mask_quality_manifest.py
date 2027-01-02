@@ -26,7 +26,9 @@ from fisheye.shared.zarr.subject_mask_quality_producer import (
 )
 from fisheye.shared.zarr.subject_mask_quality_body_containment import (
     SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_PROFILE_ID,
+    SUBJECT_V1_LR_BODY_CONTAINMENT_V2_QUALITY_PROFILE_VERSION,
     SubjectV1LrBodyContainmentQualityPolicy,
+    SubjectV1LrBodyContainmentV2QualityPolicy,
 )
 from fisheye.shared.zarr.subject_mask_quality_eye_pair_connectivity import (
     SUBJECT_V1_LR_EYE_PAIR_CONNECTIVITY_QUALITY_PROFILE_ID,
@@ -308,8 +310,14 @@ def quality_policy_from_manifest(
     | SubjectV1LrRawAgreementQualityPolicy
     | SubjectV1LrEyePairConnectivityQualityPolicy
     | SubjectV1LrBodyContainmentQualityPolicy
+    | SubjectV1LrBodyContainmentV2QualityPolicy
 ):
-    """Parse one persisted quality policy, dispatching on its exact family."""
+    """Parse one persisted quality policy, dispatching on its exact family.
+
+    The body-containment profile id has two policy versions: version 2's
+    record carries ``profile_version`` (version 1's never does), and each
+    parser requires its own exact field set and bytes.
+    """
 
     if (
         isinstance(value, Mapping)
@@ -326,6 +334,8 @@ def quality_policy_from_manifest(
         isinstance(value, Mapping)
         and value.get("policy_id") == SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_PROFILE_ID
     ):
+        if "profile_version" in value:
+            return body_containment_v2_quality_policy_from_manifest(value)
         return body_containment_quality_policy_from_manifest(value)
     return _subject_v1_lr_quality_policy_from_manifest(value)
 
@@ -505,6 +515,51 @@ def body_containment_quality_policy_from_manifest(
     if dict(value) != policy.as_manifest():
         raise ValueError(
             "Subject-mask body-containment quality policy differs from its builder."
+        )
+    return policy
+
+
+def body_containment_v2_quality_policy_from_manifest(
+    value: Mapping[str, Any],
+) -> SubjectV1LrBodyContainmentV2QualityPolicy:
+    """Rebuild a persisted body-containment version 2 policy; exact bytes."""
+
+    expected = set(SubjectV1LrBodyContainmentV2QualityPolicy().as_manifest())
+    if not isinstance(value, Mapping) or set(value) != expected:
+        raise ValueError(
+            "Subject-mask body-containment v2 quality policy has an unexpected "
+            "field set."
+        )
+    if (
+        value.get("schema_id") != SUBJECT_MASK_QUALITY_POLICY_SCHEMA_ID
+        or value.get("schema_version") != SUBJECT_MASK_QUALITY_POLICY_SCHEMA_VERSION
+        or value.get("policy_id") != SUBJECT_V1_LR_BODY_CONTAINMENT_QUALITY_PROFILE_ID
+        or type(value.get("profile_version")) is not int
+        or value.get("profile_version")
+        != SUBJECT_V1_LR_BODY_CONTAINMENT_V2_QUALITY_PROFILE_VERSION
+    ):
+        raise ValueError(
+            "Subject-mask body-containment v2 quality policy identity mismatch."
+        )
+    base_value = value.get("base_policy")
+    if not isinstance(base_value, Mapping):
+        raise ValueError(
+            "Subject-mask body-containment v2 base policy must be an object."
+        )
+    threshold = value.get("organ_outside_body_unusable_fraction")
+    if type(threshold) not in (int, float):
+        raise ValueError(
+            "Subject-mask body-containment v2 threshold must be a JSON number."
+        )
+    policy = SubjectV1LrBodyContainmentV2QualityPolicy(
+        base_policy=eye_pair_connectivity_quality_policy_from_manifest(base_value),
+        organ_outside_body_unusable_fraction=threshold,
+        policy_version=value.get("schema_version"),
+    )
+    if dict(value) != policy.as_manifest():
+        raise ValueError(
+            "Subject-mask body-containment v2 quality policy differs from its "
+            "builder."
         )
     return policy
 
@@ -1893,6 +1948,7 @@ __all__ = [
     "SUBJECT_MASK_QUALITY_RUN_MANIFEST_SCHEMA_ID",
     "SUBJECT_MASK_QUALITY_RUN_MANIFEST_SCHEMA_VERSION",
     "body_containment_quality_policy_from_manifest",
+    "body_containment_v2_quality_policy_from_manifest",
     "build_subject_mask_quality_run_manifest",
     "component_registry_from_manifest",
     "eye_pair_connectivity_quality_policy_from_manifest",

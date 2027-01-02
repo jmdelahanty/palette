@@ -256,7 +256,9 @@ def test_component_record_accepts_a_body_containment_run(body_run: dict[str, Any
 
     assert record["schema_id"] == SUBJECT_MASK_QUALITY_COMPONENT_VERDICT_RECORD_SCHEMA_ID
     assert record["schema_id"] == "palette.subject_mask_quality_component_verdict_record"
-    assert record["schema_version"] == SUBJECT_MASK_QUALITY_COMPONENT_VERDICT_RECORD_SCHEMA_VERSION == 1
+    # Record version 2 (judged_column added; see the judged-column tests below).
+    assert record["schema_version"] == SUBJECT_MASK_QUALITY_COMPONENT_VERDICT_RECORD_SCHEMA_VERSION == 2
+    assert record["judged_column"] is None
     assert record["component"] == "subject_body" and record["component_column"] == 0
     assert (record["profile_id"], record["profile_version"], record["policy_digest"]) == (
         BODY_ID,
@@ -485,3 +487,272 @@ def test_component_record_refuses_an_incomplete_or_changed_run(
         validate_live_subject_mask_quality_component_verdict_record(
             body_run["root"], record, admitted_recipes=BODY_ADMITTED
         )
+
+
+# --- Record version 2: the judged column ------------------------------------
+
+from fisheye.shared.zarr.subject_mask_quality_body_containment import (  # noqa: E402
+    BODY_CONTAINMENT_V2_JUDGED_METRIC_ID,
+    SubjectV1LrBodyContainmentV2QualityPolicy,
+)
+from tests.unit.fisheye import (  # noqa: E402
+    test_subject_mask_quality_body_containment_v2 as body_v2,
+)
+
+BODY_V2_DIGEST = "d707b645c54e3cc28788c95ca3adf0c5e95b36f3298f74fe120a995eab68b1c6"
+BODY_V2_ADMITTED = frozenset({(BODY_ID, 2, BODY_V2_DIGEST)})
+JUDGED_ID = BODY_CONTAINMENT_V2_JUDGED_METRIC_ID
+MAX_ID = "max_present_organ_outside_subject_body_fraction"
+
+
+def _redigest(record: dict[str, Any]) -> dict[str, Any]:
+    body = {key: value for key, value in record.items() if key != "record_sha256"}
+    return {**body, "record_sha256": canonical_json_sha256(body)}
+
+
+@pytest.fixture()
+def body_v2_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """A body-containment v2 run: rows clean (judged), wall (judged, body
+    unusable), one organ of three outside (judged, body usable), a lone
+    outside left eye (not judged)."""
+
+    monkeypatch.setattr(rb, "_surfaces", body_v2._v2_surfaces)  # noqa: SLF001
+    root, quality, refined = _quality_fixture(
+        tmp_path, SubjectV1LrBodyContainmentV2QualityPolicy()
+    )
+    return {
+        "root": root,
+        "store": quality.output_path,
+        "refined": refined,
+        "group_path": quality.output_path / "subject_mask_quality_runs" / RUN,
+    }
+
+
+def _build_v2(case: dict[str, Any], **overrides: Any) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "component": "subject_body",
+        "admitted_recipes": BODY_V2_ADMITTED,
+        "judged_metric_id": JUDGED_ID,
+        "quality_store": case["store"],
+    }
+    kwargs.update(overrides)
+    return build_subject_mask_quality_component_verdict_record(case["root"], RUN, **kwargs)
+
+
+def _resolve_v2(case: dict[str, Any], record: Any, **overrides: Any):  # noqa: ANN202
+    kwargs: dict[str, Any] = {
+        "component": "subject_body",
+        "admitted_recipes": BODY_V2_ADMITTED,
+        "judged_metric_id": JUDGED_ID,
+        "sealed_record": record,
+        "quality_store": case["store"],
+    }
+    kwargs.update(overrides)
+    return resolve_subject_mask_quality_component_verdicts(case["root"], RUN, **kwargs)
+
+
+def test_component_record_v2_seals_the_judged_column(body_v2_run: dict[str, Any]) -> None:
+    record = _build_v2(body_v2_run)
+    group = zarr.open_group(str(body_v2_run["group_path"]), mode="r", use_consolidated=False)
+    valid = np.asarray(group["observation_metric_valid"][...], dtype=bool)
+    usable = np.asarray(group["proposed_component_usable"][...], dtype=bool)
+    manifest = dict(group.attrs["run_manifest"])
+    declaration = manifest["payload"]["logical_content"]["document"]["arrays"][
+        "observation_metric_valid"
+    ]
+    metric_ids = [
+        metric["metric_id"]
+        for metric in manifest["payload"]["logical_schema"]["profile"]["observation_metrics"]
+    ]
+    assert metric_ids.index(JUDGED_ID) == 9
+    assert (record["profile_id"], record["profile_version"], record["policy_digest"]) == (
+        BODY_ID,
+        2,
+        BODY_V2_DIGEST,
+    )
+    assert record["judged_column"] == {
+        "array": "observation_metric_valid",
+        "metric_id": JUDGED_ID,
+        "metric_version": 1,
+        "column": 9,
+        "shape": [4],
+        "dtype": "bool",
+        "digest_algorithm": "sha256_c_contiguous_bytes_v1",
+        "sha256": _sha256(valid[:, 9]),
+        "array_declaration": {
+            "shape": [4, 10],
+            "dtype": "bool",
+            "digest_algorithm": "sha256_c_contiguous_bytes_v1",
+            "sha256": declaration["sha256"],
+        },
+        "judged_row_count": 3,
+    }
+    assert declaration["sha256"] == _sha256(valid)
+    assert valid[:, 9].tolist() == [True, True, True, False]
+    assert usable[:, 0].tolist() == [True, False, True, True]
+    assert record["component_unusable_row_count"] == 1
+    assert list(record)[-4:] == [
+        "verdict_column",
+        "component_unusable_row_count",
+        "judged_column",
+        "record_sha256",
+    ]
+    assert validate_subject_mask_quality_component_verdict_record(
+        record,
+        component="subject_body",
+        admitted_recipes=BODY_V2_ADMITTED,
+        judged_metric_id=JUDGED_ID,
+    ) == record
+    assert validate_live_subject_mask_quality_component_verdict_record(
+        body_v2_run["root"], record, admitted_recipes=BODY_V2_ADMITTED, judged_metric_id=JUDGED_ID
+    ) == record
+    live = _resolve_v2(body_v2_run, record)
+    sealed = _resolve_v2(body_v2_run, record, validate_live=False)
+    for reader in (live, sealed):
+        assert reader.record == record
+        assert reader.judged_metric_id == JUDGED_ID
+        # Three states per row: unusable (judged, not usable), not judged,
+        # usable.
+        assert reader.usable(0, 4).tolist() == [True, False, True, True]
+        assert reader.judged(0, 4).tolist() == [True, True, True, False]
+        assert reader.judged(2, 4).tolist() == [True, False]
+        assert reader.judged(0, 4).dtype == np.dtype(bool)
+        reader.require_verdict_column_digest()
+        reader.require_judged_column_digest()
+        with pytest.raises(ValueError, match="out of bounds"):
+            reader.judged(0, 5)
+    # The eye verdict record of the same run is the eye gate's, unchanged.
+    eye = build_subject_mask_quality_eye_verdict_record(
+        body_v2_run["root"], RUN, quality_store=body_v2_run["store"]
+    )
+    assert eye["schema_version"] == 2 and eye["profile_version"] == 2
+
+
+def test_component_record_v2_without_a_judged_metric(body_v2_run: dict[str, Any]) -> None:
+    record = _build_v2(body_v2_run, judged_metric_id=None)
+    assert record["schema_version"] == 2 and record["judged_column"] is None
+    reader = _resolve_v2(body_v2_run, record, judged_metric_id=None, validate_live=False)
+    assert reader.judged_metric_id is None
+    assert reader.usable(0, 4).tolist() == [True, False, True, True]
+    with pytest.raises(ValueError, match="seals no judged column"):
+        reader.judged(0, 4)
+    with pytest.raises(ValueError, match="seals no judged column"):
+        reader.require_judged_column_digest()
+    # Default resolve (no keyword) asks for no judged column.
+    assert resolve_subject_mask_quality_component_verdicts(
+        body_v2_run["root"],
+        RUN,
+        component="subject_body",
+        admitted_recipes=BODY_V2_ADMITTED,
+        sealed_record=record,
+        quality_store=body_v2_run["store"],
+    ).record == record
+
+
+def test_component_record_v2_refusals(body_v2_run: dict[str, Any]) -> None:
+    # A metric the run does not declare.
+    with pytest.raises(ValueError, match="declares no observation metric 'no_such_metric'"):
+        _build_v2(body_v2_run, judged_metric_id="no_such_metric")
+    for bad in ("", " x", 9, b"x"):
+        with pytest.raises(ValueError, match="judged_metric_id"):
+            _build_v2(body_v2_run, judged_metric_id=bad)
+
+    record = _build_v2(body_v2_run)
+    other = _build_v2(body_v2_run, judged_metric_id=MAX_ID)
+    assert other["judged_column"]["column"] == 8
+    plain = _build_v2(body_v2_run, judged_metric_id=None)
+    # A record for another metric than the caller asks for (both modes).
+    for sealed_record, asked in (
+        (other, JUDGED_ID),
+        (record, MAX_ID),
+        (record, None),
+        (plain, JUDGED_ID),
+    ):
+        with pytest.raises(ValueError, match="seals judged metric"):
+            validate_subject_mask_quality_component_verdict_record(
+                sealed_record, judged_metric_id=asked
+            )
+        with pytest.raises(ValueError, match="seals judged metric"):
+            _resolve_v2(body_v2_run, sealed_record, judged_metric_id=asked, validate_live=False)
+        with pytest.raises(ValueError, match="differs from its sealed|seals judged metric"):
+            _resolve_v2(body_v2_run, sealed_record, judged_metric_id=asked)
+    with pytest.raises(ValueError, match="seals judged metric"):
+        validate_live_subject_mask_quality_component_verdict_record(
+            body_v2_run["root"], record, admitted_recipes=BODY_V2_ADMITTED, judged_metric_id=MAX_ID
+        )
+
+    # Tampered judged column: caught by the self-digest, and when re-digested
+    # by the grammar or the stored column's digest.
+    moved = dict(record, judged_column={**record["judged_column"], "column": 8})
+    with pytest.raises(ValueError, match="tampered"):
+        validate_subject_mask_quality_component_verdict_record(moved)
+    reader = _resolve_v2(body_v2_run, _redigest(moved), validate_live=False)
+    with pytest.raises(ValueError, match="judged column .* differs from its sealed digest"):
+        reader.require_judged_column_digest()
+    with pytest.raises(ValueError, match="differs from its sealed component-verdict record"):
+        _resolve_v2(body_v2_run, _redigest(moved))
+    for key, value in (
+        ("array", "observation_metric_values"),
+        ("dtype", "float32"),
+        ("shape", [5]),
+        ("column", 10),
+        ("judged_row_count", 5),
+        ("sha256", "x" * 64),
+        ("metric_version", 0),
+    ):
+        bad = _redigest(dict(record, judged_column={**record["judged_column"], key: value}))
+        with pytest.raises(ValueError, match="judged column is not exact"):
+            validate_subject_mask_quality_component_verdict_record(bad)
+    missing = dict(record["judged_column"])
+    del missing["array_declaration"]
+    with pytest.raises(ValueError, match="judged column is not exact"):
+        validate_subject_mask_quality_component_verdict_record(
+            _redigest(dict(record, judged_column=missing))
+        )
+    # A record without the judged_column field (the version 1 field set) and a
+    # re-digested version 1 record are refused.
+    v1_fields = {key: value for key, value in record.items() if key != "judged_column"}
+    with pytest.raises(ValueError, match="fields are not exact"):
+        validate_subject_mask_quality_component_verdict_record(_redigest(v1_fields))
+    v1_shaped = _redigest({**{k: v for k, v in plain.items() if k != "judged_column"}, "schema_version": 1})
+    with pytest.raises(ValueError, match="fields are not exact"):
+        validate_subject_mask_quality_component_verdict_record(v1_shaped)
+    version_1 = _redigest(dict(plain, schema_version=1))
+    with pytest.raises(ValueError, match="unsupported, stale or tampered"):
+        validate_subject_mask_quality_component_verdict_record(version_1)
+    with pytest.raises(ValueError, match="unsupported, stale or tampered"):
+        _resolve_v2(body_v2_run, version_1, judged_metric_id=None, validate_live=False)
+
+
+def test_component_record_v2_refuses_a_tampered_judged_column(
+    body_v2_run: dict[str, Any],
+) -> None:
+    record = _build_v2(body_v2_run)
+    group = zarr.open_group(str(body_v2_run["group_path"]), mode="r+", use_consolidated=False)
+    valid = np.asarray(group["observation_metric_valid"][...], dtype=bool)
+    values = np.asarray(group["observation_metric_values"][...])
+    valid[3, 9] = True  # the not-judged row relabelled judged
+    values[3, 9] = np.float32(1.0)
+    group["observation_metric_valid"][...] = valid
+    group["observation_metric_values"][...] = values
+
+    reader = _resolve_v2(body_v2_run, record, validate_live=False)
+    reader.require_verdict_column_digest()  # the body verdicts are untouched
+    assert reader.judged(0, 4).tolist() == [True, True, True, True]
+    with pytest.raises(ValueError, match="judged column .* differs from its sealed digest"):
+        reader.require_judged_column_digest()
+    with pytest.raises(ValueError, match="fails publication validation"):
+        _resolve_v2(body_v2_run, record)
+    with pytest.raises(ValueError, match="fails publication validation"):
+        _build_v2(body_v2_run)
+
+
+def test_component_record_v2_refuses_a_metric_of_another_recipe(body_run: dict[str, Any]) -> None:
+    """The body-containment version 1 run declares no judged-count metric."""
+
+    with pytest.raises(ValueError, match="declares no observation metric"):
+        _build(body_run, judged_metric_id=JUDGED_ID)
+    # Its own metric 8 can be sealed (the module applies no recipe policy).
+    record = _build(body_run, judged_metric_id=MAX_ID)
+    assert record["judged_column"]["column"] == 8
+    assert record["judged_column"]["array_declaration"]["shape"] == [4, 9]

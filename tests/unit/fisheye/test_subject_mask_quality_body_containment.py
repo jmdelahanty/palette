@@ -503,8 +503,11 @@ def test_flag_bit_is_disjoint_across_registered_recipes() -> None:
     assert all(len(names) == 1 for names in owners.values()), owners
     assert owners[FLAG] == {"present_organ_mostly_outside_subject_body"}
     assert FLAG == 16384
+    # Both versions of the body-containment recipe carry the bit (same name).
     others = [
-        recipe for recipe in SUBJECT_MASK_QUALITY_RECIPES.values() if recipe is not BODY_RECIPE
+        recipe
+        for recipe in SUBJECT_MASK_QUALITY_RECIPES.values()
+        if recipe.profile_id != BODY_ID
     ]
     for recipe in others:
         assert FLAG not in recipe.profile(recipe.default_policy()).observation_flag_map
@@ -554,8 +557,9 @@ def test_registry_round_trip_and_default_unchanged() -> None:
     assert selected_subject_mask_quality_recipe_name(BODY_ID) == BODY_ID
     assert subject_mask_quality_recipe_names() == (DEFAULT_ID, BODY_ID, CONN_ID, RAW_ID)
     assert SUBJECT_MASK_QUALITY_DEFAULT_RECIPE_KEY == (DEFAULT_ID, 1)
+    # Version 2 is registered too (test_subject_mask_quality_body_containment_v2).
     with pytest.raises(ValueError, match="No subject-mask quality recipe"):
-        resolve_subject_mask_quality_recipe(BODY_ID, 2)
+        resolve_subject_mask_quality_recipe(BODY_ID, 3)
     with pytest.raises(ValueError, match="does not belong"):
         recipe.profile(SubjectV1LrEyePairConnectivityQualityPolicy())
 
