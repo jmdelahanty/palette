@@ -555,6 +555,16 @@ def resolve_mask_seed_validity(
     * ``refused``: a seed-derived run without usable validity. Export refuses
       it; none of its rows may be read as labels.
 
+    Whether a run is from a seed is what was *written* on it (the seed rule).
+    Separately, rows whose crop pixels have no named format are not labels,
+    for a seeded run and a never-seeded run alike
+    (``rows_excluded_for_unnamed_crop_pixels``): a never-seeded run with such
+    rows stays ``not_from_a_seed``, and for any run with such rows
+    ``mask_seed_validity_reason`` says how many and which (for a seeded run
+    ``mask_seed_label_rows`` already leaves them out). The catalogue has no
+    column of its own for this; the reason column, otherwise filled only for
+    ``refused`` and ``error``, carries it.
+
     ``runs`` are ``scan_runs`` rows of the mask families.
     """
 
@@ -563,9 +573,10 @@ def resolve_mask_seed_validity(
 
     keys = [str(row["run_path"]) for row in runs]
     try:
+        import numpy as np
         import zarr
 
-        from fisheye.shared.subject_mask_seed_validity import SeedValidityError, training_row_validity
+        from fisheye.shared.subject_mask_seed_validity import SeedValidityError, training_row_validity_detail
 
         root = zarr.open_group(str(zarr_path), mode="r", use_consolidated=False)
     except Exception as exc:  # recorded per run, never repaired
@@ -575,7 +586,7 @@ def resolve_mask_seed_validity(
         key = str(row["run_path"])
         labels = [str(name) for name in row.get("mask_labels") or []]
         try:
-            valid = training_row_validity(
+            detail = training_row_validity_detail(
                 root[key], stage_group=str(row["family"]), mask_labels=labels,
                 rows=int(row["n_rows"] or 0), label=key,
             )
@@ -585,13 +596,25 @@ def resolve_mask_seed_validity(
         except Exception as exc:
             out[key] = failed("error", exc)
             continue
-        if valid is None:
+        # From a seed or not is what was written on the run; the rows its crop run
+        # excludes for unnamed pixels are said beside it, whichever it is.
+        if detail.written is None:
             out[key] = {"mask_seed_validity_status": "not_from_a_seed"}
         else:
+            valid = detail.valid
             out[key] = {
                 "mask_seed_validity_status": "from_a_seed",
                 "mask_seed_label_rows": {name: int(valid[:, index].sum()) for index, name in enumerate(labels)},
             }
+        exclusion = detail.exclusion
+        if exclusion.excluded_row_count:
+            excluded = [int(index) for index in np.flatnonzero(exclusion.excluded_rows)]
+            reasons = ", ".join(f"{name}: {count}" for name, count in sorted(exclusion.excluded_row_reasons.items()))
+            out[key]["mask_seed_validity_reason"] = (
+                f"rows_excluded_for_unnamed_crop_pixels: {len(excluded)} of {int(exclusion.excluded_rows.shape[0])} "
+                f"rows {excluded[:20]}{' ...' if len(excluded) > 20 else ''} are not labels: their crop pixels "
+                f"have no named format (crop run {exclusion.crop_run}, rule {exclusion.crop_rule}; {reasons})"
+            )[:300]
     return out
 
 

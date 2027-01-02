@@ -342,3 +342,81 @@ def check_split_by_recording(
                 f"source index gives {expected_counts!r}."
             )
     return errors
+
+
+# ``training_export`` key of a merged export that left rows of a source out
+# because their crop pixels have no named format (maintainer decision
+# 2026-12-24: unnamed rows stay out of merged training exports until their
+# pixels have a named format): one entry per such source
+# (:func:`rows_left_out_record`).  Absent when no source had such a row.
+ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY = "rows_left_out_for_unnamed_pixels"
+
+
+# ``training_export`` key of a merged export with a source whose crop run the
+# crop pixel reader refused (``crop_consumer.CropRunDeclaredStateRefusal``) and
+# that cannot be named by row: it can hold no row without a named pixel
+# format, and nothing was left out for that source (a refused crop run that
+# can be named by row stops the export).  One entry per such source
+# (:func:`crop_pixel_naming_not_judged_record`).  Absent when there is none.
+CROP_PIXEL_NAMING_NOT_JUDGED_KEY = "sources_whose_crop_pixel_naming_could_not_be_judged"
+
+
+def crop_pixel_naming_not_judged_record(
+    *, source_index: int, source_crop_run: str, rule: str, reason: str
+) -> Dict[str, Any]:
+    """One source's entry of ``training_export[CROP_PIXEL_NAMING_NOT_JUDGED_KEY]``.
+
+    ``rule`` is the rule that could not be applied
+    (``crop_run_rows_excluded_for_unnamed_pixels``'s) and ``reason`` the
+    reader's refusal, word for word.  Every row of the source the export
+    would otherwise write is written.
+    """
+
+    return {
+        "source_index": int(source_index),
+        "source_crop_run": str(source_crop_run),
+        "rule": str(rule),
+        "outcome": "not_judged_every_row_exported",
+        "reason": str(reason),
+    }
+
+
+def rows_left_out_record(
+    *,
+    source_index: int,
+    source_crop_run: str,
+    rule: str,
+    excluded_rows: Any,
+    excluded_row_reasons: Mapping[str, int],
+    left_out_rows: Sequence[int],
+) -> Dict[str, Any]:
+    """One source's entry of ``training_export[ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY]``.
+
+    ``rule``, ``excluded_rows`` (one bool per stored row of the crop run) and
+    ``excluded_row_reasons`` are ``crop_run_rows_excluded_for_unnamed_pixels``'s.
+    The entry lists the stored rows the rule excludes (``excluded_rows``), their
+    count and the count by reason, and those of them this export would
+    otherwise have written (``left_out_rows``): all of them when the export
+    takes every row of the run, only the ones its row gate selected otherwise.
+    Row numbers are stored row indices of the crop run, sorted.
+    """
+
+    excluded = np.asarray(excluded_rows, dtype=np.bool_).reshape(-1)
+    rows = [int(row) for row in np.flatnonzero(excluded)]
+    left_out = sorted(int(row) for row in left_out_rows)
+    if not rows or not set(left_out) <= set(rows) or len(set(left_out)) != len(left_out):
+        raise ValueError("rows left out of an export for their pixels must be distinct rows the rule excludes.")
+    reasons = {str(reason): int(count) for reason, count in sorted(excluded_row_reasons.items())}
+    if sum(reasons.values()) != len(rows):
+        raise ValueError("the reasons of the rows excluded for their pixels must account for every such row.")
+    return {
+        "source_index": int(source_index),
+        "source_crop_run": str(source_crop_run),
+        "rule": str(rule),
+        "crop_row_count": int(excluded.shape[0]),
+        "excluded_row_count": len(rows),
+        "excluded_row_reasons": reasons,
+        "excluded_rows": rows,
+        "left_out_row_count": len(left_out),
+        "left_out_rows": left_out,
+    }

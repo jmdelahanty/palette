@@ -822,7 +822,8 @@ def test_a_real_resolver_refusal_of_an_undeclared_provider_run_is_not_a_dataset_
     assert rows["nov"]["roi_pixel_contract_name"] == ORANGE_MONO_PYNVVC_LUMA_CONTRACT_NAME
     assert rows["nov"]["roi_pixel_contract_json"] == CANONICAL_JSON
     assert any(
-        "'provider_refused'" in record.getMessage() and "ValueError" in record.getMessage()
+        "'provider_refused'" in record.getMessage()
+        and "CropRunDeclaredStateRefusal" in record.getMessage()
         for record in caplog.records
     )
 

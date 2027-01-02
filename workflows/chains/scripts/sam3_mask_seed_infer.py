@@ -65,6 +65,16 @@ PROMPT_RECIPES: dict[str, tuple[tuple[str, str], ...]] = {
         ("eye", "eye"),
         ("swim_bladder", "swim bladder"),
     ),
+    # The same prompts as sam3_text_prompts_v1; the difference (both eyes in
+    # one channel, rostral and caudal swim bladder chambers) is in Palette's
+    # seed step. This script keeps every detection above the threshold, with
+    # no limit on the number per prompt, so two swim bladder instances on a
+    # crop both reach the intermediate.
+    "sam3_text_prompts_eyes_rostral_caudal_v1": (
+        ("fish", "fish"),
+        ("eye", "eye"),
+        ("swim_bladder", "swim bladder"),
+    ),
 }
 SCORE_RULE = "score_greater_than_threshold"
 ARRAY_SUFFIXES = ("row", "score", "mask_packed", "prob", "empty_dropped")

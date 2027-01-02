@@ -701,6 +701,13 @@
       return `Saved ROI ${savedRoiIdx}.` + mutationStatusSuffix(response);
     }
 
+    // The server's sentence for a row it saved as not usable for training
+    // (``result.not_usable_notice.message``); empty when the save carries none.
+    function notUsableNotice(response) {
+      const message = response?.result?.not_usable_notice?.message;
+      return typeof message === "string" ? message.trim() : "";
+    }
+
     async function save(advance) {
       if (!beginForeground()) return;
       const captured = captureLocalState();
@@ -733,7 +740,12 @@
         // The row on screen is clean when it still holds exactly what was saved
         // (a reload after Save already set the baseline itself).
         if (editStateJson() === sentPointsJson) savedPointsJson = sentPointsJson;
-        setStatus(saveStatusText(result, result.result?.roi_idx ?? savedRoiIdx, saveMode));
+        // Shown with the saved row's own status, which stays up after Save + Next.
+        const notice = notUsableNotice(result);
+        setStatus(
+          saveStatusText(result, result.result?.roi_idx ?? savedRoiIdx, saveMode) + (notice ? " " + notice : ""),
+          Boolean(notice)
+        );
       } catch (error) {
         showOperatorSupport(error, "session_request_failed");
       } finally {

@@ -20,7 +20,10 @@ from fisheye.shared.mask_store import DENSE_MASK_ENCODING_V1, MaskStore, open_ma
 from fisheye.shared.subject_mask_chunks import refined_subject_mask_storage_chunks
 from fisheye.shared.subject_mask_seed_validity import (
     SeedValidityError,
+    UnnamedCropRowExclusion,
     refuse_marked_nonempty_masks,
+    exclude_rows_without_named_crop_pixels,
+    rows_excluded_for_unnamed_crop_pixels,
     training_row_validity,
     validity_export_rule,
 )
@@ -29,15 +32,19 @@ from fisheye.shared.subject_mask_seed_validity import (
 # own target_valid_channels is true.
 SOURCE_TARGET_VALID_RULE = "supervised_only_where_source_target_valid_channels"
 from fisheye.shared.training_zarr_helpers import (
+    CROP_PIXEL_NAMING_NOT_JUDGED_KEY,
     RECORDING_RULE,
+    ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY,
     SPLIT_STRATEGY_BY_RECORDING,
     SPLIT_STRATEGY_CHOICES,
     SPLIT_STRATEGY_GLOBAL_RANDOM,
     json_dict as _json_dict,
     json_list as _json_list,
+    crop_pixel_naming_not_judged_record,
     make_split_indices as _make_split_indices,
     recording_of_store,
     resolve_source_dataset_id as _resolve_source_dataset_id,
+    rows_left_out_record,
     split_by_recording,
     write_string_array as _write_string_array,
 )
@@ -415,6 +422,56 @@ class SubjectResolvedSource:
     # Whether the approval gate ran, and the review states at that time.
     approval_gate_applied: bool = False
     component_review_states: Optional[Dict[str, str]] = None
+    # The stored rows exported, in order, when rows are left out because their
+    # crop pixels have no named format (``rows_left_out``); None means every
+    # stored row. ``row_count`` and the per-row arrays above then hold the
+    # exported rows only; the mask store and the crop arrays still hold every
+    # stored row.
+    source_rows: Optional[np.ndarray] = None
+    # The exclusion those rows come from; None when no row is left out.
+    rows_left_out: Optional[UnnamedCropRowExclusion] = None
+    # Set when the crop pixel reader refused a crop run that cannot be named by
+    # row: it can have no row without a named format, its naming is "not judged"
+    # and every row is exported. The exclusion, whose ``not_judged_reason`` is the
+    # reader's text. None otherwise.
+    pixel_naming_not_judged: Optional[UnnamedCropRowExclusion] = None
+
+
+def _exported_rows(source: Any) -> List[int]:
+    """The stored rows of a source that are exported, in export order."""
+
+    if source.source_rows is None:
+        return list(range(int(source.row_count)))
+    return [int(row) for row in source.source_rows]
+
+
+def _rows_left_after_exclusion(
+    exclusion: UnnamedCropRowExclusion, *, rows: int, label: str
+) -> Optional[np.ndarray]:
+    """The stored rows a source exports once ``exclusion``'s rows are left out; None when it leaves none out.
+
+    The export pairs mask row ``i`` with crop row ``i``, so the rows the
+    exclusion names for the mask run must be the crop run's own excluded
+    rows. A run whose ``source_crop_row_ids`` pair its rows otherwise is
+    refused when its crop run excludes rows: the pixels written for a row
+    would not be the ones the exclusion judged.
+    """
+
+    if not exclusion.resolved:
+        raise ValueError(
+            f"{label}: the rows without named crop pixels cannot be told ({exclusion.not_resolved_reason})."
+        )
+    if not int(exclusion.excluded_row_count):
+        return None
+    excluded = np.asarray(exclusion.excluded_rows, dtype=np.bool_)
+    by_crop_row = exclusion.crop_excluded_rows
+    if excluded.shape != (int(rows),) or by_crop_row is None or not np.array_equal(excluded, by_crop_row):
+        raise ValueError(
+            f"{label}: its crop run {exclusion.crop_run!r} leaves rows out because their pixels have no named "
+            "format, and the run's rows are not that crop run's rows in order (source_crop_row_ids), so the "
+            "rows to leave out of the export cannot be matched to the crop images it copies."
+        )
+    return np.flatnonzero(~excluded).astype(np.int64)
 
 
 def _resolve_source_spec(
@@ -433,6 +490,12 @@ def _resolve_source_spec(
     ``training_export.source_run_digests``: every array read here, as stored;
     every path looked for and not found; every attribute that decides what is
     exported. It adds no read of array data and changes no result.
+
+    Rows whose crop pixels have no named format, in a crop run that names its
+    rows one by one, are left out (maintainer decision 2026-12-24): the
+    result's ``row_count`` and per-row arrays hold the exported rows,
+    ``source_rows`` says which stored rows they are, and ``rows_left_out``
+    is the exclusion. A source without such a row resolves as before.
     """
 
     source_path = Path(spec.source_zarr).expanduser().resolve()
@@ -488,14 +551,28 @@ def _resolve_source_spec(
         )
     projection_mode = _projection_mode(source_schema_id, target_schema_id)
     try:
-        row_valid = training_row_validity(
+        written_valid = training_row_validity(
             subject_group,
             stage_group=stage_group,
             mask_labels=source_labels,
             rows=int(mask_store.n_rows),
             label=f"{source_path.name}: {stage_group}/{subject_run}",
             reads=reads.view(prefix=run_path) if reads is not None else None,
+            exclude_unnamed_crop_rows=False,  # applied on the next line
         )
+        # Rows that the crop run whose pixels are exported excludes for unnamed pixels
+        # are never supervised: here they are left out of the export altogether
+        # (below), so the rows that remain keep the validity that was written.
+        # What the exclusion reads of the crop run decides which label rows and
+        # which image rows are exported: it is noted in both parts.
+        row_validity = exclude_rows_without_named_crop_pixels(
+            written_valid, subject_group, stage_group=stage_group, mask_labels=source_labels,
+            rows=int(mask_store.n_rows), label=f"{source_path.name}: {stage_group}/{subject_run}",
+            reads=reads.view(prefix=run_path) if reads is not None else None,
+            store_reads=reads.view(parts=BOTH_PARTS) if reads is not None else None,
+            crop_group=crop_group, crop_run=crop_run,
+        )
+        row_valid = row_validity.written
         # A marked cell with pixels is neither a part nor an absent: refused, seeded or not.
         # The marks are noted here for every refined source, with or without seed
         # validity; the masks of marked cells it reads are read again by the copy,
@@ -508,6 +585,9 @@ def _resolve_source_spec(
         )
     except SeedValidityError as exc:
         raise ValueError(str(exc)) from exc
+    # The rule of the rows exported. The rows the crop run excludes are not among
+    # them, so the rule carries no exclusion: that is recorded once, per source,
+    # in training_export[ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY].
     seed_rule = validity_export_rule(marked_absent)
     row_valid_rule = seed_rule if row_valid is not None else None
     has_target_valid = "target_valid_channels" in subject_group
@@ -569,6 +649,20 @@ def _resolve_source_spec(
     if reads is not None:
         note_dataset_id_lookup(reads, root)
     input_format = _infer_input_format(roi_images, requested_input_format)
+    row_count = int(mask_store.n_rows)
+    source_rows = _rows_left_after_exclusion(
+        row_validity.exclusion, rows=row_count, label=f"{source_path.name}: {stage_group}/{subject_run}"
+    )
+    if source_rows is not None:
+        row_count = int(source_rows.shape[0])
+        frame_indices = frame_indices[source_rows]
+        detection_source = detection_source[source_rows]
+        source_refined_row_ids = np.asarray(source_refined_row_ids)[source_rows]
+        source_detect_row_index = np.asarray(source_detect_row_index)[source_rows]
+        if row_valid is not None:
+            row_valid = np.asarray(row_valid)[source_rows]
+        if marked_absent is not None:
+            marked_absent = np.asarray(marked_absent)[source_rows]
     return SubjectResolvedSource(
         source_zarr=source_path,
         dataset_id=dataset_id,
@@ -590,7 +684,7 @@ def _resolve_source_spec(
         mask_shape_hw=mask_store.shape_hw,
         mask_store_encoding=str(mask_store.encoding),
         mask_store_surface=str(mask_store.storage_surface),
-        row_count=int(mask_store.n_rows),
+        row_count=row_count,
         input_format=input_format,
         row_valid=row_valid,
         row_valid_rule=row_valid_rule,
@@ -599,6 +693,11 @@ def _resolve_source_spec(
         approval_gate_applied=bool(approval_gate_applied),
         component_review_states=(
             component_review_states(subject_group, source_labels) if reads is not None else None
+        ),
+        source_rows=source_rows,
+        rows_left_out=row_validity.exclusion if source_rows is not None else None,
+        pixel_naming_not_judged=(
+            row_validity.exclusion if row_validity.exclusion.not_judged_reason is not None else None
         ),
     )
 
@@ -945,7 +1044,9 @@ def _require_selection_rows_align(source: SubjectResolvedSource) -> None:
 
     The export pairs mask row ``i`` with crop row ``i``; the selection digest
     hashes the crop images at the run's ``source_crop_row_ids``. They agree
-    only when those ids are ``0..N-1`` and the frame indices match.
+    only when those ids are ``0..N-1`` and the frame indices match. Rows left
+    out for their crop pixels are outside the selection and outside the
+    export alike, so the same holds of the rows that remain.
     """
 
     root = zarr.open_group(str(source.source_zarr), mode="r", use_consolidated=False)
@@ -964,13 +1065,15 @@ def _require_selection_rows_align(source: SubjectResolvedSource) -> None:
     if reads is not None:
         reads.note_array(f"{run_path}/source_crop_row_ids", stored_crop_rows)
     crop_rows = np.asarray(stored_crop_rows, dtype=np.int64).reshape(-1)
-    if not np.array_equal(crop_rows, np.arange(int(source.row_count), dtype=np.int64)):
+    if not np.array_equal(crop_rows, np.arange(int(source.mask_store.n_rows), dtype=np.int64)):
         raise ValueError(f"{label}: source_crop_row_ids are not 0..N-1, so exported rows are not the crop rows "
                          "the selection digest covers.")
     stored_frames = np.asarray(group["frame_indices"][:])
     if reads is not None:
         reads.note_array(f"{run_path}/frame_indices", stored_frames)
     frames = np.asarray(stored_frames, dtype=np.int64).reshape(-1)
+    if source.source_rows is not None and frames.shape[0] == int(source.mask_store.n_rows):
+        frames = frames[source.source_rows]
     if not np.array_equal(frames, np.asarray(source.frame_indices, dtype=np.int64).reshape(-1)):
         raise ValueError(f"{label}: frame_indices differ from its crop run's.")
 
@@ -983,6 +1086,9 @@ class _SelectionSource:
     dataset_id: str
     subject_run: str
     row_count: int
+    # As in SubjectResolvedSource: the stored rows in the selection when rows
+    # are left out for their crop pixels (``row_count`` counts these); else None.
+    source_rows: Optional[np.ndarray] = None
 
 
 def _registered_source_ids(source_specs: Sequence[SubjectMergeSourceSpec], registry_path: Path) -> List[str]:
@@ -1020,9 +1126,12 @@ def _selection_sources_before_reading(
 ) -> List[_SelectionSource]:
     """Name, dataset id and row count of each source: the first thing a recorded export reads.
 
-    Only the run name, its dense ``masks_roi`` shape, its ``source_crop_run``
-    and the dataset id are read, so the first digest is taken before
-    approval, channel availability, seed validity or edits are read.
+    Only the run name, its dense ``masks_roi`` shape, its ``source_crop_run``,
+    the dataset id and what says which rows are left out for their crop
+    pixels (the crop run's pixel evidence; the run's ``mask_labels`` and
+    ``source_crop_row_ids``) are read, so the first digest is taken before
+    approval, channel availability, seed validity or edits are read. Rows
+    left out for their crop pixels are outside the selection.
     """
 
     registered = _registered_source_ids(source_specs, registry_path) if registry_path is not None else None
@@ -1034,10 +1143,23 @@ def _selection_sources_before_reading(
         run, group = _resolve_source_run(root, stage_group=stage_group, run_name=spec.subject_run)
         if "masks_roi" not in group:
             raise ValueError(f"{path.name}: {stage_group}/{run} has no dense masks_roi; its selection cannot be recorded.")
-        own_crop_run = _resolve_crop_run(root, requested=None, source_group=group)[0]
+        own_crop_run, own_crop_group = _resolve_crop_run(root, requested=None, source_group=group)
         if _as_text(spec.crop_run) is not None and _as_text(spec.crop_run) != own_crop_run:
             raise ValueError(f"{path.name}: --crop-run {spec.crop_run!r} is not the run's own crop run "
                              f"{own_crop_run!r}, which the selection digest covers.")
+        row_count = int(group["masks_roi"].shape[0])
+        try:
+            exclusion = rows_excluded_for_unnamed_crop_pixels(
+                group, stage_group=stage_group, mask_labels=_normalize_mask_labels(group.attrs.get("mask_labels")),
+                rows=row_count, label=f"{path.name}: {stage_group}/{run}",
+                crop_group=own_crop_group, crop_run=own_crop_run,
+            )
+        except SeedValidityError as exc:
+            raise ValueError(str(exc)) from exc
+        source_rows = _rows_left_after_exclusion(
+            exclusion, rows=row_count, label=f"{path.name}: {stage_group}/{run}")
+        if source_rows is not None:
+            row_count = int(source_rows.shape[0])
         if registered is None and _as_text(root.attrs.get("dataset_id")) is None:
             # The fallback id (the bare session id) is not the registered one, and the
             # mismatch would show only at registration, after training.
@@ -1050,7 +1172,8 @@ def _selection_sources_before_reading(
             dataset_id=(registered[position] if registered is not None
                         else _resolve_source_dataset_id(source_root=root, source_path=path, registry_path=None)),
             subject_run=str(run),
-            row_count=int(group["masks_roi"].shape[0]),
+            row_count=row_count,
+            source_rows=source_rows,
         ))
     return sources
 
@@ -1061,7 +1184,13 @@ def _source_selections(
     target_schema_id: str,
     split_indices: Mapping[str, np.ndarray],
 ) -> List[Dict[str, Any]]:
-    """One ``palette.training_selection_sha256.v2`` record per source: every row, with its splits."""
+    """One ``palette.training_selection_sha256.v2`` record per source: every exported row, with its splits.
+
+    The selection is the rows the export writes. Rows left out for their crop
+    pixels are not in it: the digest's splits must cover its rows, and a row
+    that is not exported is in no split. A source with no row left to export
+    has no selection, and the digest refuses it.
+    """
 
     from fisheye.shared.training_selection_digest import training_selection_digest
 
@@ -1069,16 +1198,17 @@ def _source_selections(
     offset = 0
     for source in sources:
         count = int(source.row_count)
+        stored_rows = _exported_rows(source)
         local: Dict[str, List[int]] = {}
         for name in ("train", "val", "test"):
             rows = np.asarray(split_indices[name], dtype=np.int64)
-            members = sorted(int(row) - offset for row in rows if offset <= int(row) < offset + count)
+            members = sorted(stored_rows[int(row) - offset] for row in rows if offset <= int(row) < offset + count)
             if members:
                 local[name] = members
         digest = training_selection_digest(
             source.source_zarr,
             dataset_id=source.dataset_id,
-            runs=[{"refined_run": source.subject_run, "rows": list(range(count)), "splits": local}],
+            runs=[{"refined_run": source.subject_run, "rows": stored_rows, "splits": local}],
             target_label_schema_id=target_schema_id,
         )
         selections.append({"dataset_id": source.dataset_id, "store_path": str(source.source_zarr), **digest})
@@ -1308,7 +1438,8 @@ def export_merged_subject_mask_training_zarr_from_sources(
     if selection_sources is not None:
         resolved = [(s.source_zarr, s.dataset_id, s.subject_run, int(s.row_count)) for s in resolved_sources]
         first = [(s.source_zarr, s.dataset_id, s.subject_run, int(s.row_count)) for s in selection_sources]
-        if resolved != first or target_schema_id != normalized_schema or any(
+        same_rows = all(_exported_rows(a) == _exported_rows(b) for a, b in zip(resolved_sources, selection_sources))
+        if resolved != first or not same_rows or target_schema_id != normalized_schema or any(
                 not np.array_equal(split_indices[name], first_split[index])
                 for index, name in enumerate(("train", "val", "test"))):
             raise ValueError("the sources changed between the first selection digest and reading them; export again.")
@@ -1455,9 +1586,17 @@ def export_merged_subject_mask_training_zarr_from_sources(
     mask_row_chunk = max(1, int(getattr(masks_dest, "chunks", (min(256, total_samples),))[0]))
 
     source_digest_records: List[Dict[str, Any]] = []
+    rows_left_out_records: List[Dict[str, Any]] = []
+    not_judged_records: List[Dict[str, Any]] = []
     for source_idx, source in enumerate(resolved_sources):
         count = int(source.row_count)
         row_slice = slice(offset, offset + count)
+        # The stored rows written, when rows are left out because their crop
+        # pixels have no named format; None when every stored row is written.
+        # Every array is still read and digested whole: the rows left out are
+        # read with the rest and not written.
+        kept = source.source_rows
+        stored_count = int(source.mask_store.n_rows)
         # What the copy reads is digested as it is read, before any projection,
         # for training_export.source_run_digests; nothing is read a second time.
         reads = source.source_reads
@@ -1467,42 +1606,51 @@ def export_merged_subject_mask_training_zarr_from_sources(
         labels_hasher = SourceRowsHasher("labels")
         roi_block = np.asarray(source.roi_images[:])
         images_hasher.add(f"{crop_path}/roi_images", roi_block, rows=ROWS_ALL)
-        roi_dest[row_slice] = roi_block
+        roi_dest[row_slice] = roi_block if kept is None else roi_block[kept]
         del roi_block
         bbox_block = reads.take(f"{crop_path}/bbox_norm_coords", source.bbox_norm_coords[:])
-        bbox_dest[row_slice] = bbox_block
+        bbox_dest[row_slice] = bbox_block if kept is None else bbox_block[kept]
         # A crop run without crop_bbox_norm_coords gives its bbox_norm_coords
         # for both; they are then read once.
-        crop_bbox_dest[row_slice] = (
+        crop_bbox_block = (
             bbox_block
             if source.crop_bbox_norm_coords is source.bbox_norm_coords
             else reads.take(f"{crop_path}/crop_bbox_norm_coords", source.crop_bbox_norm_coords[:])
         )
-        del bbox_block
+        crop_bbox_dest[row_slice] = crop_bbox_block if kept is None else crop_bbox_block[kept]
+        del bbox_block, crop_bbox_block
         frame_indices_dest[row_slice] = np.arange(offset, offset + count, dtype=np.int64)
         detection_source_dest[row_slice] = source.detection_source
         source_dataset_idx_dest[row_slice] = int(source_idx)
         source_frame_idx_dest[row_slice] = source.frame_indices
-        source_roi_idx_dest[row_slice] = np.arange(count, dtype=np.int64)
+        source_roi_idx_dest[row_slice] = np.arange(count, dtype=np.int64) if kept is None else kept
         source_refined_row_ids_dest[row_slice] = source.source_refined_row_ids
         source_detect_row_index_dest[row_slice] = source.source_detect_row_index
 
         labels_hasher.begin(
             f"{run_path}/{source.mask_store_surface}",
             np.uint8,
-            (count, len(source.source_mask_labels), *source.mask_shape_hw),
+            (stored_count, len(source.source_mask_labels), *source.mask_shape_hw),
             rows=ROWS_ALL,
             read=READ_MASK_STORE_DENSE,
         )
-        for start in range(0, count, mask_row_chunk):
-            stop = min(count, start + mask_row_chunk)
-            source_chunk = slice(start, stop)
-            dest_chunk = slice(offset + start, offset + stop)
+        # Rows written so far: the exported-row position of the next row kept.
+        written = 0
+        for chunk_start in range(0, stored_count, mask_row_chunk):
+            chunk_stop = min(stored_count, chunk_start + mask_row_chunk)
             source_masks = np.asarray(
-                source.mask_store.read_dense(rows=source_chunk),
+                source.mask_store.read_dense(rows=slice(chunk_start, chunk_stop)),
                 dtype=np.uint8,
             )
             labels_hasher.update(source_masks)
+            if kept is not None:
+                kept_here = kept[(kept >= chunk_start) & (kept < chunk_stop)] - chunk_start
+                if kept_here.size == 0:
+                    continue
+                source_masks = source_masks[kept_here]
+            start, stop = written, written + int(source_masks.shape[0])
+            written = stop
+            dest_chunk = slice(offset + start, offset + stop)
             projected_masks, projected_valid = _project_masks_and_validity(
                 source_masks,
                 source_schema_id=source.source_schema_id,
@@ -1559,6 +1707,24 @@ def export_merged_subject_mask_training_zarr_from_sources(
                 },
             )
         )
+        if source.pixel_naming_not_judged is not None:
+            not_judged_records.append(crop_pixel_naming_not_judged_record(
+                source_index=source_idx,
+                source_crop_run=str(source.crop_run),
+                rule=str(source.pixel_naming_not_judged.crop_rule),
+                reason=str(source.pixel_naming_not_judged.not_judged_reason),
+            ))
+        if source.rows_left_out is not None:
+            # Every stored row of a mask run is a row of the export, so every excluded row is left out.
+            excluded_rows = np.asarray(source.rows_left_out.crop_excluded_rows, dtype=np.bool_)
+            rows_left_out_records.append(rows_left_out_record(
+                source_index=source_idx,
+                source_crop_run=str(source.crop_run),
+                rule=str(source.rows_left_out.crop_rule),
+                excluded_rows=excluded_rows,
+                excluded_row_reasons=source.rows_left_out.excluded_row_reasons,
+                left_out_rows=np.flatnonzero(excluded_rows),
+            ))
         offset += count
 
     _write_string_array(source_index, "source_dataset_id", source_dataset_ids)
@@ -1703,6 +1869,17 @@ def export_merged_subject_mask_training_zarr_from_sources(
     # Written only when a source carries seed validity, so other exports are unchanged.
     if seeded_sources:
         training_export["seed_validity"] = seeded_sources
+    # Written only when a source left rows out because their crop pixels have no
+    # named format, so other exports are unchanged.
+    if rows_left_out_records:
+        training_export[ROWS_LEFT_OUT_FOR_UNNAMED_PIXELS_KEY] = rows_left_out_records
+    # Written only when the crop pixel reader refused the crop run of a source
+    # that is still exported: a crop run that cannot be named by row, so that it
+    # can hold no full-frame row (one that can is refused, and so is a run from a
+    # v4 seed). Other exports are unchanged. Such a source exports every row, as
+    # before the rule existed.
+    if not_judged_records:
+        training_export[CROP_PIXEL_NAMING_NOT_JUDGED_KEY] = not_judged_records
     # The 2026-12-23 options write their records only when asked for.
     if recording_split is not None:
         training_export.pop("split_seed", None)
@@ -1863,7 +2040,9 @@ def compare_export_with_sources(export_path: Path | str, source_paths: Sequence[
     no ``dataset_id`` attribute resolves to a different id than the registry
     gives it, and the caller has already checked source order and
     registration. ``source_index/source_roi_idx`` must be ``0..N-1`` per
-    source, as the export writes it.
+    source, as the export writes it; for a source whose crop run leaves rows
+    out because their pixels have no named format, it must be the stored
+    rows that remain, in order, and those are the rows compared.
     Returns ``{"equal", "problems", "sources": [{"dataset_id", "equal"}]}``.
     """
 
@@ -1914,20 +2093,32 @@ def compare_export_with_sources(export_path: Path | str, source_paths: Sequence[
         elif not np.array_equal(frames_dest[offset:offset + count], np.asarray(source.frame_indices)):
             problems.append(f"{label}: frame indices differ")
             equal = False
-        elif not np.array_equal(roi_idx_dest[offset:offset + count], np.arange(count, dtype=np.int64)):
+        elif source.source_rows is None and not np.array_equal(
+                roi_idx_dest[offset:offset + count], np.arange(count, dtype=np.int64)):
             problems.append(f"{label}: source_roi_idx is not 0..N-1 for its rows")
+            equal = False
+        elif source.source_rows is not None and not np.array_equal(
+                roi_idx_dest[offset:offset + count], source.source_rows):
+            problems.append(f"{label}: source_roi_idx is not the stored rows that remain once the rows "
+                            "without a named pixel format are left out")
             equal = False
         else:
             for start in range(0, count, 256):
                 stop = min(count, start + 256)
                 dest = slice(offset + start, offset + stop)
+                # The stored rows of this block: a slice, or the rows that remain.
+                stored = slice(start, stop) if source.source_rows is None else source.source_rows[start:stop]
                 masks, valid = _project_masks_and_validity(
-                    np.asarray(source.mask_store.read_dense(rows=slice(start, stop)), dtype=np.uint8),
+                    np.asarray(source.mask_store.read_dense(rows=stored), dtype=np.uint8),
                     source_schema_id=source.source_schema_id, source_available=source.available_channels,
                     target_schema_id=schema,
                     source_row_valid=source.row_valid[start:stop] if source.row_valid is not None else None,
                 )
-                if not np.array_equal(np.asarray(source.roi_images[start:stop]), np.asarray(images_dest[dest])):
+                source_images = (
+                    source.roi_images[stored] if source.source_rows is None
+                    else source.roi_images.get_orthogonal_selection((stored,))
+                )
+                if not np.array_equal(np.asarray(source_images), np.asarray(images_dest[dest])):
                     problems.append(f"{label}: crop images differ from the export's (rows {start}..{stop - 1})")
                     equal = False
                     break
