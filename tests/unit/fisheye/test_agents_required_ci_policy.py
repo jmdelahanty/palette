@@ -44,6 +44,11 @@ def test_required_ci_policy_separates_the_fast_run_from_merge_evidence() -> None
         "For admission into a merge-queue batch branch, the required CI check "
         "for a change is a green `ci-fast` on the pull request's head"
     ) in policy
+    assert (
+        "A pull request that ran in full mode, automatically or with the "
+        "`ci-full` label, is admitted on a green `ci-required` instead, "
+        "because its `ci-fast` is skipped"
+    ) in policy
     assert "Building a batch is not itself merging or integrating into `main`" in policy
     assert "The batch branch is the merge candidate" in policy
     assert "its full green run is the merge evidence for every member" in policy
