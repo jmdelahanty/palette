@@ -17,8 +17,13 @@ below was run read-only against the live registry that day.
 `recording_discovery` answers recipes 1–3 in one row per recording (species,
 dpf, line, fish ids, protocol, assay family and role, video or clip-index
 paths). From schema 86, `recording_processing` and `recording_stage_runs`
-answer "how has this recording been processed" (recipe 6). On an older schema,
-use the recipes below as written.
+answer "how has this recording been processed" (recipe 6). From schema 88,
+`recording_overview` and `recording_discovery` end with `intake_class` and the
+never-null `intake_class_label`, which says which intake route admitted the
+recording (see "Recordings from another intake route" in recipe 6). On an
+older schema, use the recipes below as written; a query that names a column
+the live schema does not have yet fails, so check the version before adding
+one.
 
 ## Rules
 
@@ -255,7 +260,8 @@ SELECT d.recording_name, d.protocol_name, d.assay_role,
 FROM recording_discovery d
 JOIN recording_processing p ON p.recording_id = d.recording_id
 WHERE d.line_strain LIKE 'AB%' AND d.dpf_at_acquisition = 7
-  AND d.assay_family = 'chaser';
+  AND d.assay_family = 'chaser'
+  AND d.intake_class_label <> 'external_unsealed_v1';   -- schema 88+ only; see the end of this recipe
 ```
 
 Reading a stage column:
@@ -283,6 +289,56 @@ FROM recording_stage_runs WHERE recording_name = :name ORDER BY family_path;
 "Which recordings have tail splines" is `p.subject_shape IS NOT NULL`;
 "masks" is `p.refined_subject_masks` or `p.subject_masks`.
 
+### Recordings from another intake route (schema 88+)
+
+`recordings.intake_class` is `'sealed_transfer_v2'`, `'external_unsealed_v1'`,
+or NULL for a recording admitted before the label existed. The views show it
+as `intake_class_label`, which is `'not_recorded'` for NULL.
+
+An `'external_unsealed_v1'` recording was made with another Orange version and
+admitted without the lab's sealed H5. The registry records for it:
+
+- no protocol, rig, arena, canvas or dish geometry; `assay_family` reads
+  `'no_protocol'`;
+- no subject: species, age, line and every other subject field are NULL
+  (`subject_identity_status = 'missing'`), so a species filter never matches
+  it, whatever the animal is;
+- no date: `started_utc`, `started_utc_iso` and `recording_date` are NULL by
+  design, because the epoch of its camera clock is not established. Date
+  filters drop it and date sorts misplace it.
+
+Its video is recorded like a lab recording's: one full video row
+(`full_video_path` is `<recording_path>/cams/Cam<serial>.mp4`,
+`full_video_exists` 1, `full_video_bytes` filled, `full_stream_rows` 1) and no
+crop stream (crop columns NULL or 0). So the path and size in "Answering a
+colleague" work for it unchanged.
+
+It still gets a `recording_processing` row, with `stages_with_complete_run` 0
+and every stage column NULL. **That NULL does not mean work to do.** No lab
+pipeline step is run on such a recording by default, and its pixels are under
+their own contract.
+
+- When the question is "what still needs processing" or "which recordings
+  should this stage run on", keep the
+  `d.intake_class_label <> 'external_unsealed_v1'` line, whatever else you
+  change in the `WHERE`. `recording_processing` and `recording_stage_runs`
+  have no class column, so the join to `recording_discovery` (or
+  `recording_overview`) is what carries it.
+- On schema 86 or 87 the column does not exist and the query fails with
+  `no such column: d.intake_class_label`. Delete that one line there: an
+  external recording cannot be registered before schema 88, so nothing is
+  missed.
+- Filter on `intake_class_label`, not `intake_class`. `intake_class` is NULL
+  on most lab recordings, and `intake_class <> 'external_unsealed_v1'` drops
+  every NULL row.
+- When the question is "what exists", do not leave external recordings out,
+  and do not expect recipes 1–5 to find them: those filter on species, date
+  or protocol. List them with
+  `SELECT recording_name, recording_path, analysis_zarr_path FROM recording_discovery WHERE intake_class_label = 'external_unsealed_v1';`
+  and report them apart from the lab recordings, saying that the registry
+  records no species or date for them.
+- Include one in a processing plan only when Jeremy names it.
+
 ## Answering a colleague
 
 Give:
@@ -292,7 +348,8 @@ Give:
    full video path.
 3. The total video size.
 4. What you excluded or could not decide (controls, unregistered folders,
-   NULL species, missing video rows), as a separate list.
+   NULL species, missing video rows, recordings from another intake route),
+   as a separate list.
 
 Known gaps, for whoever improves this: before schema 85 there is no discovery
 view joining subject, assay and video paths in one row; `query.py` has no `--species`
