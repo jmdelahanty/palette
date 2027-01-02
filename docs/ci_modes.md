@@ -8,7 +8,7 @@ decides which, and prints the reason in its log.
 | When | An ordinary pull request | A merge-queue batch branch, a pull request labelled `ci-full`, a pull request that changes CI or test infrastructure, a manual run |
 | Static checks (generated artifacts, import boundaries, file-size ratchet, zarr open modes, observed metadata literals, contract freshness) | run | run |
 | Package build and collection of the whole test suite | run | run |
-| Tests | the guard tests plus the tests related to the changed files, in 1 to 8 `fast tests (part N)` jobs | all 16 `non-gpu tests (shard N)` jobs |
+| Tests | the guard tests plus the tests related to the changed files, in 1 to 16 `fast tests (part N)` jobs | all 16 `non-gpu tests (shard N)` jobs |
 | `ci-fast` | green when everything above passed | skipped |
 | `ci-required` | **fails on purpose** | green when every job passed |
 | Merge evidence | **no** | yes, on the exact commit it ran on |
@@ -38,16 +38,40 @@ A green `ci-fast` is also what admits a pull request into a batch branch.
 
 ## How long it takes
 
-| | Fast | Full |
-|---|---|---|
-| Measured, guards only (probe #727, docs-only change) | 9.5 min wall; `ci mode` 22 s; 3 parts of about 8 min each | |
-| Measured (#726's own run) | | 35.6 min wall |
-| Estimated from the duration baseline, 22 recent pull requests replayed | median 11.6 min, worst 19.7 min | |
+Measured on GitHub, with a part cap of 8:
 
-The estimates assume no waiting for runners, 142 s of setup per test job and
-part times from `scripts/ci_pytest_duration_baseline.json`. For the docs-only
-case they gave about 10 min against the 9.5 min measured. The guard tests are
-the floor: every fast run pays for them.
+| Run | What changed | Mode | Test jobs | Compute, no runner wait | Actual wall |
+|---|---|---|---|---|---|
+| Probe #727, first | one docs line | fast | 3 parts of about 8 min; `ci mode` 22 s | 9.5 min | 9.5 min |
+| Probe #727 at 3c569283e | a comment in `src/fisheye/shared/mask_geometry.py`, a widely imported module, plus a docs line | fast | 132 related files + 94 guards in 8 parts of 16 to 25 min each; 144 test-minutes (148 estimated) | about 26 min | 67 min: parts waited 119 to 878 s for runners while a full run was queued |
+| #726's own run | CI itself | full | 16 shards | 35.6 min | 35.6 min |
+
+So a fast run is between about 10 minutes (a change few tests depend on) and,
+with 8 parts, about 26 minutes of compute (a change to a widely imported
+module). Actual wall time depends on how long jobs wait for runners, which
+neither mode controls.
+
+After the second probe the part cap was raised from 8 to 16, the number of
+runners a full run uses, so that a large selection still finishes near the
+7-minute target per part. Not yet measured with 16 parts.
+
+Estimated, not measured. Replaying the last 25 merged pull requests (22 fast,
+3 full) against the duration baseline, with 142 s of setup per test job and no
+waiting for runners:
+
+| Part cap | Median | Worst | Job-minutes, median / worst |
+|---|---|---|---|
+| 8 | 11.6 min | 19.7 min | 72 / 157 |
+| 16 | 10.1 min | 11.6 min | 74 / 176 |
+
+These estimates ran low for the large case: the cap-8 estimate for a
+125-test-minute selection was a longest part of 15.7 min, and the measured
+144-test-minute probe had parts of 16 to 25 min. Read the worst-case
+estimates as optimistic. The guard tests are the floor: every fast run pays
+about 13 to 16 test-minutes for them.
+
+A selection whose estimated test time is more than half of the whole suite
+runs in full mode instead.
 
 ## How a change reaches main
 
@@ -96,6 +120,12 @@ changes, it selects:
 - for a changed data or config file: the tests that name it, and the tests of
   the modules that name it;
 - for a changed document: only the tests that name that document.
+
+A bare file name, stem or folder name is used as a search word only while at
+most 20 test files contain it. `README.md`, `environment` or `fisheye` say
+nothing about which tests a file belongs to, so a fixture folder's README is
+related to tests by its path and its folder's name, not by the word
+`README.md`. A file's full path is always a search word.
 
 It always adds the guard tests: the test files listed in
 `tests/ci_guard_tests.txt`, which walk or parse the repository and can
