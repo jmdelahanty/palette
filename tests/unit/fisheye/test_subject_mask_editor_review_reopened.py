@@ -51,13 +51,20 @@ APPLIED = {"applied_checkpoint_count": 2, "edit_revision_before": 4, "edit_revis
 
 def test_apply_reports_a_reopened_review_and_shows_the_new_state():
     reopened = {**APPLIED, "review_reopened": {"component_name": "subject_body", "state": "needs_review",
+                                               "run_state_before": "approved", "task_state_before": None,
                                                "changed_row_count": 2, "changed_rows": [3, 9]}}
     state = {"component_review_status": {"state": "needs_review"}, "qc_status": "complete",
              "component_review_completion_guard": {"ready": True}}
     out = _run([{"name": "open"}, {"name": "applied", "run": "applySavedEdits()"}], reopened, state)
     assert out["open"]["review"] is None
-    assert "This component was approved; 2 edited row(s) set its review back to needs_review" in out["applied"]["status"]
-    assert "Approve it again" in out["applied"]["status"] and out["applied"]["review"] == "needs_review"
+    assert "This component was approved; 2 edited row(s) set the review back to needs_review" in out["applied"]["status"]
+    # When only the task's own approval was withdrawn, the sentence does not say the part was approved.
+    only_task = {**APPLIED, "review_reopened": {**reopened["review_reopened"], "run_state_before": "pending",
+                                                "task_state_before": "approved"}}
+    out_task = _run([{"name": "applied", "run": "applySavedEdits()"}], only_task, state)
+    assert "This task's rows were approved; 2 edited row(s) set the review back" in out_task["applied"]["status"]
+    assert "This component was approved" not in out_task["applied"]["status"]
+    assert "Approve again" in out["applied"]["status"] and out["applied"]["review"] == "needs_review"
 
 
 def test_apply_without_a_reopened_review_says_nothing_about_it():

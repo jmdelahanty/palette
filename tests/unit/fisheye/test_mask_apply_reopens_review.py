@@ -14,6 +14,12 @@ from fisheye.labeling.web_subject_mask_deferred_review import REOPENED_METHOD, R
 from fisheye.tune import refined_subject_mask_review as review_mod
 from tests.unit.fisheye.test_labeling_web_routes import _running_server
 from tests.unit.fisheye.test_mask_tail_apply_refresh import browser_context, reviewed_archive  # noqa: F401
+from tests.unit.fisheye import test_web_mask_absent_mark as absent
+from tests.unit.fisheye.test_web_mask_absent_mark import (  # noqa: F401  (fixtures)
+    no_registry,
+    seeded,
+    seeded_store,
+)
 from tests.unit.fisheye.test_web_mask_tail_apply_integration import request
 
 USER = "reviewer"
@@ -95,8 +101,12 @@ def test_an_edit_applied_after_approval_reopens_the_review_and_says_so(served):
         "task_state_before": None, "approved_by": USER, "approved_at_utc": component["timestamp_utc"],
         "changed_row_count": 1, "changed_rows": [1],
     }
+    approved_component = dict(component)
     component, run_review = _review(path, run_path)
     assert component["state"] == "needs_review" and component["method"] == REOPENED_METHOD
+    assert REOPENED_METHOD == "reopened_by_mask_edit"
+    # What the part was approved for is carried over.
+    assert approved_component["intended_use"] and component["intended_use"] == approved_component["intended_use"]
     assert "apply a2" in component["notes"] and "1 row(s) changed" in component["notes"]
     assert run_review["state"] != "approved"
     np.testing.assert_array_equal(np.asarray(_run(path, run_path)["masks_roi"][1, 0]), (edit > 0).astype(np.uint8))
@@ -189,3 +199,102 @@ def test_a_task_on_some_rows_loses_its_own_approval_and_can_give_it_again(served
     # Approving the edited row's task again brings the run back, with no second look at row 1 required.
     assert first.review("approved")[0] == 200
     assert _review(path, run_path)[0]["state"] == "approved"
+
+
+def test_a_task_on_some_rows_loses_its_own_approval_when_the_run_was_never_approved(served):
+    path, store, base, run_path = served
+    run_name = run_path.split("/")[1]
+    for task_id, rows in (("part-0", [0]), ("part-1", [1])):
+        store.upsert_task(
+            recording_id="rec", task_id=task_id, workflow_kind="subject_mask_component", run_name=run_name,
+            component_name=COMPONENT, scope={"zarr_path": str(path), "refined_run": run_name, "target_roi_indices": rows},
+        )
+    first = Editor(base, store, "part-0")
+    assert first.review("approved")[0] == 200  # row 1's task has not: the run is not approved
+    assert _review(path, run_path)[0].get("state", "pending") != "approved"
+    first.save(0, _edited(path, run_path, 0, slice(2, 6), slice(2, 8)))
+    status, out = first.apply("p0-a1")
+    assert status == 200, out
+    reopened = out["result"]["review_reopened"]
+    assert reopened["task_state_before"] == "approved" and reopened["run_state_before"] != "approved"
+    assert reopened["approved_by"] is None and reopened["changed_rows"] == [0]
+    assert first.state()["task_review_scope"]["state"] == "needs_review"
+
+
+# --- a mark, or an applied-edit flag, changed by an Apply that changes no pixel ----
+
+
+def _approve_eye_left(store, tasks, base):
+    """Both tasks that cover eye_left approve, so the part is approved on the run."""
+
+    editors = {kind: absent.Editor(base, store, tasks[kind]) for kind in ("missing", "seeded")}
+    for editor in editors.values():
+        status, out = request(base, editor.route + "/review-status", {
+            "state": "approved", "target_token": editor.current()["state"]["target_token"]})
+        assert status == 200, out
+    return editors
+
+
+def _eye_left_review(path):
+    return dict((absent._run(path).attrs.get("component_review_statuses") or {}).get("eye_left") or {})
+
+
+def test_an_absent_mark_applied_on_an_empty_row_after_approval_reopens_the_review(seeded):
+    """No pixel changes, and the row becomes valid for training: that is a change of what was approved."""
+    path, store, tasks, base, shape = seeded
+    editors = _approve_eye_left(store, tasks, base)
+    assert _eye_left_review(path)["state"] == "approved"
+    row = absent.EMPTY_ROW
+    assert not absent._cell(path, "seed_valid", "eye_left", row)
+
+    missing = editors["missing"]
+    assert missing.save(row, np.zeros(shape, np.uint8), marked_absent=True)[0] == 200
+    status, out = missing.apply("mark-after-approval")
+    assert status == 200, out
+    reopened = out["result"]["review_reopened"]
+    assert reopened["changed_rows"] == [row] and reopened["run_state_before"] == "approved"
+    assert absent._cell(path, "marked_absent", "eye_left", row) is True
+    assert _eye_left_review(path)["state"] == "needs_review"
+
+    # Approved again with the mark in place; applying the same marked, empty row again changes nothing.
+    status, out = request(base, missing.route + "/review-status", {
+        "state": "approved", "target_token": missing.current()["state"]["target_token"]})
+    assert status == 200, out
+    assert _eye_left_review(path)["state"] == "approved"
+    assert missing.save(row, np.zeros(shape, np.uint8), marked_absent=True)[0] == 200
+    status, out = missing.apply("same-mark")
+    assert status == 200 and out["result"]["review_reopened"] is None, out
+    assert _eye_left_review(path)["state"] == "approved"
+
+
+def test_identical_pixels_that_turn_the_applied_edit_flag_on_reopen_the_review(seeded):
+    """A row written by a tool that sets no flag: the stored mask differs from the seed and the
+    flag says it does not. Applying the same pixels makes the writer set the flag, and the row
+    becomes valid for training without a pixel changing."""
+    path, store, tasks, base, shape = seeded
+    row = absent.EMPTY_ROW
+    run = zarr.open_group(str(path), mode="r+", use_consolidated=False)[
+        f"refined_subject_masks_runs/{absent.EDITABLE}"]
+    column = list(run.attrs["mask_labels"]).index("eye_left")
+    drawn = absent._drawn(shape)
+    run["masks_roi"][row, column] = drawn
+    assert not absent._cell(path, "edit_applied", "eye_left", row)
+
+    editors = _approve_eye_left(store, tasks, base)
+    assert _eye_left_review(path)["state"] == "approved"
+    missing = editors["missing"]
+    assert missing.save(row, drawn)[0] == 200
+    status, out = missing.apply("same-pixels")
+    assert status == 200, out
+    assert out["result"]["review_reopened"]["changed_rows"] == [row]
+    assert absent._cell(path, "edit_applied", "eye_left", row) is True
+    assert _eye_left_review(path)["state"] == "needs_review"
+
+    # The same pixels once more: the flag already says what the writer writes, so nothing changes.
+    status, out = request(base, missing.route + "/review-status", {
+        "state": "approved", "target_token": missing.current()["state"]["target_token"]})
+    assert status == 200, out
+    assert missing.save(row, drawn)[0] == 200
+    status, out = missing.apply("same-pixels-again")
+    assert status == 200 and out["result"]["review_reopened"] is None, out
+    assert _eye_left_review(path)["state"] == "approved"

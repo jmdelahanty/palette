@@ -195,8 +195,10 @@ def reopen_review_after_applied_edit(
     refresh_registry: Callable[..., bool],
     registry_scope: Mapping[str, object],
 ) -> dict[str, object] | None:
-    """Set an approved component back to ``needs_review`` when an Apply changes its pixels.
+    """Set an approved component back to ``needs_review`` when an Apply changes its rows.
 
+    ``changed_rows`` are the rows whose pixels, absent mark or applied-edit
+    flag the write changes (``web_subject_mask_apply_state.rows_the_apply_changes``).
     An approval certifies the pixels that were there when it was given; a
     review record holds no revision or digest, so after an edit the stored
     ``approved`` would be read by the export, the catalogue and the registry as

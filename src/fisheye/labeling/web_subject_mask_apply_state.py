@@ -101,7 +101,7 @@ def classify_apply_checkpoints(runtime, checkpoints, *, apply_id, edit_revision,
     committed_rows: list[int] = []
     tail_border_actions: list[dict[str, object]] = []
     marked_absent: list[bool] = []
-    changed_rows: list[int] = []
+    pixels_differ: list[bool] = []
     masks_array = runtime.refined.group["masks_roi"]
     tail_border.preflight_run(runtime)
     row_chunk: int | None = None
@@ -179,8 +179,7 @@ def classify_apply_checkpoints(runtime, checkpoints, *, apply_id, edit_revision,
         applied_rows.append(roi_idx)
         edited_stacks.append(edited_stack)
         marked_absent.append(absent_flag)
-        if not np.array_equal(before_mask, edited_mask):
-            changed_rows.append(roi_idx)
+        pixels_differ.append(not np.array_equal(before_mask, edited_mask))
         before_area_total += int(before_mask.sum())
         after_area_total += int(edited_mask.sum())
     return SimpleNamespace(
@@ -196,10 +195,57 @@ def classify_apply_checkpoints(runtime, checkpoints, *, apply_id, edit_revision,
         tail_border_actions=tail_border_actions,
         # One flag per row of ``applied_rows``; ``None`` when no written row is marked.
         marked_absent=mask_absent.writer_flags(marked_absent),
-        # Rows of ``applied_rows`` whose pixels differ from the run's now; a re-saved identical mask is not one.
-        changed_rows=changed_rows,
+        # Rows of ``applied_rows`` for which the write leaves something else stored than is there now.
+        changed_rows=rows_the_apply_changes(runtime, applied_rows, edited_stacks, marked_absent, pixels_differ),
         review_reopened=None,  # set by the Apply route when this write reopens an approved review
     )
+
+
+def rows_the_apply_changes(runtime, rows, edited_stacks, marks, pixels_differ) -> list[int]:
+    """Rows for which an Apply leaves something else stored than is there now.
+
+    Three things count, because each changes what an approval of the part
+    covered: the pixels, the absent mark, and the applied-edit flag. A row is
+    valid for training where ``seed_valid | edit_applied | marked_absent``, so
+    a mark set on a row that stays empty, or an applied-edit flag the writer
+    turns on for pixels it does not change, would make a row valid under a
+    standing approval. A re-saved identical mask with the same mark, on a row
+    whose flag already says what the writer would write, is not a change.
+
+    The flag is computed as the writer computes it (the written mask against
+    the seed it keeps, else the source run's mask), for rows that differ in
+    nothing else, and only where the run has the flag.
+    """
+
+    if not rows:
+        return []
+    from fisheye.shared import subject_mask_seed_validity as seed_validity
+    from fisheye.tune import refined_subject_mask_review as review_mod
+
+    from . import web_mask_absent as mask_absent
+
+    group = runtime.refined.group
+    name = runtime.component_name
+    stored_marks = (
+        seed_validity.marked_absent_cells(group, None, name, [int(row) for row in rows])
+        if mask_absent.markable(name) else [False] * len(rows)
+    )
+    flags = group["edit_applied"] if "edit_applied" in group else None
+    changed: list[int] = []
+    for offset, row in enumerate(rows):
+        if pixels_differ[offset] or bool(marks[offset]) != bool(stored_marks[offset]):
+            changed.append(int(row))
+            continue
+        if flags is None:
+            continue
+        seed = review_mod._source_seed_mask_for_component(runtime.refined, name, int(row))  # type: ignore[attr-defined]
+        if seed is None:
+            seed = review_mod._source_mask_for_component(runtime.source, name, int(row))  # type: ignore[attr-defined]
+        written = np.asarray(edited_stacks[offset][runtime.comp_idx], dtype=np.uint8)
+        would_be_applied = not np.array_equal(written, np.asarray(seed, dtype=np.uint8))
+        if would_be_applied != bool(np.asarray(flags[int(row), runtime.comp_idx])):
+            changed.append(int(row))
+    return changed
 
 
 def commit_mask_edit_revision(runtime, *, apply_id, revision):

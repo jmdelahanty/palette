@@ -1238,8 +1238,17 @@
           : "";
         const reopened = result.result.review_reopened;
         const reopenedSuffix = reopened
-          ? " This component was approved; " + reopened.changed_row_count + " edited row(s) set its review back to needs_review. Approve it again when the edits are done."
+          ? (reopened.run_state_before === "approved" ? " This component was approved; " : " This task's rows were approved; ")
+            + reopened.changed_row_count + " edited row(s) set the review back to needs_review. Approve again when the edits are done."
           : "";
+        if (reopened && payload && result.state) {
+          // Shown even when another action started during the Apply: the review
+          // state belongs to the part, not to the row on screen.
+          for (const key of ["component_review_status", "run_review_status", "task_review_scope"]) {
+            if (Object.prototype.hasOwnProperty.call(result.state, key)) payload.state[key] = result.state[key];
+          }
+          renderSummary();
+        }
         setStatus("Applied " + applied + " saved edit(s) to Zarr; revision " + before + " -> " + after + "." + staleSuffix + reopenedSuffix + nextStep + mutationStatusSuffix(result));
       } catch (error) {
         uncertainApplyId = applyId;

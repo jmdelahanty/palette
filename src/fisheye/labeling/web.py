@@ -2766,7 +2766,10 @@ def _make_handler(state: ServerState):
                                         )
                                         compute_workers_used = int(compute_workers)
                                         # An edit to approved pixels reopens the review, before the pixels are written.
-                                        plan.review_reopened = reopen_review_after_applied_edit(state.store, runtime, user=user, apply_id=apply_id, changed_rows=plan.changed_rows, refresh_registry=_refresh_registry_for_scope, registry_scope=registry_scope_from_row(session))
+                                        plan.review_reopened = reopen_review_after_applied_edit(
+                                            state.store, runtime, user=user, apply_id=apply_id, changed_rows=plan.changed_rows,
+                                            refresh_registry=_refresh_registry_for_scope, registry_scope=registry_scope_from_row(session),
+                                        )
                                         canonical_write_started = True
                                         review_mod._apply_refined_subject_roi_rows(  # type: ignore[attr-defined]
                                             source=runtime.source,
