@@ -1044,3 +1044,5 @@ def eye_geometry_recipe_kernel(recipe: DarknessWeightedEyeGeometryRecipe) -> Dar
         STORED_POINT_CONVENTION_CONTINUOUS_PIXEL_EDGE: measure_mask_ellipse_darkness_weighted_edge,
     }
     return kernels[eye_geometry_recipe_stored_point_convention(recipe.recipe_id)]
+
+# fast-path probe 3, 2027-01-02: throwaway comment, never merged

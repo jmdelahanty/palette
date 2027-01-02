@@ -183,3 +183,5 @@ To see what a change would select, without GitHub:
 - `ci mode` is not one of the ruleset's required checks. `ci-required`
   requires its success itself, so the ruleset's 24 required checks are
   unchanged.
+
+<!-- fast-path probe 3, 2027-01-02: throwaway change, never merged -->
