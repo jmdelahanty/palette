@@ -89,6 +89,9 @@
       syncReviewControl();
     }
     let bulkUndoLabel = "";
+    // The mask the absent mark erased on a row, kept while that row stays open
+    // so that "Remove absent mark" can put it back after the save reloaded the row.
+    let absentMarkErased = null;
 
     // Connected pieces of a binary mask. Pixels that touch at an edge or a
     // corner (8-connectivity) are one piece, as in the server's
@@ -229,6 +232,7 @@
       });
       updateNavButtons();
       updateCopyPreviousButton();
+      renderAbsentMark();
       if (text) setStatus(text);
     }
 
@@ -777,8 +781,17 @@
         ? (background
           ? "<p>Approval and rejection wait for the background update. You can set <b>needs_review</b> now and complete the task.</p>"
           : "<p><b>Action needed</b> Finish the pending Apply before setting review status or completing this task.</p>")
-        : (completionGuard.ready ? "" :
-          "<p><b>Action needed</b> Set component review before completing this task.</p>");
+        : (completionGuard.ready ? ""
+          : completionGuard.not_ready_reason === "rows_neither_drawn_nor_marked_absent"
+          ? "<p><b>Action needed</b> " + Number(completionGuard.unlabelled_row_count || 0)
+            + " row(s) have neither a drawn mask nor an absent mark (ROI "
+            + (completionGuard.unlabelled_rows || []).slice(0, 10).join(", ")
+            + (Number(completionGuard.unlabelled_row_count || 0) > 10 ? ", …" : "")
+            + "). Draw the part or mark it absent on each, then Apply, before completing this task.</p>"
+          : completionGuard.not_ready_reason === "row_validity_unreadable"
+          ? "<p><b>Ask an administrator</b> Which rows of this task are drawn or marked absent cannot be read ("
+            + escapeSupportText(String(completionGuard.row_validity_error || "")) + "). The task cannot be completed until the run is repaired.</p>"
+          : "<p><b>Action needed</b> Set component review before completing this task.</p>");
       const savedOffer = state.tail_refresh || tailRefreshResult;
       const tailOffer = Number(savedOffer?.tail_refresh_mask_revision) === Number(state.edit_revision || 0) ? savedOffer : null;
       const tailTasks = Array.isArray(tailOffer?.tail_refresh_tasks)
@@ -824,6 +837,7 @@
       const seekInput = document.getElementById("roi-seek-input");
       if (seekInput) seekInput.value = payload.roi_idx;
       renderTailBorderStatus();
+      renderAbsentMark();
     }
 
     function renderTailBorderStatus() {
@@ -973,9 +987,98 @@
       }
     }
 
-    async function save(advance, tailBorderAction=null) {
+    function maskIsEmpty() {
+      return Boolean(mask) && !mask.some((value) => value !== 0);
+    }
+
+    // The absent mark says "this part cannot be seen on this row". It is saved
+    // only with an empty mask; a plain save of a still-empty marked row keeps it.
+    function renderAbsentMark() {
+      const panel = document.getElementById("absent-mark-controls");
+      if (!panel) return;
+      const info = payload?.absent_mark;
+      panel.hidden = !info?.markable;
+      if (!info?.markable) return;
+      const name = String(payload.component_name || "this part");
+      const text = document.getElementById("absent-mark-status");
+      const button = document.getElementById("absent-mark-button");
+      const applied = Boolean(info.applied);
+      const saved = info.saved;
+      if (absentMarkErased && absentMarkErased.roi !== payload.roi_idx) absentMarkErased = null;
+      if (text) {
+        text.textContent = info.unreadable
+          ? "Whether this row is marked absent cannot be read (" + info.unreadable + "). Ask an administrator."
+          : info.marked
+          ? (saved === true && !applied
+            ? "Marked absent on this row (saved; press Apply saved edits to record it)."
+            : saved === true ? "Marked absent on this row (saved again, not yet applied)."
+            : "Marked absent on this row.")
+          : (saved === false && applied
+            ? "The absent mark on this row is removed by the saved edit once it is applied."
+            : "Not marked. If " + name + " cannot be seen on this row, mark it absent instead of saving an empty mask.");
+      }
+      if (button) {
+        button.disabled = busyAction;
+        button.innerHTML = info.marked ? "Remove absent mark" : "Mark " + escapeSupportText(name) + " absent <kbd>A</kbd>";
+      }
+    }
+
+    function markAbsent(advance) {
+      const info = payload?.absent_mark;
+      if (busyAction || !mask) return;
+      if (!info?.markable) {
+        setStatus((payload?.component_name || "This part") + " cannot be marked absent.", true);
+        return;
+      }
+      if (info.marked && maskIsEmpty()) {
+        // Nothing to save again; with Shift the labeler still moves on.
+        setStatus("ROI " + payload.roi_idx + " is already marked absent.");
+        return advance ? nav(1) : undefined;
+      }
+      if (!maskIsEmpty()) {
+        const area = mask.reduce((total, value) => total + (value ? 1 : 0), 0);
+        if (!window.confirm("ROI " + payload.roi_idx + " has a " + area + " px mask. Erase it and mark "
+          + payload.component_name + " absent on this row?")) {
+          setStatus("Left the mask as it is; nothing was marked.");
+          return;
+        }
+        // Undo brings the mask back if the save fails; the copy outlives the save's reload.
+        rememberForUndo("absent mark");
+        absentMarkErased = {roi: payload.roi_idx, mask: mask.slice()};
+        mask.fill(0);
+        markMaskOverlayDirty();
+        scheduleDraw();
+      }
+      return save(advance, null, true);
+    }
+
+    // Removing a mark: the mask the mark erased is put back when this row
+    // stayed open, and the row is saved without the mark. The server refuses
+    // an empty save that would leave an empty row counting as labelled and
+    // says to draw the part instead.
+    function removeAbsentMark() {
+      const erased = absentMarkErased;
+      if (erased && erased.roi === payload.roi_idx && mask && maskIsEmpty() && erased.mask.length === mask.length) {
+        mask.set(erased.mask);
+        markMaskOverlayDirty();
+        scheduleDraw();
+      }
+      absentMarkErased = null;
+      return save(false, null, false);
+    }
+
+    function toggleAbsentMark() {
+      if (busyAction || !mask) return;
+      if (payload?.absent_mark?.marked) return removeAbsentMark();
+      return markAbsent(false);
+    }
+
+    async function save(advance, tailBorderAction=null, markedAbsent=null) {
       if (busyAction) return;
       setBusy(true, advance ? "Checkpointing mask and advancing..." : "Checkpointing mask...");
+      // An explicit choice wins; otherwise a marked row stays marked while its mask is still empty.
+      const absentFlag = (markedAbsent === null ? Boolean(payload?.absent_mark?.marked) : Boolean(markedAbsent))
+        && maskIsEmpty();
       try {
         endRotateSession();  // a rotation in progress is recorded with this save
         const result = await api("/save", {
@@ -983,14 +1086,16 @@
           headers: {"Content-Type": "application/json"},
           body: JSON.stringify({mask: encodeMaskPayload(), advance, target_token: payload?.state?.target_token,
             ...(pendingEditOperations.length ? {edit_operations: pendingEditOperations} : {}),
-            ...(tailBorderAction ? {tail_crop_border_action: tailBorderAction} : {})})
+            ...(tailBorderAction ? {tail_crop_border_action: tailBorderAction} : {}),
+            ...(absentFlag ? {marked_absent: true} : {})})
         });
         // What was just saved is this row's baseline; Save + Next hands it to
         // the next row as the copy-previous source.
         if (mask) loadedMask = mask.slice();
         endMoveSession();
         await loadCurrent();
-        setStatus("Checkpoint saved; area " + result.result.checkpoint_area_px + " px." + mutationStatusSuffix(result));
+        setStatus("Checkpoint saved; " + (absentFlag ? "marked absent." : "area " + result.result.checkpoint_area_px + " px.")
+          + mutationStatusSuffix(result));
       } catch (error) {
         showOperatorSupport(error, "session_request_failed");
       } finally {
@@ -1500,6 +1605,7 @@
       if (event.key === "h" || event.key === "H") { event.preventDefault(); setTool("fill"); return; }
       if (event.key === "r" || event.key === "R") { event.preventDefault(); removeStrayPiecesAction(); return; }
       if (event.key === "c" || event.key === "C") { event.preventDefault(); copyPreviousMask(); return; }
+      if (event.key === "a" || event.key === "A") { event.preventDefault(); markAbsent(event.key === "A"); return; }
       if (event.key === "m" || event.key === "M") { event.preventDefault(); setTool("move"); return; }
       if (event.key === "t" || event.key === "T") { event.preventDefault(); setTool("rotate"); return; }
       if (tool === "rotate" && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {

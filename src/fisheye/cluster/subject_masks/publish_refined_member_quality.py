@@ -72,7 +72,8 @@ Verbs:
     refusal or failure reports ``failed_step``, ``recording_state``,
     ``run_name_in_recording``, ``recording_tombstone`` (found by inspecting
     the recording after the failure; a run at the name is this job's only if
-    its manifest payload digest equals this job's staging run's) and
+    its manifest payload digest equals the one this job's own compute step
+    sealed, never one read back from a staging store) and
     ``staging_store_exists``.
 
     Outcomes of materialize, one per line:
@@ -91,10 +92,20 @@ Verbs:
       2 / refused / plan / run_name_already_present / true / false|true / null
           -> use a new name (or run validate if this may be your own earlier
              success; see below).
+      1 / failed / plan / unchanged / false / false|true / null
+          -> an error, not a refusal, while planning (e.g. an I/O error);
+             nothing was computed or written; same name (true: use a fresh
+             --staging-root).
+      1 / failed / plan / run_name_already_present / true / false|true / null
+          -> an error while planning; the name was already present; use a
+             new name.
       2|1 / refused|failed / any / unknown / null / false|true / null
           -> inspect the recording by hand.
       1 / failed / compute|validate_standalone / unchanged / false / true / null
           -> same name, fresh --staging-root.
+      1 / failed / compute / unchanged / false / false / null
+          -> failed before the staging store was created; same name, and the
+             same --staging-root may be reused.
       1 / failed / import / unchanged / false / true / null
           -> failed before the rename; same name, fresh --staging-root.
       1 / failed / import / run_name_spent / true / true /
@@ -114,6 +125,9 @@ Verbs:
              name; this job's result is only in its staging store.
       no report (killed by a signal, BaseException)
           -> inspect the recording by hand or with validate.
+      2 / no report: argparse usage text on stderr, no JSON
+          -> the command line is invalid; nothing was read or written; fix
+             it.  Only the missing JSON report tells it from a refusal.
 
     Notes for a runner:
 
@@ -132,6 +146,9 @@ Verbs:
       leaves a run directory marked complete but absent from consolidated
       metadata until the next root consolidation; a kill during the copy
       leaves a hidden ``.<run>.publish_tmp...`` directory beside the run.
+    - ``run_name_taken_by_another_writer`` at ``compute`` means this job
+      sealed nothing of its own: a staging store at the destination is the
+      other job's (a shared ``--staging-root``), not this job's result.
     - Validation checks integrity and bindings, not the scientific result;
       the admission receipt is not recorded in the run.
     - The staging store is never deleted, on success or failure: it is the
@@ -1951,7 +1968,7 @@ MATERIALIZE_ADMISSION_RECEIPT_SCHEMA_ID = (
 )
 MATERIALIZE_ADMISSION_RECEIPT_SCHEMA_VERSION = 1
 # The materialize outcome table (also in the module docstring).
-MATERIALIZE_OUTCOMES = "Outcomes of materialize, one per line:\nexit / status / failed_step / recording_state / run_name_in_recording /\nstaging_store_exists / recording_tombstone -> what the runner should do.\n(2 / refused happens only with failed_step plan, for a refusal; every\nother failure is 1 / failed.)\n\n  0 / imported / - / - / - / - / -\n      -> done; the run is in the recording (--apply).\n  0 / planned / - / - / - / - / -\n      -> read-only form passed; nothing was written.\n  2 / refused / plan / unchanged / false / false|true / null\n      -> fix the input; the name is free in the recording (true: the\n         staging destination exists; use a fresh --staging-root).\n  2 / refused / plan / run_name_already_present / true / false|true / null\n      -> use a new name (or run validate if this may be your own earlier\n         success; see below).\n  2|1 / refused|failed / any / unknown / null / false|true / null\n      -> inspect the recording by hand.\n  1 / failed / compute|validate_standalone / unchanged / false / true / null\n      -> same name, fresh --staging-root.\n  1 / failed / import / unchanged / false / true / null\n      -> failed before the rename; same name, fresh --staging-root.\n  1 / failed / import / run_name_spent / true / true /\n      import_failed_publication\n      -> tombstoned by the import; use a new name.\n  1 / failed / validate_in_recording / run_name_spent / true / true /\n      final_validation_failed\n      -> the final validation failed inside the import's guarded flow and\n         the run was tombstoned; use a new name.\n  1 / failed / import / run_published / true / true / null\n      -> this job's run is in the recording and valid (the import's last\n         byte check after the publisher returned failed); do not\n         recompute.\n  2|1 / refused|failed / any / run_name_taken_by_another_writer / true /\n      true|false / null\n      -> another writer published this name during the job; use a new\n         name; this job's result is only in its staging store.\n  no report (killed by a signal, BaseException)\n      -> inspect the recording by hand or with validate.\n\nNotes: a retry needs a fresh --staging-root per attempt (the staging\ndestination is created exclusively; unchanged means the name is free in\nthe recording). Re-running a job that already succeeded yields\nrun_name_already_present at plan: run validate on the in-recording run\nor keep your own record to tell your earlier success from a foreign run.\nNo report at all (signal, BaseException): inspect by hand or with\nvalidate; a kill after the rename leaves a run marked complete but absent\nfrom consolidated metadata until the next root consolidation, a kill\nduring the copy leaves a hidden .<run>.publish_tmp... directory beside\nthe run. Validation checks integrity and bindings, not the scientific\nresult; the admission receipt is not recorded in the run.\n"
+MATERIALIZE_OUTCOMES = "Outcomes of materialize, one per line:\nexit / status / failed_step / recording_state / run_name_in_recording /\nstaging_store_exists / recording_tombstone -> what the runner should do.\n(2 / refused happens only with failed_step plan, for a refusal; every\nother failure is 1 / failed.)\n\n  0 / imported / - / - / - / - / -\n      -> done; the run is in the recording (--apply).\n  0 / planned / - / - / - / - / -\n      -> read-only form passed; nothing was written.\n  2 / refused / plan / unchanged / false / false|true / null\n      -> fix the input; the name is free in the recording (true: the\n         staging destination exists; use a fresh --staging-root).\n  2 / refused / plan / run_name_already_present / true / false|true / null\n      -> use a new name (or run validate if this may be your own earlier\n         success; see below).\n  1 / failed / plan / unchanged / false / false|true / null\n      -> an error, not a refusal, while planning (e.g. an I/O error);\n         nothing was computed or written; same name (true: use a fresh\n         --staging-root).\n  1 / failed / plan / run_name_already_present / true / false|true / null\n      -> an error while planning; the name was already present; use a\n         new name.\n  2|1 / refused|failed / any / unknown / null / false|true / null\n      -> inspect the recording by hand.\n  1 / failed / compute|validate_standalone / unchanged / false / true / null\n      -> same name, fresh --staging-root.\n  1 / failed / compute / unchanged / false / false / null\n      -> failed before the staging store was created; same name, and the\n         same --staging-root may be reused.\n  1 / failed / import / unchanged / false / true / null\n      -> failed before the rename; same name, fresh --staging-root.\n  1 / failed / import / run_name_spent / true / true /\n      import_failed_publication\n      -> tombstoned by the import; use a new name.\n  1 / failed / validate_in_recording / run_name_spent / true / true /\n      final_validation_failed\n      -> the final validation failed inside the import's guarded flow and\n         the run was tombstoned; use a new name.\n  1 / failed / import / run_published / true / true / null\n      -> this job's run is in the recording and valid (the import's last\n         byte check after the publisher returned failed); do not\n         recompute.\n  2|1 / refused|failed / any / run_name_taken_by_another_writer / true /\n      true|false / null\n      -> another writer published this name during the job; use a new\n         name; this job's result is only in its staging store.\n  no report (killed by a signal, BaseException)\n      -> inspect the recording by hand or with validate.\n  2 / no report: argparse usage text on stderr, no JSON\n      -> the command line is invalid; nothing was read or written; fix\n         it.  Only the missing JSON report tells it from a refusal.\n\nNotes: a retry needs a fresh --staging-root per attempt (the staging\ndestination is created exclusively; unchanged means the name is free in\nthe recording). Re-running a job that already succeeded yields\nrun_name_already_present at plan: run validate on the in-recording run\nor keep your own record to tell your earlier success from a foreign run.\nNo report at all (signal, BaseException): inspect by hand or with\nvalidate; a kill after the rename leaves a run marked complete but absent\nfrom consolidated metadata until the next root consolidation, a kill\nduring the copy leaves a hidden .<run>.publish_tmp... directory beside\nthe run. run_name_taken_by_another_writer at compute: this job sealed\nnothing of its own; a staging store at the destination is the other\njob's (a shared --staging-root). Validation checks integrity and\nbindings, not the scientific result; the admission receipt is not\nrecorded in the run.\n"
 MATERIALIZE_STEPS = (
     "plan",
     "compute",
@@ -2302,24 +2319,6 @@ def _quality_run_attributes(recording: Path, run_name: str) -> dict[str, Any] | 
         return None
 
 
-def _staging_run_payload_digest(
-    staging_store: Path | None, run_name: object
-) -> str | None:
-    """This job's computed manifest payload digest, from its staging store."""
-
-    if staging_store is None or not isinstance(run_name, str):
-        return None
-    document_path = staging_store / QUALITY_FAMILY / run_name / "zarr.json"
-    try:
-        manifest = json.loads(document_path.read_text("utf-8"))["attributes"][
-            SUBJECT_MASK_QUALITY_RUN_MANIFEST_ATTRIBUTE
-        ]
-        digest = manifest.get("payload_digest")
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return None
-    return digest if isinstance(digest, str) and digest else None
-
-
 def _tombstone_path(attributes: Mapping[str, Any]) -> str | None:
     tombstone = attributes.get(ATOMIC_PUBLICATION_TOMBSTONE_ATTR)
     if not isinstance(tombstone, Mapping):
@@ -2350,8 +2349,10 @@ def inspect_materialize_recording_state(
       invocation refused before writing.  Use a new name.
     - ``run_name_taken_by_another_writer``: present, not present before (or
       not checkable then), and not this job's run: its manifest payload
-      digest differs from this job's staging run (``own_payload_digest``;
-      unique per computation) or this job has no staging run, or its
+      digest differs from the one this job's own compute step sealed
+      (``own_payload_digest``; unique per computation) or this job has no
+      sealed staging run (its compute step did not return; a staging store
+      at the destination may then be another job's), or its
       publication owner differs from the one this job's import stamped
       (``own_publication_owner``, when known).  Use a new name; this job's
       result is only in its staging store.
@@ -2468,6 +2469,11 @@ def materialize_refined_member_quality(
     present_before = _name_presence_or_none(analysis_zarr, output_run)
     step = "plan"
     staging_store: Path | None = None
+    # This job's sealed run: set only once this job's own compute step has
+    # returned.  A staging store at the destination before then may be
+    # another job's (a shared --staging-root), so ownership is never read
+    # back from disk.
+    own_payload_digest: str | None = None
     durations: dict[str, float] = {}
     published: dict[str, Any] = {}
     try:
@@ -2538,6 +2544,9 @@ def materialize_refined_member_quality(
         durations["plan"] = time.perf_counter() - started
         step = "compute"
         applied = _apply_planned_quality(plan, started=time.perf_counter())
+        sealed_digest = applied["manifest"].get("payload_digest")
+        if isinstance(sealed_digest, str) and sealed_digest:
+            own_payload_digest = sealed_digest
         durations["compute"] = applied["durations_seconds"]["total"]
         common = dict(
             analysis_zarr=plan.recording,
@@ -2590,7 +2599,7 @@ def materialize_refined_member_quality(
             quality_recipe=quality_recipe,
             quality_recipe_version=quality_recipe_version,
             present_before=present_before,
-            own_payload_digest=_staging_run_payload_digest(staging_store, output_run),
+            own_payload_digest=own_payload_digest,
             own_publication_owner=published.get("owner"),
         )
         raise RefinedMemberQualityMaterializeFailure(

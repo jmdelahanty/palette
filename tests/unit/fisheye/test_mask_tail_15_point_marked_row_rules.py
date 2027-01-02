@@ -368,10 +368,18 @@ def test_listing_takes_only_the_usable_rows(saver, tmp_path):
     assert rows["row_index"].tolist() == [2]
     hidden = points[points["origin"] == "manual_not_visible"]
     assert list(zip(hidden["row_index"], hidden["bodypart"])) == [(2, "eye_left")]
-    # Placing the swim bladder makes row 0 usable, and the listing takes it.
+    # Placing the swim bladder makes row 0 usable. The edit came after the
+    # approval, so the review is open again; once the run is approved again
+    # the listing takes the row.
     facts, notice = saver.save(0, base[0], [SNOUT])
     _usable(facts)
     assert notice is None
+    session = editor.resolve_review_session(str(saver.path), refined_run=RUN, include_all=True)
+    status = dict(session.refined.attrs["keypoint_review_status"])
+    assert (status["state"], status["method"]) == ("needs_review", "reopened_by_keypoint_edit")
+    editor.apply_review_status(
+        session, state="approved", method="manual", intended_use="training", reviewer="alice"
+    )
     rows, points = listed("second")
     assert rows["row_index"].tolist() == [0, 2]
 

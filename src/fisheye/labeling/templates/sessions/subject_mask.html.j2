@@ -72,6 +72,12 @@
         </div>
       </section>
 
+      <section id="absent-mark-controls" class="side-section" hidden aria-label="Mark this part absent">
+        <h2>Part not visible</h2>
+        <p id="absent-mark-status" class="meta"></p>
+        <button id="absent-mark-button" type="button" class="btn" onclick="toggleAbsentMark()">Mark absent <kbd>A</kbd></button>
+      </section>
+
       <section id="tail-border-controls" class="side-section" hidden aria-label="Visible tail endpoint acceptance">
         <h2>Tail reaches crop edge</h2>
         <p class="meta">Accept only when the slightly clipped tail is usable. The last derived point represents the visible endpoint at the crop edge; it does not reconstruct the missing anatomical tip. Checkpoint this decision, then use Apply saved edits to regenerate the tail. This does not approve the mask or training labels.</p>
@@ -129,7 +135,7 @@
 
       <details class="side-section">
         <summary class="side-heading">Keyboard shortcuts</summary>
-        <p class="meta">Wheel zooms, middle-drag pans. <kbd>S</kbd> save, <kbd>⇧ S</kbd> save + next, <kbd>N</kbd>/<kbd>P</kbd> navigate, <kbd>B</kbd>/<kbd>E</kbd> paint/erase, <kbd>X</kbd> toggles brush mode, <kbd>[</kbd>/<kbd>]</kbd> brush size, <kbd>V</kbd> lasso; in lasso <kbd>F</kbd> fills inside, <kbd>G</kbd> fills outside, <kbd>E</kbd> erases outside, <kbd>U</kbd> undoes a point, <kbd>D</kbd> clears the contour. <kbd>H</kbd> fill holes (click a piece), <kbd>R</kbd> removes stray pieces, <kbd>C</kbd> copies the previous row's mask (same crop position), <kbd>M</kbd> move: drag the mask or nudge it with the arrow keys (<kbd>⇧</kbd> for 10 px), <kbd>T</kbd> rotate: drag around the mask or use <kbd>←</kbd>/<kbd>→</kbd> (<kbd>⇧</kbd> for 5°); check the piece count it reports and press <kbd>R</kbd> if it split, <kbd>Ctrl Z</kbd> undoes the last fill, removal, copy, move or rotation.</p>
+        <p class="meta">Wheel zooms, middle-drag pans. <kbd>S</kbd> save, <kbd>⇧ S</kbd> save + next, <kbd>N</kbd>/<kbd>P</kbd> navigate, <kbd>B</kbd>/<kbd>E</kbd> paint/erase, <kbd>X</kbd> toggles brush mode, <kbd>[</kbd>/<kbd>]</kbd> brush size, <kbd>V</kbd> lasso; in lasso <kbd>F</kbd> fills inside, <kbd>G</kbd> fills outside, <kbd>E</kbd> erases outside, <kbd>U</kbd> undoes a point, <kbd>D</kbd> clears the contour. <kbd>H</kbd> fill holes (click a piece), <kbd>R</kbd> removes stray pieces, <kbd>C</kbd> copies the previous row's mask (same crop position), <kbd>A</kbd> marks an eye or the swim bladder absent on this row (<kbd>⇧ A</kbd> marks and goes to the next row), <kbd>M</kbd> move: drag the mask or nudge it with the arrow keys (<kbd>⇧</kbd> for 10 px), <kbd>T</kbd> rotate: drag around the mask or use <kbd>←</kbd>/<kbd>→</kbd> (<kbd>⇧</kbd> for 5°); check the piece count it reports and press <kbd>R</kbd> if it split, <kbd>Ctrl Z</kbd> undoes the last fill, removal, copy, move or rotation.</p>
       </details>
 
       <details class="side-section">

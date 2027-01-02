@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 
+from . import web_mask_absent as mask_absent
 from .web_keypoint_checkpoints import count_unfinished_keypoint_checkpoint_edits
 from .web_runtimes import (
     _detect_training_completion_guard,
@@ -168,11 +169,7 @@ def check_task_completion_ready(
                 workflow_kind=workflow_kind,
                 ready=False,
                 error=reason,
-                details=(
-                    "Retry pending subject-mask Apply effects before completing this task."
-                    if reason == "pending_apply_effects"
-                    else "Set component review status before completing this subject-mask task."
-                ),
+                details=mask_absent.guard_details(guard),
                 required_action=str(guard.get("required_action") or ""),
                 guard=guard,
             )
