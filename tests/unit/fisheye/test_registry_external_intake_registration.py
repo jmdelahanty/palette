@@ -275,6 +275,44 @@ def test_an_external_import_is_registered_with_the_external_class(tmp_path) -> N
         registry.close()
 
 
+def test_the_views_show_where_the_video_of_an_external_recording_is(tmp_path) -> None:
+    """The stream is declared as the full-frame one, so the views can find it.
+
+    Without ``output_kind`` the stream row is written and both views skip it:
+    a registered external recording then reads as having no video.
+    """
+
+    recording = _imported(tmp_path)
+    video = Path(recording["recording_dir"]) / "cams" / f"Cam{SERIAL}.mp4"
+    registry = Registry(tmp_path / "registry.sqlite")
+    try:
+        _sync(registry, recording)
+        (stream,) = registry.conn.execute(
+            "SELECT s.* FROM acquisition_video_streams s JOIN datasets d USING (dataset_id) "
+            "WHERE d.recording_id = ?;",
+            (recording["recording_id"],),
+        ).fetchall()
+        assert (stream["stream_key"], stream["output_kind"]) == ("full", "full")
+        assert (stream["video_path"], stream["video_exists"]) == (f"cams/Cam{SERIAL}.mp4", 1)
+
+        discovery = _view(registry, "recording_discovery", recording["recording_id"])
+        assert discovery["full_stream_rows"] == 1
+        assert discovery["full_video_path"] == str(video)
+        assert discovery["full_video_exists"] == 1
+        assert discovery["full_video_bytes"] == video.stat().st_size
+        assert discovery["crop_stream_rows"] == 0 and discovery["crop_video_path"] is None
+
+        # No recorder summary exists for this producer: the encoder row is
+        # counted and states nothing.
+        overview = _view(registry, "recording_overview", recording["recording_id"])
+        assert overview["full_encoder_rows"] == 1
+        assert overview["full_encoder_summaries_read"] == 0
+        assert overview["crop_encoder_rows"] == 0
+        _assert_unknown_facts_are_null(registry, recording["recording_id"])
+    finally:
+        registry.close()
+
+
 def test_a_second_registration_of_the_same_recording_under_another_class_aborts(
     tmp_path,
 ) -> None:
@@ -1058,6 +1096,109 @@ def test_the_replay_verifier_rebuilds_an_external_clock_from_the_stored_frame_ta
         registry.close()
 
 
+def _frame_domain_node(recording: dict):
+    root = zarr.open_group(recording["zarr_path"], mode="r+", use_consolidated=False)
+    record = dict(root.attrs)["external_intake"]
+    return root, record, root[record["frame_count_proof"]["node"]]
+
+
+def test_an_import_declares_what_stands_behind_its_frame_count(tmp_path) -> None:
+    from fisheye.shared.acquisition_frame_count_proof import (
+        ACQUISITION_FRAME_COUNT_PROOF_ATTR,
+        PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS,
+    )
+
+    recording = _imported(tmp_path)
+    _root, record, node = _frame_domain_node(recording)
+    named = record["frame_count_proof"]
+    assert set(named) == {"proof", "record_sha256", "attr", "node"}
+    assert named["proof"] == PROOF_CONTAINER_COUNT_EQUALS_FRAME_TABLE_ROWS
+    assert named["attr"] == ACQUISITION_FRAME_COUNT_PROOF_ATTR
+    assert named["node"] == f"analysis/acquisition_camera_frames/{SERIAL}"
+    proof = dict(node.attrs)[ACQUISITION_FRAME_COUNT_PROOF_ATTR]
+    assert dict(node.attrs)[f"{ACQUISITION_FRAME_COUNT_PROOF_ATTR}_sha256"] == named["record_sha256"]
+    assert proof["decoded_count"] is False
+    assert (
+        proof["source_total_frames"]
+        == proof["container_frame_count"]["value"]
+        == proof["frame_table"]["row_count"]
+        == len(_rows())
+    )
+    assert proof["container_frame_count"]["method"] == "ffprobe_stream_nb_frames"
+    assert proof["frame_table"]["sha256"] == record["files"]["frame_table"]["sha256"]
+    assert proof["source_video_sha256"] == record["files"]["video"]["sha256"]
+    assert "frame_count_proof_record" not in record["not_done_by_this_import"]
+    # The public verifier, the one a training base step calls, accepts it.
+    verify_external_recording_import(recording["zarr_path"], hash_files=True)
+
+
+def test_an_external_store_whose_frame_count_proof_is_gone_or_changed_gets_no_registry_row(
+    tmp_path,
+) -> None:
+    from fisheye.shared.acquisition_frame_count_proof import ACQUISITION_FRAME_COUNT_PROOF_ATTR
+
+    recording = _imported(tmp_path)
+    _root, _record_, node = _frame_domain_node(recording)
+    kept = dict(node.attrs)
+    registry = Registry(tmp_path / "registry.sqlite")
+    try:
+        # Changed: another container count, digest left as it was.
+        changed = json.loads(json.dumps(kept[ACQUISITION_FRAME_COUNT_PROOF_ATTR]))
+        changed["container_frame_count"]["value"] += 1
+        node.attrs[ACQUISITION_FRAME_COUNT_PROOF_ATTR] = changed
+        zarr.consolidate_metadata(recording["zarr_path"])
+        with pytest.raises(
+            RecordingIdentityAuthorityError, match="frame-count proof does not verify"
+        ):
+            _sync(registry, recording)
+
+        # Gone.
+        del node.attrs[ACQUISITION_FRAME_COUNT_PROOF_ATTR]
+        zarr.consolidate_metadata(recording["zarr_path"])
+        with pytest.raises(
+            RecordingIdentityAuthorityError, match="declares no frame-count proof"
+        ):
+            _sync(registry, recording)
+        with pytest.raises(RecordingIdentityAuthorityError, match="frame-count proof"):
+            verify_external_recording_import(recording["zarr_path"])
+        assert registry.conn.execute("SELECT COUNT(*) FROM recordings;").fetchone()[0] == 0
+
+        # Put back exactly: it registers.
+        node.attrs[ACQUISITION_FRAME_COUNT_PROOF_ATTR] = kept[ACQUISITION_FRAME_COUNT_PROOF_ATTR]
+        zarr.consolidate_metadata(recording["zarr_path"])
+        _sync(registry, recording)
+        assert _row(registry, recording["recording_id"])["intake_class"] == INTAKE_CLASS_EXTERNAL
+    finally:
+        registry.close()
+
+
+def test_a_frame_count_proof_the_record_does_not_name_gets_no_registry_row(tmp_path) -> None:
+    """Re-stamped with another, self-consistent record: it verifies on its
+    own, but it is not the proof the receipt binds through the record."""
+
+    from fisheye.shared.acquisition_frame_count_proof import ACQUISITION_FRAME_COUNT_PROOF_ATTR
+    from fisheye.shared.coordinate_record import stamp_and_bind_persisted_coordinate_record
+
+    recording = _imported(tmp_path)
+    _root, _record_, node = _frame_domain_node(recording)
+    other = json.loads(json.dumps(dict(node.attrs)[ACQUISITION_FRAME_COUNT_PROOF_ATTR]))
+    other["method_details"] = {"note": "stamped again after the import"}
+    stamp_and_bind_persisted_coordinate_record(
+        node, other, attr_name=ACQUISITION_FRAME_COUNT_PROOF_ATTR
+    )
+    zarr.consolidate_metadata(recording["zarr_path"])
+    registry = Registry(tmp_path / "registry.sqlite")
+    try:
+        with pytest.raises(
+            RecordingIdentityAuthorityError,
+            match="not the one the external_intake record names",
+        ):
+            _sync(registry, recording)
+        assert registry.conn.execute("SELECT COUNT(*) FROM recordings;").fetchone()[0] == 0
+    finally:
+        registry.close()
+
+
 def test_an_external_store_with_a_writable_file_gets_no_registry_row(tmp_path) -> None:
     recording = _imported(tmp_path)
     video = Path(recording["recording_dir"]) / "cams" / f"Cam{SERIAL}.mp4"
@@ -1460,8 +1601,9 @@ def test_register_external_refuses_a_store_that_does_not_verify(tmp_path) -> Non
 def test_register_external_refuses_the_canonical_registry_for_a_recording_outside_the_lab_store(
     tmp_path, canonical_registry_under_tmp
 ) -> None:
-    """``import-external`` cannot write into the lab's store yet (step 5), so
-    no external recording can reach the canonical registry yet either."""
+    """An external recording imported into another store root (here the test's
+    scratch store) is not the lab store's, and the canonical registry does not
+    take it."""
 
     recording = _imported(tmp_path)
     canonical_registry_under_tmp.parent.mkdir()
@@ -1473,6 +1615,38 @@ def test_register_external_refuses_the_canonical_registry_for_a_recording_outsid
         )
     assert caught.value.code == "external_recording_outside_the_lab_store"
     assert canonical_registry_under_tmp.read_bytes() == bytes_before
+
+
+def test_an_import_into_the_lab_store_is_registered_in_the_canonical_registry(
+    tmp_path, monkeypatch, canonical_registry_under_tmp
+) -> None:
+    """The first real import, on fixtures: the lab's store and the canonical
+    registry are both folders under tmp_path (the constants are pointed there;
+    no test names the real ones)."""
+
+    from fisheye.intake import delivery
+
+    lab = tmp_path / "recordings"  # the store root the _run helper imports into
+    lab.mkdir()
+    monkeypatch.setattr(delivery, "DEFAULT_DESTINATION_ROOT", lab)
+    monkeypatch.setattr(registration, "DEFAULT_DESTINATION_ROOT", lab)
+    folder = _folder(tmp_path)
+    result = _run(tmp_path, folder).to_json()
+    (recording,) = result["recordings"]
+    assert result["store_root"] == str(lab) and list(folder.iterdir()) == []
+
+    canonical_registry_under_tmp.parent.mkdir()
+    Registry(canonical_registry_under_tmp).close()
+    document = register_external(
+        [recording["zarr_path"]], writer=_writer(tmp_path, canonical_registry_under_tmp)
+    )
+    assert document["status"] == "registered"
+    registry = Registry(canonical_registry_under_tmp)
+    try:
+        assert _row(registry, recording["recording_id"])["intake_class"] == INTAKE_CLASS_EXTERNAL
+        _assert_unknown_facts_are_null(registry, recording["recording_id"])
+    finally:
+        registry.close()
 
 
 def test_a_path_through_a_symbolic_link_inside_the_lab_store_is_outside_it(
@@ -1500,3 +1674,73 @@ def test_a_path_through_a_symbolic_link_inside_the_lab_store_is_outside_it(
         )
     assert caught.value.code == "external_recording_outside_the_lab_store"
     assert canonical_registry_under_tmp.read_bytes() == bytes_before
+
+
+def _change_keeping_size_time_and_mode(path: Path) -> None:
+    before = path.lstat()
+    data = bytearray(path.read_bytes())
+    data[0] ^= 0xFF
+    path.chmod(0o644)
+    path.write_bytes(bytes(data))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    path.chmod(before.st_mode & 0o777)
+
+
+def test_register_external_reads_every_file_in_full_before_a_first_registration(
+    tmp_path,
+) -> None:
+    """Found in review: an import whose last check failed leaves its receipt
+    in the store, and size and modification time alone registered it."""
+
+    recording = _imported(tmp_path)
+    video = Path(recording["recording_dir"]) / "cams" / f"Cam{SERIAL}.mp4"
+    _change_keeping_size_time_and_mode(video)
+    # Without a full read the changed store still verifies.
+    verify_external_recording_import(Path(recording["zarr_path"]))
+    registry_path = _registry_file(tmp_path)
+    bytes_before = registry_path.read_bytes()
+    with pytest.raises(IntakeRefused, match="every file read in full") as caught:
+        register_external([recording["zarr_path"]], writer=_writer(tmp_path, registry_path))
+    assert caught.value.code == "external_recording_fails_verification"
+    assert registry_path.read_bytes() == bytes_before
+    assert _backups(registry_path) == []
+
+
+def test_register_external_refuses_a_store_file_with_a_name_outside_the_store(
+    tmp_path,
+) -> None:
+    recording = _imported(tmp_path)
+    table = Path(recording["recording_dir"]) / "cams" / f"Cam{SERIAL}_meta.csv"
+    other_name = tmp_path / "a_name_outside_the_store.csv"
+    os.link(table, other_name)
+    registry_path = _registry_file(tmp_path)
+    bytes_before = registry_path.read_bytes()
+    with pytest.raises(IntakeRefused) as caught:
+        register_external([recording["zarr_path"]], writer=_writer(tmp_path, registry_path))
+    assert caught.value.code == "external_store_file_has_another_name"
+    assert caught.value.details == {"files": [f"cams/Cam{SERIAL}_meta.csv"]}
+    assert registry_path.read_bytes() == bytes_before
+
+    other_name.unlink()
+    document = register_external(
+        [recording["zarr_path"]], writer=_writer(tmp_path, registry_path)
+    )
+    assert document["status"] == "registered"
+
+
+def test_a_registered_recording_is_not_read_in_full_again(tmp_path, monkeypatch) -> None:
+    """The full read is made once, before the row exists. A second
+    ``register-external`` answers from the registry; a later change of a
+    file with its size, time and mode put back is not found by it."""
+
+    recording = _imported(tmp_path)
+    registry_path = _registry_file(tmp_path)
+    register_external([recording["zarr_path"]], writer=_writer(tmp_path, registry_path))
+    calls = []
+    verify = registration._require_finished_external_import
+    monkeypatch.setattr(
+        registration, "_require_finished_external_import",
+        lambda *args, **kwargs: calls.append(args) or verify(*args, **kwargs),
+    )
+    again = register_external([recording["zarr_path"]], writer=_writer(tmp_path, registry_path))
+    assert again["status"] == "already_registered" and calls == []

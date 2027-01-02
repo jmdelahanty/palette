@@ -84,6 +84,7 @@ from fisheye.shared.json_safety import write_json_atomic
 from fisheye.shared.recording_import_receipt import (
     EXTERNAL_RECORDING_IMPORT_PRODUCER_ID,
     RecordingImportReceipt,
+    RecordingImportReceiptError,
     publish_recording_import_receipt,
     recording_import_receipt_paths,
 )
@@ -167,7 +168,6 @@ CHROMA_PIXEL_FORMATS = ("yuv420p", "yuvj420p")
 
 NOT_DONE_BY_THIS_IMPORT = (
     "registry_row_and_registration",
-    "frame_count_proof_record",
     "dish_geometry",
     "any_behavior_run",
     "metazebrobot_lookup_or_usage_link",
@@ -290,14 +290,15 @@ def _validated_store_root(store_root: Path | str | None) -> Path:
         lab_roots.add(Path(os.path.realpath(delivery.default_destination_root())))
     except IntakeRefused:
         pass  # the variable names the retired store, which is refused above
-    if any(root == live or live in root.parents for live in lab_roots):
-        # Rollout step 3 imports into a scratch store root and registers
-        # nothing. The first import into the lab's store is step 5 and needs
-        # the registry changes of step 4; that step removes this refusal.
+    if any(live in root.parents for live in lab_roots):
+        # The lab's store itself is a store root (since the first-import step:
+        # the registry marks the class, and the import declares its frame-count
+        # proof). A folder inside it is not: a recording there would sit one
+        # level too deep for everything that lists the store.
         raise IntakeRefused(
-            f"store root {root} is the lab's recording store; importing an external "
-            "recording into it is not approved yet (design rollout steps 4 and 5)",
-            code="external_import_into_the_lab_store_not_approved",
+            f"store root {root} is a folder inside the lab's recording store; name "
+            "the store itself, or a store outside it",
+            code="external_store_root_inside_the_lab_store",
         )
     return root
 
@@ -786,6 +787,10 @@ def _manifest(
         "video_streams": {
             "streams": {
                 "full": {
+                    # The registry's views select a recording's video by
+                    # this word; without it the stream row exists and the
+                    # views show no video path.
+                    "output_kind": "full",
                     "video": camera.file("video").relative_path,
                     "frame_clock_metadata": camera.file("frame_table").relative_path,
                 }
@@ -818,6 +823,7 @@ def _record(
     measured: Mapping[str, Any],
     clock: Any,
     authority: Mapping[str, Any],
+    frame_count_proof: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Every fact this import took in, with its origin (design section 3)."""
 
@@ -863,9 +869,102 @@ def _record(
             "ref": authority["frame_record_ref"],
             "sha256": authority["frame_record_sha256"],
         },
+        # Where the declared frame-count proof is, and its digest. The proof
+        # record itself is on the frame domain's node; through this entry the
+        # import receipt binds it.
+        "frame_count_proof": dict(frame_count_proof),
         "not_done_by_this_import": list(NOT_DONE_BY_THIS_IMPORT),
     }
     return json.loads(json.dumps(record))
+
+
+def _publish_frame_count_proof(
+    camera: _CameraPlan,
+    *,
+    frame: Any,
+    clock: Any,
+    container_frame_count: Any,
+    frame_table_rows: int,
+    video_sha256: str,
+) -> dict[str, Any]:
+    """Declare what stands behind the frame count, and read the declaration back.
+
+    No detector has decoded this video. What the import established is that
+    three descriptions of it give one number: the container's frame count
+    (ffprobe's stream ``nb_frames``, the reading the inspection judged), the
+    data rows of the frame table, whose ids the clock loader found to be
+    exactly 0..n-1, and the frame domain record's count. That is declared in
+    one digest-stamped record on the frame domain's node
+    (``fisheye.shared.acquisition_frame_count_proof``); it is not a decoded
+    count and the record says so. The record is then read back through the
+    reader every consumer uses, against the published clock, so an import
+    never leaves a proof its own readers would refuse.
+    """
+
+    import zarr
+
+    from fisheye.shared.acquisition_frame_count_proof import (
+        ACQUISITION_FRAME_COUNT_PROOF_ATTR,
+        CONTAINER_FRAME_COUNT_FFPROBE_STREAM_NB_FRAMES,
+        AcquisitionFrameCountProofError,
+        acquisition_frame_count_proof_record,
+        require_declared_frame_count_proof,
+    )
+    from fisheye.shared.coordinate_record import stamp_and_bind_persisted_coordinate_record
+
+    node_path = frame.record_ref[1:].partition("@")[0]
+    root = zarr.open_group(str(camera.zarr_path), mode="r+", zarr_format=3, use_consolidated=False)
+    video = dict(root.attrs)["source_video_metadata"]
+    table = camera.file("frame_table").relative_path
+    try:
+        record = acquisition_frame_count_proof_record(
+            source_total_frames=frame.record.source_total_frames,
+            container_frame_count=container_frame_count,
+            frame_table_row_count=frame_table_rows,
+            frame_record_ref=frame.record_ref,
+            frame_record_sha256=frame.record_sha256,
+            source_video_locator=video.get("locator"),
+            source_video_fingerprint=video.get("file_fingerprint"),
+            source_video_sha256=video_sha256,
+            container_frame_count_method=CONTAINER_FRAME_COUNT_FFPROBE_STREAM_NB_FRAMES,
+            frame_table_relative_path=table,
+            frame_table_sha256=camera.frame_table_sha256,
+        )
+    except AcquisitionFrameCountProofError as exc:
+        raise IntakeRefused(
+            f"nothing stands behind the frame count of {camera.identity.recording_id}: {exc}",
+            code="external_frame_count_not_provable",
+        ) from exc
+    stamp_and_bind_persisted_coordinate_record(
+        root[node_path], record, attr_name=ACQUISITION_FRAME_COUNT_PROOF_ATTR
+    )
+    reread = zarr.open_group(str(camera.zarr_path), mode="r", zarr_format=3, use_consolidated=False)
+    try:
+        declared = require_declared_frame_count_proof(
+            reread[node_path],
+            recording_dir=camera.recording_dir,
+            frame_record_ref=frame.record_ref,
+            frame_record_sha256=frame.record_sha256,
+            video=dict(reread.attrs)["source_video_metadata"],
+            total_frames=video.get("total_frames"),
+            clock_row_count=clock.row_count,
+            clock_source_kind=clock.record["source"]["kind"],
+            clock_frame_table_sha256=clock.record["clock_semantic_evidence"]["frame_table"][
+                "sha256"
+            ],
+        )
+    except AcquisitionFrameCountProofError as exc:
+        raise RuntimeError(
+            f"the frame-count proof this import wrote does not read back: {exc}"
+        ) from exc
+    if declared["source_video_sha256"] != video_sha256:
+        raise RuntimeError("the frame-count proof read back names another video checksum")
+    return {
+        "proof": declared["proof"],
+        "record_sha256": declared["record_sha256"],
+        "attr": ACQUISITION_FRAME_COUNT_PROOF_ATTR,
+        "node": node_path,
+    }
 
 
 def _import_camera(
@@ -947,13 +1046,16 @@ def _import_camera(
         raise _source_changed("the store's frame table is not the one that was inspected")
     clock = publish_acquisition_frame_clock(root, source)
 
-    # Seam for the frame-count proof record: the one call that publishes
-    # ``acquisition_frame_count_proof`` goes here, before the record and the
-    # receipt. It is not part of this step (design rollout).
+    # Before the record and the receipt, so that the receipt binds it.
+    frame_count_proof = _publish_frame_count_proof(
+        camera, frame=frame, clock=clock,
+        container_frame_count=measured["probed"].get("total_frames"),
+        frame_table_rows=rows, video_sha256=files["video"]["sha256"],
+    )
 
     record = _record(
         camera, profile, delivery_record=delivery_record, files=files, measured=measured,
-        clock=clock, authority=authority,
+        clock=clock, authority=authority, frame_count_proof=frame_count_proof,
     )
     root = zarr.open_group(str(camera.zarr_path), mode="r+", zarr_format=3, use_consolidated=False)
     root.attrs[RECORD_ATTR] = record
@@ -967,7 +1069,20 @@ def _import_camera(
     # disk has not moved, so an unchanged video is not read again.
     for item in files.values():
         stored = camera.recording_dir / item["relative_path"]
-        if stored.lstat().st_mode & _WRITE_BITS:
+        info = stored.lstat()
+        # A linked file has two names until its source name is retired (the
+        # store's and the source's); a copied one has the store's only. One
+        # more is a name made since the check before the lock, under which the
+        # stored file could be changed after the receipt.
+        names = 2 if item["materialization"] == MATERIALIZED_BY_LINK else 1
+        if info.st_nlink != names:
+            raise IntakeRefused(
+                f"{item['relative_path']} has {info.st_nlink} names and this import gave it "
+                f"{names}: another hard link was made during the import; remove it first",
+                code="external_source_has_another_hard_link",
+                details={"files": [item["source_name"]]},
+            )
+        if info.st_mode & _WRITE_BITS:
             raise _source_changed(f"{item['relative_path']} became writable in the store")
         if file_ref(camera.recording_dir, item["relative_path"])["sha256"] != item["sha256"]:
             raise _source_changed(
@@ -1045,6 +1160,7 @@ def verify_external_import(zarr_path: Path | str, *, hash_files: bool = True) ->
         "producer_git_sha": receipt.producer_git_sha,
         "external_intake_record_sha256": receipt.config_sha256,
         "video_sha256": record["files"]["video"]["sha256"],
+        "delivery": record["delivery"],
         "files": record["files"],
         "files_checked_by": "sha256" if hash_files else "size_and_modification_time",
     }
@@ -1052,6 +1168,20 @@ def verify_external_import(zarr_path: Path | str, *, hash_files: bool = True) ->
 
 def _has_receipt(camera: _CameraPlan) -> bool:
     return camera.zarr_path.is_dir() and bool(recording_import_receipt_paths(camera.zarr_path))
+
+
+def _source_name_is_a_store_file(folder: Path, camera: _CameraPlan) -> bool:
+    """Whether a source name of the camera is the same file as its store file."""
+
+    for item in camera.files:
+        try:
+            here = (folder / item.name).lstat()
+            there = (camera.recording_dir / item.relative_path).lstat()
+        except OSError:
+            continue
+        if (here.st_dev, here.st_ino) == (there.st_dev, there.st_ino):
+            return True
+    return False
 
 
 def _plan_retirement(
@@ -1093,6 +1223,288 @@ def _plan_retirement(
     return retire, left
 
 
+def _require_one_name_per_store_file(verified: Mapping[str, Any]) -> None:
+    named_twice = sorted(
+        stored["relative_path"]
+        for stored in verified["files"].values()
+        if "relative_path" in stored
+        and (Path(verified["recording_dir"]) / stored["relative_path"]).lstat().st_nlink != 1
+    )
+    if named_twice:
+        raise IntakeRefused(
+            f"{verified['recording_id']} IS imported (its receipt is written and its source "
+            f"names are retired), and its store files {', '.join(named_twice)} still have "
+            "another name outside the store: a hard link was made during the import. Do "
+            "not run import-external for it again (its folder is empty now and no longer "
+            "fits the profile): remove the other name, then run register-external, which "
+            "refuses the recording until each store file has one name",
+            code="external_source_has_another_hard_link",
+            details={
+                "files": named_twice,
+                "recording_imported": True,
+                "recording_id": verified["recording_id"],
+            },
+        )
+
+
+def _leftover_source_names(folder: Path, store: Path) -> dict[Path, list[tuple[Path, Path]]]:
+    """Names in ``folder`` that are a store file of an external recording.
+
+    By store recording folder; found by inode, so nothing is read. These are
+    what an attempt leaves when it stops between two retirements: the store
+    holds the recording with its receipt, and part of its source names still
+    stand in the delivered folder, which then no longer fits the profile.
+    """
+
+    names: dict[tuple[int, int], Path] = {}
+    for path in sorted(folder.iterdir()):
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            names[(info.st_dev, info.st_ino)] = path
+    found: dict[Path, list[tuple[Path, Path]]] = {}
+    if names:
+        for store_file in sorted(store.glob("external_session_*/cams/*")):
+            try:
+                info = store_file.lstat()
+            except OSError:
+                continue
+            source = names.get((info.st_dev, info.st_ino))
+            if source is not None and stat.S_ISREG(info.st_mode):
+                found.setdefault(store_file.parent.parent, []).append((source, store_file))
+    return found
+
+
+def _finish_interrupted_retirement(
+    folder: Path,
+    store: Path,
+    profile: ExternalProducerProfile,
+    *,
+    run_dir: Path | str,
+    status_path: Path | str | None,
+) -> ExternalImportResult | None:
+    """Retire the source names an earlier attempt left; None when there are none.
+
+    Called when the folder does not fit the profile. A name is retired only
+    when it is the store's own file (the same inode) of a recording that has
+    its receipt, carries the name the import recorded for it, and the
+    recording verifies with every file read in full; and only when the folder
+    is the one folder the import recorded for all the recordings named in it
+    (one delivery, and its recorded folder name). A folder that holds such
+    names and is not that folder is refused and nothing is removed. Anything
+    else in the folder is left as it is.
+    """
+
+    from fisheye.intake.importing import _Status
+    from fisheye.utils.organize_transfer_recordings import _retire_source_file
+
+    leftovers = _leftover_source_names(folder, store)
+    # A store folder without a readable receipt is not an import of this
+    # route; a name of one of its files is left as it is, like any other name.
+    zarrs = {
+        recording_dir: zarr_path
+        for recording_dir in leftovers
+        if _has_readable_receipt(
+            zarr_path := recording_dir / "zarr" / f"{recording_dir.name}_analysis.zarr"
+        )
+    }
+    if not zarrs:
+        return None
+    selected_run, selected_status = _validated_outputs(folder, store, run_dir, status_path)
+    code = _clean_checkout()
+    payload: dict[str, Any] = {
+        "schema_id": STATUS_SCHEMA,
+        "status": "failed",
+        "source_dir": str(folder),
+        "store_root": str(store),
+        PRODUCER_PROFILE_ID_ATTR: profile.profile_id,
+        INTAKE_CLASS_ATTR: INTAKE_CLASS_EXTERNAL,
+        "importer": code,
+        "registry": None,
+        "execution": {"digest_memo": None},
+    }
+    status = None
+    with ExitStack() as job:
+        memo = job.enter_context(digest_memo())
+        try:
+            verifiers, recordings = [], []
+            # The recording id names the lock; it is read before the lock
+            # and the recording is verified in full under it.
+            cheaply = {
+                recording_dir: _verified_in_store(zarr_path, hash_files=False)
+                for recording_dir, zarr_path in sorted(zarrs.items())
+            }
+            _require_the_delivered_folder(folder, leftovers, cheaply)
+            for recording_dir, named in cheaply.items():
+                try:
+                    verify, _descriptor = job.enter_context(
+                        claim(
+                            {
+                                "destination_root": str(recording_dir.parent),
+                                "snapshot_id": "sha256:"
+                                + named["recording_id"].rsplit("_", 1)[-1],
+                            },
+                            kind=EXTERNAL_IMPORT_LOCK_KIND,
+                        )
+                    )
+                except IntakeHeld as exc:
+                    raise IntakeHeld(
+                        f"external recording {named['recording_id']} is held by another "
+                        "live import",
+                        lock_path=exc.lock_path,
+                        holder=exc.holder,
+                    ) from exc
+                verifiers.append(verify)
+            selected_run.mkdir(parents=True, exist_ok=False)
+            status = _Status(selected_status, payload)
+            plans, fully = [], {}
+            for recording_dir, zarr_path in sorted(zarrs.items()):
+                proof = fully[recording_dir] = _verified_in_store(zarr_path, hash_files=True)
+                by_path = {
+                    stored["relative_path"]: stored
+                    for stored in proof["files"].values()
+                    if "relative_path" in stored
+                }
+                retire = []
+                for source, store_file in leftovers[recording_dir]:
+                    stored = by_path.get(store_file.relative_to(recording_dir).as_posix())
+                    if stored is None or stored["source_name"] != source.name:
+                        raise IntakeRefused(
+                            f"{source.name} is another name of {store_file}, and not the "
+                            "source name its import recorded; remove it",
+                            code="external_source_has_another_hard_link",
+                            details={"files": [source.name]},
+                        )
+                    info = source.lstat()
+                    retire.append(
+                        (
+                            source,
+                            {"path": source.name, "sha256": stored["sha256"],
+                             "size_bytes": stored["size_bytes"]},
+                            [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns],
+                            store_file,
+                        )
+                    )
+                plans.append((proof, retire))
+            _require_the_delivered_folder(folder, leftovers, fully)
+            for verify in verifiers:
+                verify()
+            for _proof, retire in plans:
+                for source, expected, signature, store_file in retire:
+                    _retire_source_file(
+                        source, expected, signature, identity=_StoreInode(store_file)
+                    )
+            for proof, retire in plans:
+                _require_one_name_per_store_file(proof)
+                recordings.append(
+                    {
+                        "camera_serial": proof["camera_id"],
+                        "state": "already_imported",
+                        "recording_id": proof["recording_id"],
+                        "session_uuid": proof["session_uuid"],
+                        "recording_dir": proof["recording_dir"],
+                        "zarr_path": proof["zarr_path"],
+                        "receipt_sha256": proof["receipt_sha256"],
+                        "receipt_path": proof["receipt_path"],
+                        "producer_git_sha": proof["producer_git_sha"],
+                        "external_intake_record_sha256": proof["external_intake_record_sha256"],
+                        "video_sha256": proof["video_sha256"],
+                        "files": proof["files"],
+                        "files_checked_by": proof["files_checked_by"],
+                        "source_names_retired": [entry[0].name for entry in retire],
+                        "source_names_left": [],
+                        "source_names_left_because": None,
+                    }
+                )
+            document = {
+                "schema": RESULT_SCHEMA,
+                "status": "already_imported",
+                "finished_interrupted_retirement": True,
+                "source_dir": str(folder),
+                "store_root": str(store),
+                INTAKE_CLASS_ATTR: INTAKE_CLASS_EXTERNAL,
+                PRODUCER_PROFILE_ID_ATTR: profile.profile_id,
+                "producer_profile_selection": PROFILE_SELECTION,
+                "recordings": recordings,
+                "names_left_in_source": sorted(path.name for path in folder.iterdir()),
+                "registered": False,
+                "not_done_by_this_import": list(NOT_DONE_BY_THIS_IMPORT),
+                "run_dir": str(selected_run),
+                "status_path": str(selected_status),
+            }
+            payload["execution"]["digest_memo"] = memo.report()
+            payload.update(status="complete", result=document)
+            status.publish()
+            return ExternalImportResult(document)
+        except BaseException as exc:
+            payload["error"] = str(exc)
+            payload["execution"]["digest_memo"] = memo.report()
+            if status is not None:
+                try:
+                    status.publish()
+                except Exception as status_exc:
+                    print(f"Status not written: {status_exc}", file=sys.stderr)
+            raise
+
+
+def _has_readable_receipt(zarr_path: Path) -> bool:
+    try:
+        return zarr_path.is_dir() and bool(recording_import_receipt_paths(zarr_path))
+    except RecordingImportReceiptError:
+        return False
+
+
+def _require_the_delivered_folder(
+    folder: Path,
+    leftovers: Mapping[Path, list[tuple[Path, Path]]],
+    verified: Mapping[Path, Mapping[str, Any]],
+) -> None:
+    """Refuse unless ``folder`` is the one folder these recordings came in.
+
+    The finishing step removes names, so it acts only on the folder an
+    import recorded: every recording named there must be of one delivery,
+    and that delivery's recorded folder name must be this folder's. A second
+    name someone made elsewhere on purpose is never removed.
+    """
+
+    deliveries = {proof["delivery"]["delivery_id"] for proof in verified.values()}
+    recorded = sorted({proof["delivery"]["source_folder_name"] for proof in verified.values()})
+    if len(deliveries) == 1 and recorded == [folder.name]:
+        return
+    names = sorted(
+        source.name for recording_dir in verified for source, _file in leftovers[recording_dir]
+    )
+    recording_ids = sorted(proof["recording_id"] for proof in verified.values())
+    raise IntakeRefused(
+        f"{folder} holds other names ({', '.join(names)}) of store files of "
+        f"{', '.join(recording_ids)}, and it is not the one folder they were delivered in "
+        f"(recorded folder name: {', '.join(recorded)}; deliveries: {len(deliveries)}). "
+        "Nothing was removed. If this is the delivered folder under a new name, give it "
+        "its recorded name back and run again. Otherwise remove these names by hand if "
+        "they are not wanted: register-external refuses a recording whose store file "
+        "has a second name",
+        code="external_folder_is_not_the_delivered_folder",
+        details={
+            "names": names,
+            "recording_ids": recording_ids,
+            "recorded_source_folder_names": recorded,
+        },
+    )
+
+
+def _verified_in_store(zarr_path: Path, *, hash_files: bool) -> dict[str, Any]:
+    """``verify_external_import`` with a failure turned into the import's outcomes."""
+
+    try:
+        return verify_external_import(zarr_path, hash_files=hash_files)
+    except ExternalImportVerificationError as exc:
+        if isinstance(exc.__cause__, OSError):
+            raise RuntimeError(f"the store could not be read: {exc}") from exc
+        raise IntakeRefused(
+            f"the store recording at {zarr_path} does not verify: {exc}",
+            code="external_store_recording_fails_verification",
+        ) from exc
+
+
 def _import_under_claim(
     folder: Path,
     cameras: list[_CameraPlan],
@@ -1111,9 +1523,15 @@ def _import_under_claim(
     for camera in cameras:
         if camera.serial not in replayed:
             continue
-        # Imported before: check it without reading the video again.
+        # Imported before. When a source name is still the store's own file,
+        # an earlier attempt published the receipt and did not finish, so its
+        # last check (every file by checksum) may never have passed: this run
+        # makes it before it retires that name. Otherwise nothing of the
+        # folder is retired and the video is not read again.
         try:
-            verified[camera.serial] = verify_external_import(camera.zarr_path, hash_files=False)
+            verified[camera.serial] = verify_external_import(
+                camera.zarr_path, hash_files=_source_name_is_a_store_file(folder, camera)
+            )
         except ExternalImportVerificationError as exc:
             if isinstance(exc.__cause__, OSError):
                 raise RuntimeError(f"the store could not be read: {exc}") from exc
@@ -1173,6 +1591,12 @@ def _import_under_claim(
                 source, expected, signature,
                 identity=_StoreInode(store_file) if store_file is not None else None,
             )
+
+    # Every source name of a store file is gone now, so each store file has
+    # one name. A second one was made after the read-back that preceded the
+    # receipt; the file could still be changed through it.
+    for camera in cameras:
+        _require_one_name_per_store_file(verified[camera.serial])
 
     recordings = []
     for camera in cameras:
@@ -1247,7 +1671,19 @@ def import_external(
         probe_video = probe_ffprobe_video_metadata
     measure_chroma = measure_chroma or measure_chroma_planes
 
-    document = _fitting_inspection(folder, profile, probe_video)
+    try:
+        document = _fitting_inspection(folder, profile, probe_video)
+    except IntakeRefused as refusal:
+        if refusal.code != "external_folder_does_not_fit_profile":
+            raise
+        # An attempt that stopped between two retirements leaves a folder that
+        # no longer fits: finish that retirement; otherwise the refusal stands.
+        finished = _finish_interrupted_retirement(
+            folder, store, profile, run_dir=run_dir, status_path=status_path
+        )
+        if finished is None:
+            raise
+        return finished
     code = _clean_checkout()
     try:
         cameras = _plan_cameras(document, store=store, profile=profile)

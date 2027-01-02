@@ -778,6 +778,78 @@ def _verify_external_import_files(
             )
 
 
+def _verify_external_frame_count_proof(
+    root: Any,
+    *,
+    recording_dir: Path,
+    record: Mapping[str, Any],
+    frame: BoundAcquisitionCameraFrame,
+    authority_path: str,
+    clock: Any,
+) -> None:
+    """Require the frame-count proof an external import declared, and no other.
+
+    No detector has decoded an external recording's video, so its frame count
+    stands on the proof the importer stamped on the frame domain's node
+    (``fisheye.shared.acquisition_frame_count_proof``). The proof's own reader
+    holds it against the frame record, the root's video metadata, the frame
+    table's bytes and the published clock (row count and table checksum).
+    Here it must also be the proof the receipt-bound ``external_intake``
+    record names, on the node that record names, for the video checksum that
+    record lists. An import without the entry is not registered.
+    """
+
+    from fisheye.shared.acquisition_frame_count_proof import (
+        ACQUISITION_FRAME_COUNT_PROOF_ATTR,
+        AcquisitionFrameCountProofError,
+        require_declared_frame_count_proof,
+    )
+
+    named = record.get("frame_count_proof")
+    if type(named) is not dict or set(named) != {"proof", "record_sha256", "attr", "node"}:
+        raise RecordingIdentityAuthorityError(
+            "the external_intake record names no frame-count proof: the import "
+            "declared nothing behind its frame count"
+        )
+    if named["attr"] != ACQUISITION_FRAME_COUNT_PROOF_ATTR or named["node"] != authority_path:
+        raise RecordingIdentityAuthorityError(
+            "the external_intake record names a frame-count proof that is not on "
+            "the acquisition frame record's node"
+        )
+    video = dict(root.attrs).get("source_video_metadata")
+    try:
+        declared = require_declared_frame_count_proof(
+            root[authority_path],
+            recording_dir=recording_dir,
+            frame_record_ref=frame.record_ref,
+            frame_record_sha256=frame.record_sha256,
+            video=video,
+            total_frames=frame.record.source_total_frames,
+            clock_row_count=clock.row_count,
+            clock_source_kind=clock.record["source"]["kind"],
+            clock_frame_table_sha256=clock.record["clock_semantic_evidence"]["frame_table"][
+                "sha256"
+            ],
+        )
+    except AcquisitionFrameCountProofError as exc:
+        raise RecordingIdentityAuthorityError(
+            f"the declared frame-count proof does not verify: {exc}"
+        ) from exc
+    if (
+        declared["proof"] != named["proof"]
+        or declared["record_sha256"] != named["record_sha256"]
+    ):
+        raise RecordingIdentityAuthorityError(
+            "the frame-count proof on the recording is not the one the "
+            "external_intake record names"
+        )
+    if declared["source_video_sha256"] != record["files"]["video"]["sha256"]:
+        raise RecordingIdentityAuthorityError(
+            "the frame-count proof names another video checksum than the "
+            "external_intake record"
+        )
+
+
 def _authority_path_from_record_ref(record_ref: str, *, field: str) -> str:
     if not record_ref.startswith("/") or "@" not in record_ref:
         raise RecordingIdentityProjectionConflict(
@@ -1135,7 +1207,11 @@ def _verify_current_import_surfaces(
             #      by the external loader, under the producer profile the
             #      record names, and must give the published clock's digest
             #      (compared below, as for a sealed import), and the published
-            #      clock must be the one the record names.
+            #      clock must be the one the record names;
+            #   6. the declared frame-count proof on the frame domain's node
+            #      verifies against the frame record, the video metadata, the
+            #      frame table and the published clock, and is the one the
+            #      record names (checked below, once the clock is resolved).
             _recording_dir, _manifest, external_record = _external_intake_record(
                 resolved=resolved, evidence=evidence, receipt=receipt
             )
@@ -1211,6 +1287,17 @@ def _verify_current_import_surfaces(
         validate_direct_consolidated_subtree(
             resolved,
             subtree_path=clock_contract.ACQUISITION_FRAME_CLOCK_RUNS_PATH,
+        )
+    # After the clock is known to rebuild from the stored frame table, so a
+    # changed table is reported as the clock's difference, as it was before.
+    if external_record is not None:
+        _verify_external_frame_count_proof(
+            root,
+            recording_dir=recording_dir,
+            record=external_record,
+            frame=frame,
+            authority_path=authority_path,
+            clock=clock,
         )
     streams = (manifest.get("video_streams") or {}).get("streams", {})
     if clipped and inventory is not None:
@@ -1369,8 +1456,11 @@ def _preflight_intake_class(
         f"class, and this import is of class {intake_class!r}: another store named "
         "this recording before its import was registered, and what that store "
         "stated is on the row. The class is written only when the row is created, "
-        "so nothing was written; the existing row and the rows that hang from it "
-        "must be removed by the registry's owner before this recording is registered"
+        "so nothing was written. To recover: delete or move the store that was "
+        "scanned first, then have the registry's owner remove the existing row and "
+        "the rows that hang from it; after that this registration can be repeated. "
+        "Register an external recording before anything derived from it is built "
+        "or scanned"
     )
 
 

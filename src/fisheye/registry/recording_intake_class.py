@@ -4,9 +4,11 @@ Migration 088 adds the column and four triggers, all owned here
 (docs/design/2026-12-24-external-orange-intake, sections 4, 7 and 8).
 
 ``recordings.intake_class``
-    Which intake route admitted the recording: ``'sealed_transfer_v2'``,
-    ``'external_unsealed_v1'``, or NULL for a recording admitted before the
-    label existed. Nullable, with no column CHECK: a CHECK could not be
+    Which intake route admitted the recording. Only
+    ``'external_unsealed_v1'`` is written today; NULL is every lab recording,
+    old or new, because the lab's sealed route writes no label
+    (``'sealed_transfer_v2'`` is an allowed value that nothing writes yet).
+    Nullable, with no column CHECK: a CHECK could not be
     widened for a third class without rebuilding the table, so the allowed
     values are held by two triggers that a later migration can replace.
     ``'not_recorded'`` is never a stored value. It is the label the
@@ -24,10 +26,12 @@ Immutability trigger (``recordings``, BEFORE UPDATE OF ``intake_class``)
     ``recording_identity_current`` row. So a recording that has an identity
     and no class never gains one: history is not relabelled. A row with no
     class and no identity row is not protected by this trigger: an UPDATE can
-    give it either class. Registration uses that for a row another store
-    created before the recording was registered; recordings registered before
-    the identity authority existed have no identity row either, and nothing
-    but the code's own checks keeps an UPDATE from labelling one of them.
+    give it either class. No code performs that UPDATE: registration writes
+    the class only in the INSERT that creates the row, and refuses an import
+    that finds a row without a class under its recording id (a row another
+    store created before the recording was registered). Recordings registered
+    before the identity authority existed have no identity row either, and
+    nothing but the code's own checks keeps an UPDATE from labelling one.
 
 Duplicate frame-table trigger (``recording_identity_revisions``, BEFORE INSERT)
     An external recording's identity claim carries one optional block,
@@ -49,8 +53,7 @@ later cannot change what 088 creates: it needs its own migration that replaces
 the triggers.
 
 Nothing in this module writes the column (``registered_intake_class`` reads
-it, read-only). The one writer is the INSERT (or,
-for a row that has no identity yet, the UPDATE) in
+it, read-only). The one writer is the INSERT in
 ``RegistryRecordingIdentityMixin.project_regular_source_recording_identity``.
 """
 
